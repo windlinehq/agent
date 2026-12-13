@@ -1,0 +1,203 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  AgentScopeProvider,
+  CallInfo,
+  InferenceRunOptions,
+  InferenceRunRequest,
+  InferenceRunResult,
+  InferenceScopeProvider,
+  ModelRef,
+  PluginContext,
+  SendMessageInput,
+  TurnStreamDelta,
+} from "@windline/sdk";
+import { WindlineAgent } from "../src/agent.js";
+import { discardTemporaryDirectory } from "./cleanup";
+
+const pluginName = "windline-agent";
+export const surface: CallInfo = { caller: "plugin:test-surface" };
+export const ownerProof = { delegation: "owner-proof" };
+export const otherProof = { delegation: "other-proof" };
+export const model: ModelRef = { provider: "test-inference", model: "test-model" };
+
+function unexpected(): never {
+  throw new Error("Unexpected SDK call in agent test.");
+}
+
+function context(
+  dataDir: string,
+  providers: Readonly<Record<string, InferenceScopeProvider>>,
+): PluginContext {
+  const proofs = new Map([[ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
+  const scopes: PluginContext["scopes"] = {
+    providers: (ref) => ref === "inference@1" ? Object.keys(providers) : [],
+    async call(ref, providerName, method, ...args) {
+      const provider = providers[providerName];
+      if (ref !== "inference@1" || !provider) return unexpected();
+      const caller = { caller: `plugin:${pluginName}` };
+      if (method === "listModels") return provider.listModels(caller);
+      if (method === "getCapabilities") return provider.getCapabilities(caller);
+      if (method === "run") {
+        const [request, options] = args as [InferenceRunRequest, InferenceRunOptions?];
+        return provider.run(caller, request, options);
+      }
+      return unexpected();
+    },
+    as: unexpected,
+  };
+
+  return {
+    name: pluginName,
+    dataDir,
+    missingWantedScopes: ["tools@1", "context@1"],
+    config: {},
+    scopes,
+    scope: unexpected,
+    log() {},
+    async emit(ref, event, data, run) {
+      const result = await run?.({ scope: ref, event, data, emitter: pluginName });
+      return { result, cancelled: false, cancels: [], errors: [] };
+    },
+    tokens: {
+      verifyDelegation(proof, options) {
+        const userId = proofs.get(proof);
+        if (!userId || options?.expectedPlugin !== pluginName) throw new Error("Invalid test proof.");
+        return { id: proof, userId, plugin: pluginName, issuedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER };
+      },
+      mint: unexpected,
+      verify: unexpected,
+      revoke: unexpected,
+      signDelegation: unexpected,
+      revokeDelegation: unexpected,
+    },
+    permissions: {
+      check: () => ({ allowed: false }),
+      checkBoth: () => ({ allowed: false }),
+      mintTokenNode: unexpected,
+      getUser: unexpected,
+      listUsers: unexpected,
+      createUser: unexpected,
+      deleteUser: unexpected,
+      getGroup: unexpected,
+      listGroups: unexpected,
+      createGroup: unexpected,
+      deleteGroup: unexpected,
+      addUserToGroup: unexpected,
+      removeUserFromGroup: unexpected,
+      getUserGroups: unexpected,
+      attachPrincipal: unexpected,
+      detachPrincipal: unexpected,
+      resolvePrincipal: unexpected,
+      attachAuth: unexpected,
+      detachAuth: unexpected,
+      resolveAuthAttachment: unexpected,
+      listAuthAttachments: unexpected,
+      getUserPermissions: unexpected,
+      getGroupPermissions: unexpected,
+      grantUserPermission: unexpected,
+      revokeUserPermission: unexpected,
+      denyUserPermission: unexpected,
+      removeUserDeny: unexpected,
+      grantGroupPermission: unexpected,
+      revokeGroupPermission: unexpected,
+      denyGroupPermission: unexpected,
+      removeGroupDeny: unexpected,
+    },
+  };
+}
+
+export function inference(run: InferenceScopeProvider["run"]): InferenceScopeProvider {
+  return { run, getCapabilities: unexpected, listModels: unexpected };
+}
+
+export interface PendingInference {
+  request: InferenceRunRequest;
+  options: InferenceRunOptions;
+  finish: (result: InferenceRunResult) => void;
+}
+
+export function controlledInference() {
+  const calls: PendingInference[] = [];
+  const waiters: Array<{ index: number; resolve: (call: PendingInference) => void }> = [];
+  const provider = inference(async (_call, request, options) => {
+    if (!options?.signal) throw new Error("Expected an inference abort signal.");
+    const result = Promise.withResolvers<InferenceRunResult>();
+    const call = { request, options, finish: result.resolve };
+    calls.push(call);
+    for (const waiter of waiters.splice(0)) {
+      const available = calls[waiter.index];
+      if (available) waiter.resolve(available);
+      else waiters.push(waiter);
+    }
+    const abort = () => result.resolve({ reason: "cancelled", text: "" });
+    options.signal.addEventListener("abort", abort, { once: true });
+    if (options.signal.aborted) abort();
+    try {
+      return await result.promise;
+    } finally {
+      options.signal.removeEventListener("abort", abort);
+    }
+  });
+  return {
+    provider,
+    waitForCall(index: number): Promise<PendingInference> {
+      const available = calls[index];
+      if (available) return Promise.resolve(available);
+      return new Promise((resolve) => waiters.push({ index, resolve }));
+    },
+    get calls(): readonly PendingInference[] { return calls; },
+  };
+}
+
+export async function send(
+  scope: AgentScopeProvider,
+  sessionId: string,
+  parts: SendMessageInput["parts"],
+  options?: Pick<SendMessageInput, "delivery" | "untrusted" | "outputSchema">,
+) {
+  const deltas: TurnStreamDelta[] = [];
+  const done = Promise.withResolvers<Extract<TurnStreamDelta, { type: "finish" }>>();
+  const result = await scope.sendMessage(surface, { sessionId, parts, ...ownerProof, ...options }, {
+    onDelta(delta) {
+      deltas.push(delta);
+      if (delta.type === "finish") done.resolve(delta);
+    },
+  });
+  return { ...result, deltas, done: done.promise };
+}
+
+export async function withAgent(
+  exercise: (fixture: {
+    agent: WindlineAgent;
+    scope: AgentScopeProvider;
+    dataDir: string;
+    reopen: () => Promise<AgentScopeProvider>;
+  }) => Promise<void>,
+  providers: Readonly<Record<string, InferenceScopeProvider>> = {},
+): Promise<void> {
+  const dataDir = await mkdtemp(join(tmpdir(), "windline-agent-test-"));
+  const input = context(dataDir, providers);
+  let agent: WindlineAgent | undefined;
+  try {
+    agent = await WindlineAgent.open(input);
+    await exercise({
+      agent,
+      scope: agent.scope(),
+      dataDir,
+      async reopen() {
+        await agent?.close();
+        agent = undefined;
+        agent = await WindlineAgent.open(input);
+        return agent.scope();
+      },
+    });
+  } finally {
+    try {
+      await agent?.close();
+    } finally {
+      discardTemporaryDirectory(dataDir);
+    }
+  }
+}

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { copyFile, cp, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startCore } from "@windline/core";
+import { discardTemporaryDirectory } from "./cleanup";
 
 test("loads windline-agent and registers agent@1", async () => {
   const home = await mkdtemp(join(tmpdir(), "windline-agent-"));
@@ -21,6 +22,6 @@ test("loads windline-agent and registers agent@1", async () => {
       await core.stop();
     }
   } finally {
-    await rm(home, { recursive: true, force: true });
+    discardTemporaryDirectory(home);
   }
 });
