@@ -106,6 +106,8 @@ export class WindlineAgent {
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
   private readonly workers = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private closing = false;
+  private closePromise: Promise<void> | undefined;
 
   private constructor(context: PluginContext, store: AgentStore) {
     this.context = context;
@@ -119,11 +121,19 @@ export class WindlineAgent {
     return agent;
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    const queued = this.store.db.query("SELECT run_id FROM queue").all() as Array<{ run_id: string }>;
+    this.store.db.query("DELETE FROM queue").run();
+    for (const { run_id: runId } of queued) this.finishQueuedRun(runId, "cancelled", "Plugin stopped before the run started.");
     for (const active of this.activeRuns.values()) active.controller.abort();
-    await Promise.allSettled([...this.workers.values()]);
-    this.callbacks.clear();
-    this.store.close();
+    this.closePromise = (async () => {
+      await Promise.allSettled([...this.workers.values()]);
+      this.callbacks.clear();
+      this.store.close();
+    })();
+    return this.closePromise;
   }
 
   scope(): AgentScopeProvider {
@@ -407,6 +417,7 @@ export class WindlineAgent {
   }
 
   private async sendMessage(call: CallInfo, input: SendMessageInput, opts?: SendMessageOptions): Promise<SendMessageResult> {
+    if (this.closing) throw new Error("windline-agent is stopping.");
     const session = this.sessionForUser(input.sessionId, input.delegation);
     if (!Array.isArray(input.parts) || input.parts.length === 0) throw new TypeError("Message parts must be a non-empty array.");
     const delivery = input.delivery ?? "queue";
@@ -642,9 +653,21 @@ export class WindlineAgent {
 
   private scheduleDrain(sessionId: string): void {
     if (this.workers.has(sessionId)) return;
-    const worker = Promise.resolve().then(() => this.drainSession(sessionId)).finally(() => {
+    let failed = false;
+    const worker = Promise.resolve().then(() => this.drainSession(sessionId)).catch((error: unknown) => {
+      failed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        this.context.log(`Run queue for session ${JSON.stringify(sessionId)} stopped: ${message}`);
+      } catch {}
+      try {
+        const rows = this.store.db.query("SELECT run_id FROM queue WHERE session_id = ?").all(sessionId) as Array<{ run_id: string }>;
+        this.store.db.query("DELETE FROM queue WHERE session_id = ?").run(sessionId);
+        for (const { run_id: runId } of rows) this.finishQueuedRun(runId, "failed", message, "agent_error");
+      } catch {}
+    }).finally(() => {
       if (this.workers.get(sessionId) === worker) this.workers.delete(sessionId);
-      if (this.hasQueuedRuns(sessionId)) this.scheduleDrain(sessionId);
+      if (!failed && !this.closing && this.hasQueuedRuns(sessionId)) this.scheduleDrain(sessionId);
     });
     this.workers.set(sessionId, worker);
   }
@@ -660,8 +683,13 @@ export class WindlineAgent {
       this.store.db.query("DELETE FROM queue WHERE id = ?").run(row.id);
       const run = getRunRow(this.store.db, row.run_id);
       if (!run || run.status !== "queued") continue;
-      if (row.kind === "turn") await this.runTurn(row, run);
-      else this.finishQueuedRun(row.run_id, "failed", "Unsupported queued run kind.");
+      try {
+        if (row.kind === "turn") await this.runTurn(row, run);
+        else this.finishQueuedRun(row.run_id, "failed", "Unsupported queued run kind.");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.failRun(row.run_id, message, "agent_error");
+      }
     }
   }
 
@@ -745,6 +773,7 @@ export class WindlineAgent {
     };
     let streamedText = "";
     let streamedReasoning = "";
+    let streamedUsage = false;
     let result: InferenceRunResult | undefined;
     let errorMessage: string | undefined;
     let errorCode: string | undefined;
@@ -755,6 +784,7 @@ export class WindlineAgent {
           read: async (attachmentId) => readAttachment(this.store.blobsDir, attachmentId, attachments.get(attachmentId)),
         },
         onEvent: (event) => {
+          if (event.type === "usage") streamedUsage = true;
           this.onInferenceEvent(queue, event, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
         },
       });
@@ -773,6 +803,11 @@ export class WindlineAgent {
 
     const text = streamedText || result?.text || "";
     const reasoning = streamedReasoning || result?.reasoning || "";
+    if (!streamedText && result?.text) safeCallback(this.callbacks.get(queue.run_id), { type: "text_delta", text: result.text });
+    if (!streamedReasoning && result?.reasoning) {
+      safeCallback(this.callbacks.get(queue.run_id), { type: "reasoning_delta", text: result.reasoning });
+    }
+    if (!streamedUsage && result?.usage) safeCallback(this.callbacks.get(queue.run_id), { type: "usage", usage: result.usage });
     const outcome = controller.signal.aborted || result?.reason === "cancelled"
       ? "cancelled"
       : result?.reason === "error" || errorMessage
@@ -874,6 +909,19 @@ export class WindlineAgent {
       errorCode,
       error,
     });
+    this.callbacks.delete(runId);
+  }
+
+  private failRun(runId: string, error: string, errorCode: string): void {
+    const endedAt = nowIso();
+    this.store.db.query(`
+      UPDATE runs SET status = 'failed', outcome = 'failed', error_code = ?, error = ?, ended_at = ?
+      WHERE id = ? AND status IN ('queued', 'running')
+    `).run(errorCode, error, endedAt, runId);
+    for (const [sessionId, active] of this.activeRuns) {
+      if (active.runId === runId) this.activeRuns.delete(sessionId);
+    }
+    safeCallback(this.callbacks.get(runId), { type: "finish", outcome: "failed", errorCode, error });
     this.callbacks.delete(runId);
   }
 
