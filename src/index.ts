@@ -1,41 +1,64 @@
 import type { AgentScopeProvider, PluginContext } from "@windline/sdk";
+import { WindlineAgent } from "./agent.js";
 
-const notImplemented = async (..._args: unknown[]): Promise<never> => {
-  throw new Error("This agent method is not available yet.");
-};
+const methodNames = [
+  "createProject",
+  "listProjects",
+  "getProject",
+  "updateProject",
+  "deleteProject",
+  "createSession",
+  "listSessions",
+  "getSession",
+  "getSessionOwner",
+  "updateSession",
+  "deleteSession",
+  "forkSession",
+  "rewindSession",
+  "getSessionMessages",
+  "getSessionState",
+  "sendMessage",
+  "runToolInSession",
+  "getRun",
+  "cancelRun",
+  "interruptSession",
+  "cancelQueuedInput",
+  "listModels",
+  "setSessionModel",
+  "compactSession",
+  "requestInteraction",
+  "respondToInteraction",
+  "getSessionUsage",
+  "searchMessages",
+] as const satisfies ReadonlyArray<keyof AgentScopeProvider>;
 
-const agentScope = {
-  createProject: notImplemented,
-  listProjects: notImplemented,
-  getProject: notImplemented,
-  updateProject: notImplemented,
-  deleteProject: notImplemented,
-  createSession: notImplemented,
-  listSessions: notImplemented,
-  getSession: notImplemented,
-  getSessionOwner: notImplemented,
-  updateSession: notImplemented,
-  deleteSession: notImplemented,
-  forkSession: notImplemented,
-  rewindSession: notImplemented,
-  getSessionMessages: notImplemented,
-  getSessionState: notImplemented,
-  sendMessage: notImplemented,
-  runToolInSession: notImplemented,
-  getRun: notImplemented,
-  cancelRun: notImplemented,
-  interruptSession: notImplemented,
-  cancelQueuedInput: notImplemented,
-  listModels: notImplemented,
-  setSessionModel: notImplemented,
-  compactSession: notImplemented,
-  requestInteraction: notImplemented,
-  respondToInteraction: notImplemented,
-  getSessionUsage: notImplemented,
-  searchMessages: notImplemented,
-} satisfies AgentScopeProvider;
+let agent: WindlineAgent | undefined;
+
+const agentScope = new Proxy(Object.create(null) as AgentScopeProvider, {
+  ownKeys: () => [...methodNames],
+  getOwnPropertyDescriptor(_target, property) {
+    if (typeof property !== "string" || !methodNames.includes(property as typeof methodNames[number])) {
+      return undefined;
+    }
+    return {
+      configurable: true,
+      enumerable: true,
+      value: (...args: unknown[]) => {
+        if (!agent) throw new Error("windline-agent has not finished initializing.");
+        const implementation = agent.scope()[property as keyof AgentScopeProvider] as (...values: unknown[]) => unknown;
+        return implementation(...args);
+      },
+    };
+  },
+});
 
 export default {
   scopes: { "agent@1": agentScope },
-  init(_context: PluginContext): void {},
+  async init(context: PluginContext): Promise<void> {
+    agent = await WindlineAgent.open(context);
+  },
+  async unload(): Promise<void> {
+    await agent?.close();
+    agent = undefined;
+  },
 };

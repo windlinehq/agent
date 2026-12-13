@@ -1,20 +1,16 @@
 import { expect, test } from "bun:test";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { startCore } from "@windline/core";
 
 test("loads windline-agent and registers agent@1", async () => {
   const home = await mkdtemp(join(tmpdir(), "windline-agent-"));
   try {
     const pluginDir = join(home, "plugins", "windline-agent");
-    const manifestUrl = new URL("../windline.json", import.meta.url);
-    const { entry }: { entry: string } = await Bun.file(manifestUrl).json();
-    const installedEntry = join(pluginDir, entry);
-
-    await mkdir(dirname(installedEntry), { recursive: true });
-    await copyFile(manifestUrl, join(pluginDir, "windline.json"));
-    await copyFile(new URL(entry, manifestUrl), installedEntry);
+    await mkdir(pluginDir, { recursive: true });
+    await copyFile(new URL("../windline.json", import.meta.url), join(pluginDir, "windline.json"));
+    await cp(new URL("../src/", import.meta.url), join(pluginDir, "src"), { recursive: true });
 
     const core = await startCore({ home });
     try {

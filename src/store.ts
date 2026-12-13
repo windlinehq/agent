@@ -311,6 +311,7 @@ export class AgentStore {
   }
 
   listSessions(options: {
+    ownerUserId?: string;
     projectId?: string;
     parentSessionId?: string;
     status?: SessionStatus;
@@ -319,6 +320,10 @@ export class AgentStore {
   }): { sessions: Session[]; nextCursor?: { createdAt: string; id: string } } {
     const clauses: string[] = [];
     const values: Array<string | number> = [];
+    if (options.ownerUserId !== undefined) {
+      clauses.push("owner_user_id = ?");
+      values.push(options.ownerUserId);
+    }
     if (options.projectId !== undefined) {
       clauses.push("project_id = ?");
       values.push(options.projectId);
@@ -541,12 +546,14 @@ export class AgentStore {
   }
 
   private projectFromRow(row: ProjectRow): Project {
+    const defaultModel = parseJson<ModelRef>(row.default_model_json);
+    const metadata = parseJson<Record<string, unknown>>(row.metadata_json);
     return {
       id: row.id,
       name: row.name,
       workspaceDir: row.workspace_dir,
-      ...(parseJson<ModelRef>(row.default_model_json) ? { defaultModel: parseJson<ModelRef>(row.default_model_json)! } : {}),
-      ...(parseJson<Record<string, unknown>>(row.metadata_json) ? { metadata: parseJson<Record<string, unknown>>(row.metadata_json)! } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
+      ...(metadata ? { metadata } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -594,7 +601,6 @@ export class AgentStore {
 export function decodeRunRow(row: RunRow): RunRecord {
   const usage = parseJson<TokenUsage>(row.usage_json);
   const toolResult = parseJson<ToolResult>(row.tool_result_json);
-  const model = parseJson<ModelRef>(row.model_json);
   return {
     runId: row.id,
     sessionId: row.session_id,
@@ -617,7 +623,6 @@ export function decodeRunRow(row: RunRow): RunRecord {
     createdAt: row.created_at,
     ...(row.started_at === null ? {} : { startedAt: row.started_at }),
     ...(row.ended_at === null ? {} : { endedAt: row.ended_at }),
-    ...(model ? {} : {}),
   };
 }
 
