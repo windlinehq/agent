@@ -1,0 +1,6 @@
+{
+  "name": "windline-agent",
+  "entry": "src/index.ts",
+  "provides": ["agent@1"],
+  "want": ["inference@1", "tools@1", "context@1"]
+}
