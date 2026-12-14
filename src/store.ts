@@ -133,6 +133,11 @@ const schema = `
   CREATE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
   CREATE INDEX IF NOT EXISTS messages_run ON messages(run_id);
 
+  CREATE TABLE IF NOT EXISTS message_metadata (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    headers_json TEXT NOT NULL
+  );
+
   CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,
     session_id UNINDEXED,
@@ -434,6 +439,19 @@ export class AgentStore {
 
   getMessageRow(id: string, sessionId: string): MessageRow | null {
     return this.db.query("SELECT * FROM messages WHERE id = ? AND session_id = ?").get(id, sessionId) as MessageRow | null;
+  }
+
+  setMessageHeaders(messageId: string, headers: Record<string, string>): void {
+    this.db.query(`
+      INSERT INTO message_metadata (message_id, headers_json) VALUES (?, ?)
+      ON CONFLICT(message_id) DO UPDATE SET headers_json = excluded.headers_json
+    `).run(messageId, JSON.stringify(headers));
+  }
+
+  getMessageHeaders(messageId: string): Record<string, string> | undefined {
+    const row = this.db.query("SELECT headers_json FROM message_metadata WHERE message_id = ?")
+      .get(messageId) as { headers_json: string } | null;
+    return row ? JSON.parse(row.headers_json) as Record<string, string> : undefined;
   }
 
   insertMessage(input: {

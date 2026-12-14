@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type {
   AgentModelSwitchEvent,
+  AgentCompactEvent,
   AgentInteractionEvent,
   AgentPreInteractionEvent,
   AgentRunEndedEvent,
@@ -13,6 +14,7 @@ import type {
   CompactSessionOptions,
   CompactSessionResult,
   ContextHandoff,
+  CompactionReport,
   ContextPullRequest,
   CreateProjectInput,
   CreateSessionInput,
@@ -24,6 +26,7 @@ import type {
   InferenceToolSpec,
   InferenceRunRequest,
   InferenceRunResult,
+  InferenceMessage,
   InferenceStreamEvent,
   InferenceToolBridge,
   InteractionRequest,
@@ -88,6 +91,7 @@ type ToolPayload = {
 };
 type ResolvedTool = { provider: string; spec: ToolSpec };
 class ToolResolutionError extends Error {}
+class CompactionUnavailableError extends Error {}
 type HandoffMessageRow = {
   id: string;
   session_id: string;
@@ -104,6 +108,8 @@ type HandoffMessageRow = {
   created_at: string;
   run_kind: "turn" | "tool" | null;
   run_outcome: "completed" | "cancelled" | "failed" | null;
+  run_status: "queued" | "running" | "completed" | "cancelled" | "failed" | null;
+  run_order: number | null;
   origin_provider: string | null;
   origin_model_json: string | null;
 };
@@ -145,6 +151,7 @@ const eventEditableFields = {
   "agent@1:AgentInteraction": [],
   "agent@1:ModelSwitch": ["/toModel"],
   "agent@1:RunEnded": [],
+  "agent@1:Compact": ["/model"],
 } as const;
 
 const defaultPageSize = 50;
@@ -260,6 +267,10 @@ export class WindlineAgent {
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
   private readonly workers = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly compactingSessions = new Set<string>();
+  private readonly compactionControllers = new Map<string, AbortController>();
+  private readonly manualCompactions = new Map<string, Promise<CompactSessionResult>>();
+  private readonly warnedCompactionProviders = new Set<string>();
   private readonly pendingInteractions = new Map<string, PendingInteraction>();
   private readonly interactionGates = new Map<string, InteractionGate>();
   private readonly settledInteractions = new Map<string, "expired" | "duplicate" | "not_found">();
@@ -298,8 +309,9 @@ export class WindlineAgent {
       active.controller.abort();
       this.cancelToolProvider(active, "Plugin stopped.");
     }
+    for (const controller of this.compactionControllers.values()) controller.abort();
     this.closePromise = (async () => {
-      await Promise.allSettled([...this.workers.values()]);
+      await Promise.allSettled([...this.workers.values(), ...this.manualCompactions.values()]);
       this.callbacks.clear();
       this.store.close();
     })();
@@ -331,7 +343,7 @@ export class WindlineAgent {
       cancelQueuedInput: (_call, sessionId, inputId, opts) => this.cancelQueuedInput(sessionId, inputId, opts),
       listModels: (_call, filter) => this.listModels(filter),
       setSessionModel: (call, sessionId, model, opts) => this.setSessionModel(call, sessionId, model, opts),
-      compactSession: () => this.notAvailable("compactSession"),
+      compactSession: (call, sessionId, opts) => this.compactSession(call, sessionId, opts),
       requestInteraction: (call, input) => this.requestInteraction(call, input),
       respondToInteraction: (call, interactionId, response) => this.respondToInteraction(call, interactionId, response),
       getSessionUsage: (_call, sessionId, opts) => this.getSessionUsage(sessionId, opts),
@@ -500,7 +512,7 @@ export class WindlineAgent {
       SELECT * FROM messages WHERE session_id = ? AND reverted = 0 ORDER BY seq
     `).all(sessionId) as Array<{ id: string; seq: number; role: Message["role"]; kind: Message["kind"];
       untrusted: number; caller: string; owner_user_id: string; trigger_owner_user_id: string | null;
-      parts_json: string; aborted: number; created_at: string }>;
+      run_id: string | null; parts_json: string; aborted: number; created_at: string }>;
     const selected = opts.upToMessageId === undefined
       ? sourceRows.at(-1)
       : sourceRows.find((message) => message.id === opts.upToMessageId);
@@ -520,8 +532,9 @@ export class WindlineAgent {
       for (const message of sourceRows) {
         if (message.seq > selected.seq) break;
         const parts = JSON.parse(message.parts_json) as MessagePart[];
+        const forkMessageId = newId();
         this.store.insertMessage({
-          id: newId(),
+          id: forkMessageId,
           sessionId: forkId,
           role: message.role,
           kind: message.kind,
@@ -529,10 +542,13 @@ export class WindlineAgent {
           caller: message.caller,
           ownerUserId: message.owner_user_id,
           ...(message.trigger_owner_user_id ? { triggerOwnerUserId: message.trigger_owner_user_id } : {}),
+          ...(message.run_id ? { runId: message.run_id } : {}),
           parts,
           ...(message.aborted ? { aborted: true } : {}),
           createdAt: message.created_at,
         });
+        const headers = this.store.getMessageHeaders(message.id);
+        if (headers) this.store.setMessageHeaders(forkMessageId, headers);
       }
     }
     return Promise.resolve(fork);
@@ -579,7 +595,7 @@ export class WindlineAgent {
       session,
       ...(effectiveModel ? { effectiveModel } : {}),
       ...(running ? { activeRunId: running.id } : {}),
-      compacting: false,
+      compacting: this.compactingSessions.has(sessionId),
       queuedInputs: queue.map((row) => ({
         inputId: (JSON.parse(row.payload_json) as TurnPayload).inputId ?? row.run_id,
         runId: row.run_id,
@@ -599,6 +615,10 @@ export class WindlineAgent {
     if (delivery !== "queue" && delivery !== "interrupt") throw new TypeError("Delivery must be queue or interrupt.");
     const kind = input.kind ?? "user";
     if (kind !== "user" && kind !== "internal") throw new TypeError("Message kind must be user or internal.");
+    if (input.headers !== undefined && (!isRecord(input.headers) ||
+        Object.values(input.headers).some((value) => typeof value !== "string"))) {
+      throw new TypeError("Message headers must be a record of strings.");
+    }
 
     const runId = newId();
     const inputId = newId();
@@ -629,6 +649,7 @@ export class WindlineAgent {
       runId,
       parts,
     });
+    if (input.headers) this.store.setMessageHeaders(messageId, input.headers);
     this.store.db.query(`
       INSERT INTO runs (
         id, session_id, kind, inference_provider, model_json, owner_user_id,
@@ -1043,6 +1064,7 @@ export class WindlineAgent {
   }> {
     const active = this.activeRuns.get(sessionId);
     active?.controller.abort();
+    this.compactionControllers.get(sessionId)?.abort();
     if (active) this.cancelToolProvider(active, "Session interrupted.");
     this.cancelInteractions((pending) => pending.sessionId === sessionId);
     const queued = this.store.db.query("SELECT run_id, kind, payload_json FROM queue WHERE session_id = ? ORDER BY created_at, id")
@@ -1124,6 +1146,421 @@ export class WindlineAgent {
     return session.model ?? project?.defaultModel ?? resolveConfiguredModel(this.context.config.defaultModel);
   }
 
+  private compactSession(call: CallInfo, sessionId: string, opts: CompactSessionOptions): Promise<CompactSessionResult> {
+    const session = this.sessionForUser(sessionId, opts?.delegation);
+    if (opts.instructions !== undefined && typeof opts.instructions !== "string") {
+      throw new TypeError("Compaction instructions must be a string.");
+    }
+    validateModel(opts.model);
+    const pending = this.manualCompactions.get(sessionId);
+    if (pending) return pending;
+    const task = this.compactWithQueueLock(session, call.caller, opts).finally(() => {
+      if (this.manualCompactions.get(sessionId) === task) this.manualCompactions.delete(sessionId);
+    });
+    this.manualCompactions.set(sessionId, task);
+    return task;
+  }
+
+  private async compactWithQueueLock(
+    session: Session,
+    caller: string,
+    opts: CompactSessionOptions,
+  ): Promise<CompactSessionResult> {
+    this.compactingSessions.add(session.id);
+    try {
+      const worker = this.workers.get(session.id);
+      if (worker) await worker;
+      if (this.closing) throw new Error("windline-agent is stopping.");
+      const project = this.store.getProject(session.projectId);
+      const model = opts.model ?? this.resolveSessionModel(session, project ?? undefined);
+      if (!model) throw new Error("No model is configured for this session, project, or plugin.");
+      const controller = new AbortController();
+      this.compactionControllers.set(session.id, controller);
+      try {
+        return await this.performCompaction({
+          session,
+          project: project ?? undefined,
+          model,
+          trigger: "manual",
+          caller,
+          ...(opts.instructions === undefined ? {} : { instructions: opts.instructions }),
+          signal: controller.signal,
+        });
+      } finally {
+        if (this.compactionControllers.get(session.id) === controller) this.compactionControllers.delete(session.id);
+      }
+    } finally {
+      this.compactingSessions.delete(session.id);
+      if (!this.closing && this.hasQueuedRuns(session.id)) this.scheduleDrain(session.id);
+    }
+  }
+
+  private async maybeAutoCompact(
+    queue: QueueRow,
+    session: Session,
+    project: Project | undefined,
+    model: ModelRef,
+    built: Awaited<ReturnType<WindlineAgent["buildTurnHandoff"]>>,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    try {
+      const capabilities = await this.context.scopes.call("inference@1", model.provider, "getCapabilities") as {
+        triggersOwnCompaction?: boolean;
+        exposesCompactionBoundary?: boolean;
+      };
+      if (capabilities?.triggersOwnCompaction) {
+        if (!capabilities.exposesCompactionBoundary) this.warnCompactionContinuity(model.provider);
+        return false;
+      }
+    } catch {
+      // Older or minimal providers can still use agent-managed compaction.
+    }
+    const contextWindow = built.modelInfo?.contextWindow;
+    if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow < 1) return false;
+    const configuredThreshold = this.context.config.compactionThreshold;
+    const threshold = typeof configuredThreshold === "number" && configuredThreshold > 0 && configuredThreshold <= 1
+      ? configuredThreshold
+      : 0.8;
+    let shouldCompact = built.historyTokens + built.systemPromptTokens + built.toolSchemaTokens + built.attachmentTokens
+      >= contextWindow * threshold;
+    let targetHistoryTokens: number | undefined;
+    if (built.contextProvider) {
+      const budget = await this.context.scopes.call("context@1", built.contextProvider, "computeBudget", {
+        contextWindow,
+        ...(built.modelInfo?.maxOutputTokens === undefined ? {} : { maxOutputTokens: built.modelInfo.maxOutputTokens }),
+        systemPromptTokens: built.systemPromptTokens,
+        historyTokens: built.historyTokens,
+        toolSchemaTokens: built.toolSchemaTokens,
+        attachmentTokens: built.attachmentTokens,
+        ...(built.modelInfo?.maxOutputTokens === undefined ? {} : { completionReserveTokens: built.modelInfo.maxOutputTokens }),
+      }) as { shouldCompact: boolean; targetHistoryTokens: number; reservedOutputTokens: number };
+      if (budget && typeof budget.shouldCompact === "boolean") shouldCompact ||= budget.shouldCompact;
+      if (budget && Number.isFinite(budget.targetHistoryTokens) && budget.targetHistoryTokens >= 0) {
+        targetHistoryTokens = budget.targetHistoryTokens;
+      }
+    }
+    if (!shouldCompact || signal.aborted) return false;
+    this.compactingSessions.add(session.id);
+    try {
+      try {
+        await this.performCompaction({
+          session,
+          project,
+          model,
+          trigger: "auto",
+          caller: this.context.name,
+          runId: queue.run_id,
+          triggerMessageId: queue.message_id ?? undefined,
+          ...(targetHistoryTokens === undefined ? {} : { targetHistoryTokens }),
+          signal,
+        });
+      } catch (error) {
+        if (error instanceof CompactionUnavailableError) return false;
+        throw error;
+      }
+    } finally {
+      this.compactingSessions.delete(session.id);
+    }
+    return true;
+  }
+
+  private async performCompaction(input: {
+    session: Session;
+    project?: Project;
+    model: ModelRef;
+    trigger: "auto" | "overflow" | "manual";
+    caller: string;
+    runId?: string;
+    instructions?: string;
+    triggerMessageId?: string;
+    targetHistoryTokens?: number;
+    signal: AbortSignal;
+  }): Promise<CompactSessionResult> {
+    const history = this.readCompactionHistory(input.session.id);
+    let prompt = "Summarize the earlier conversation so a new model can continue it. Preserve decisions, constraints, unresolved questions, important facts, and tool outcomes. Do not invent details.";
+    let preserveRecentTokens = 1_000;
+    const contextProvider = this.context.scopes.providers("context@1")[0];
+    if (contextProvider) {
+      const contextPrompt = await this.context.scopes.call("context@1", contextProvider, "getCompactionPrompt", {
+        sessionId: input.session.id,
+        workspaceDir: input.project?.workspaceDir ?? "",
+        ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
+      }) as { systemPrompt: string; preserveRecentTokens: number };
+      if (contextPrompt && typeof contextPrompt.systemPrompt === "string" &&
+          Number.isFinite(contextPrompt.preserveRecentTokens) && contextPrompt.preserveRecentTokens >= 0) {
+        prompt = contextPrompt.systemPrompt;
+        preserveRecentTokens = contextPrompt.preserveRecentTokens;
+      }
+    } else if (input.instructions) {
+      prompt = `${prompt}\n\nAdditional instructions:\n${input.instructions}`;
+    }
+
+    const selected = await this.selectCompactionPrefix(history.rows, input.triggerMessageId, preserveRecentTokens, input.targetHistoryTokens);
+    if (selected.rows.length === 0) throw new CompactionUnavailableError("There is not enough older conversation history to compact.");
+    if (input.signal.aborted) throw new Error("Compaction was cancelled.");
+    const compactionId = newId();
+    const covers = selected.rows.at(-1)!;
+    const event: AgentCompactEvent = {
+      sessionId: input.session.id,
+      compactionId,
+      trigger: input.trigger,
+      messageCount: selected.rows.length,
+      model: input.model,
+      ownerUserId: input.session.ownerUserId,
+      caller: input.caller,
+    };
+    let privateResult: CompactSessionResult | undefined;
+    const emitted = await this.context.emit<AgentCompactEvent, {
+      compactionId: string;
+      coversThroughMessageId: string;
+      trigger: "auto" | "overflow" | "manual";
+      tokensBefore?: number;
+      tokensAfter?: number;
+    }>("agent@1", "Compact", event, async (envelope) => {
+      const selectedModel = envelope.data.model ?? input.model;
+      validateModel(selectedModel);
+      const summaryInput = selected.rows.map((row) => ({
+        id: row.id,
+        role: row.role,
+        parts: [{ type: "text", text: this.compactionMessageText(row) }],
+      })) as InferenceMessage[];
+      const summaryResult = await this.callInference(selectedModel.provider, {
+        runId: input.runId,
+        ownerUserId: input.session.ownerUserId,
+        workspaceDir: input.project?.workspaceDir,
+        model: selectedModel.model,
+        ...(selectedModel.effort ? { effort: selectedModel.effort } : {}),
+        ...(selectedModel.fast === undefined ? {} : { fast: selectedModel.fast }),
+        systemPrompt: prompt,
+        messages: summaryInput,
+        allowNativeTools: false,
+      }, {
+        signal: input.signal,
+        attachments: { read: async () => { throw new Error("Compaction summaries do not request transcript attachments."); } },
+        onEvent: () => {},
+      });
+      if (summaryResult.error || summaryResult.reason === "error" || !summaryResult.text.trim()) {
+        throw new Error(summaryResult.error?.message ?? "The compaction provider returned no summary.");
+      }
+      const tokensBefore = selected.totalTokens;
+      const summaryTokens = await this.estimateTextTokens(summaryResult.text);
+      const tokensAfter = Math.max(summaryTokens, selected.remainingTokens);
+      const result = this.persistCompaction({
+        id: compactionId,
+        session: input.session,
+        runId: input.runId,
+        coversThroughSeq: covers.seq,
+        coversThroughMessageId: covers.id,
+        trigger: input.trigger,
+        summary: summaryResult.text,
+        ...(tokensBefore === undefined ? {} : { tokensBefore }),
+        ...(tokensAfter === undefined ? {} : { tokensAfter }),
+      });
+      privateResult = {
+        compactionId,
+        coversThroughMessageId: covers.id,
+        summary: result.summary,
+        ...(tokensBefore === undefined ? {} : { tokensBefore }),
+        ...(tokensAfter === undefined ? {} : { tokensAfter }),
+      };
+      return {
+        compactionId,
+        coversThroughMessageId: covers.id,
+        trigger: input.trigger,
+        ...(tokensBefore === undefined ? {} : { tokensBefore }),
+        ...(tokensAfter === undefined ? {} : { tokensAfter }),
+      };
+    }, { editableFields: eventEditableFields["agent@1:Compact"] });
+    if (emitted.cancelled) throw new Error("Compaction was rejected.");
+    if (!emitted.result || !privateResult) throw new Error("Compaction did not produce a summary.");
+    return privateResult;
+  }
+
+  private readCompactionHistory(sessionId: string): { rows: HandoffMessageRow[]; } {
+    const allRows = this.store.db.query(`
+      SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
+        r.status AS run_status, r.rowid AS run_order,
+        r.inference_provider AS origin_provider, r.model_json AS origin_model_json
+      FROM messages AS m LEFT JOIN runs AS r ON r.id = m.run_id
+      WHERE m.session_id = ? AND m.reverted = 0 ORDER BY m.seq
+    `).all(sessionId) as HandoffMessageRow[];
+    const marker = allRows.slice().reverse().find((row) => row.kind === "compaction");
+    if (!marker) return { rows: allRows };
+    const parts = JSON.parse(marker.parts_json) as MessagePart[];
+    const compaction = parts.find((part) => part.type === "compaction");
+    const covered = compaction?.type === "compaction"
+      ? allRows.find((row) => row.id === compaction.coversThroughMessageId)
+      : undefined;
+    return { rows: [marker, ...allRows.filter((row) => row.seq > (covered?.seq ?? 0) && row.id !== marker.id)] };
+  }
+
+  private async selectCompactionPrefix(
+    rows: HandoffMessageRow[],
+    protectedMessageId: string | undefined,
+    preserveRecentTokens: number,
+    targetHistoryTokens: number | undefined,
+  ): Promise<{ rows: HandoffMessageRow[]; totalTokens: number; remainingTokens: number }> {
+    const tokenCounts = await Promise.all(rows.map((row) => this.estimateTextTokens(this.compactionMessageText(row))));
+    const totalTokens = tokenCounts.reduce((sum, value) => sum + value, 0);
+    const keepAtLeast = Math.max(preserveRecentTokens, targetHistoryTokens ?? 0);
+    const selected: HandoffMessageRow[] = [];
+    let remainingTokens = totalTokens;
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index]!;
+      if (row.id === protectedMessageId || remainingTokens <= keepAtLeast) break;
+      selected.push(row);
+      remainingTokens -= tokenCounts[index]!;
+    }
+    return { rows: selected, totalTokens, remainingTokens };
+  }
+
+  private compactionMessageText(row: HandoffMessageRow): string {
+    const parts = JSON.parse(row.parts_json) as MessagePart[];
+    const content = parts.flatMap((part) => {
+      if (part.type === "text" || part.type === "notice") return [part.text];
+      if (part.type === "compaction") return [part.summary];
+      if (part.type === "tool_call") return [`Tool call ${part.name}: ${JSON.stringify(part.input)}`];
+      if (part.type === "tool_result") return [part.content.map((item) => item.type === "text" ? item.text : "[non-text tool result]").join("\n")];
+      if (part.type === "file") return [`[Attachment ${part.name ?? part.blobId}, ${part.mimeType}, ${part.sizeBytes} bytes]`];
+      return [];
+    }).join("\n");
+    return `${row.role.toUpperCase()}: ${content}`;
+  }
+
+  private async estimateTextTokens(text: string): Promise<number> {
+    const provider = this.context.scopes.providers("context@1")[0];
+    if (provider) {
+      const estimate = await this.context.scopes.call("context@1", provider, "estimateTokens", text) as number;
+      if (typeof estimate === "number" && Number.isFinite(estimate) && estimate >= 0) return estimate;
+    }
+    return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+  }
+
+  private persistCompaction(input: {
+    id: string;
+    session: Session;
+    runId?: string;
+    coversThroughSeq: number;
+    coversThroughMessageId: string;
+    trigger: "auto" | "overflow" | "manual" | "provider";
+    summary: string;
+    tokensBefore?: number;
+    tokensAfter?: number;
+  }): { summary: string; inserted: boolean } {
+    const dedupeRunId = input.runId ?? input.id;
+    const transaction = this.store.db.transaction(() => {
+      const inserted = this.store.db.query(`
+        INSERT OR IGNORE INTO compactions (
+          id, session_id, run_id, covers_through_seq, covers_through_message_id,
+          trigger, summary, tokens_before, tokens_after, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.id,
+        input.session.id,
+        dedupeRunId,
+        input.coversThroughSeq,
+        input.coversThroughMessageId,
+        input.trigger,
+        input.summary,
+        input.tokensBefore ?? null,
+        input.tokensAfter ?? null,
+        nowIso(),
+      );
+      if (inserted.changes === 0) return false;
+      this.store.insertMessage({
+        id: input.id,
+        sessionId: input.session.id,
+        role: "assistant",
+        kind: "compaction",
+        caller: this.context.name,
+        ownerUserId: input.session.ownerUserId,
+        ...(input.runId ? { runId: input.runId } : {}),
+        parts: [{
+          type: "compaction",
+          compactionId: input.id,
+          coversThroughMessageId: input.coversThroughMessageId,
+          summary: input.summary,
+        }],
+      });
+      return true;
+    });
+    const inserted = transaction();
+    return { summary: input.summary, inserted };
+  }
+
+  private async persistProviderCompactions(
+    session: Session,
+    runId: string,
+    model: ModelRef,
+    reports: CompactionReport[],
+  ): Promise<void> {
+    const provider = model.provider;
+    let capabilities: { triggersOwnCompaction: boolean; exposesCompactionBoundary: boolean };
+    try {
+      capabilities = await this.context.scopes.call("inference@1", provider, "getCapabilities") as typeof capabilities;
+    } catch {
+      return;
+    }
+    if (!capabilities?.triggersOwnCompaction) return;
+    if (!capabilities.exposesCompactionBoundary) {
+      this.warnCompactionContinuity(provider);
+      return;
+    }
+    const seen = new Set<string>();
+    for (const report of reports) {
+      if (!report || typeof report.summary !== "string" || !report.summary.trim() ||
+          typeof report.coversThroughMessageId !== "string" || seen.has(report.coversThroughMessageId)) continue;
+      seen.add(report.coversThroughMessageId);
+      const covered = this.store.getMessageRow(report.coversThroughMessageId, session.id);
+      if (!covered || covered.reverted) continue;
+      const id = newId();
+      const persisted = this.persistCompaction({
+        id,
+        session,
+        runId,
+        coversThroughSeq: covered.seq,
+        coversThroughMessageId: covered.id,
+        trigger: "provider",
+        summary: report.summary,
+        ...(report.tokensBefore === undefined ? {} : { tokensBefore: report.tokensBefore }),
+        ...(report.tokensAfter === undefined ? {} : { tokensAfter: report.tokensAfter }),
+      });
+      if (!persisted.inserted) continue;
+      const event: AgentCompactEvent = {
+        sessionId: session.id,
+        compactionId: id,
+        trigger: "provider",
+        messageCount: this.countMessagesThrough(session.id, covered.seq),
+        ownerUserId: session.ownerUserId,
+        caller: this.context.name,
+      };
+      await this.context.emit<AgentCompactEvent, {
+        compactionId: string;
+        coversThroughMessageId: string;
+        trigger: "provider";
+        tokensBefore?: number;
+        tokensAfter?: number;
+      }>("agent@1", "Compact", event, () => ({
+        compactionId: id,
+        coversThroughMessageId: covered.id,
+        trigger: "provider",
+        ...(report.tokensBefore === undefined ? {} : { tokensBefore: report.tokensBefore }),
+        ...(report.tokensAfter === undefined ? {} : { tokensAfter: report.tokensAfter }),
+      }), { editableFields: [] });
+    }
+  }
+
+  private countMessagesThrough(sessionId: string, seq: number): number {
+    return (this.store.db.query("SELECT COUNT(*) AS count FROM messages WHERE session_id = ? AND seq <= ? AND reverted = 0")
+      .get(sessionId, seq) as { count: number }).count;
+  }
+
+  private warnCompactionContinuity(provider: string): void {
+    if (this.warnedCompactionProviders.has(provider)) return;
+    this.warnedCompactionProviders.add(provider);
+    try { this.context.log(`Inference provider ${JSON.stringify(provider)} compacts without exposing boundaries; transcript continuity may be degraded.`); } catch {}
+  }
+
   private getSessionUsage(sessionId: string, opts: AgentAuthOptions): Promise<SessionUsage> {
     this.sessionForUser(sessionId, opts?.delegation);
     const rows = this.store.db.query(`
@@ -1181,7 +1618,7 @@ export class WindlineAgent {
   }
 
   private scheduleDrain(sessionId: string): void {
-    if (this.workers.has(sessionId)) return;
+    if (this.workers.has(sessionId) || this.compactingSessions.has(sessionId)) return;
     let failed = false;
     const worker = Promise.resolve().then(() => this.drainSession(sessionId)).catch((error: unknown) => {
       failed = true;
@@ -1203,6 +1640,7 @@ export class WindlineAgent {
 
   private async drainSession(sessionId: string): Promise<void> {
     while (true) {
+      if (this.compactingSessions.has(sessionId)) return;
       const row = this.store.db.query(`
         SELECT * FROM queue WHERE session_id = ?
         ORDER BY CASE delivery WHEN 'interrupt' THEN 0 ELSE 1 END, created_at, rowid
@@ -1647,20 +2085,42 @@ export class WindlineAgent {
     systemPrompt?: string;
     readAttachment: (attachmentId: string, signal: AbortSignal) => Promise<{ data: string; mimeType: string }>;
     toolBridge?: InferenceToolBridge;
+    contextProvider?: string;
+    modelInfo?: ModelInfo;
+    historyTokens: number;
+    systemPromptTokens: number;
+    toolSchemaTokens: number;
+    attachmentTokens: number;
   }> {
     const allRows = this.store.db.query(`
       SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
+        r.status AS run_status, r.rowid AS run_order,
         r.inference_provider AS origin_provider, r.model_json AS origin_model_json
       FROM messages AS m
       LEFT JOIN runs AS r ON r.id = m.run_id
       WHERE m.session_id = ? AND m.reverted = 0
       ORDER BY m.seq
     `).all(session.id) as HandoffMessageRow[];
-    let latestCompaction = -1;
-    for (let index = 0; index < allRows.length; index += 1) {
-      if (allRows[index]!.kind === "compaction") latestCompaction = index;
+    const visibleRows = allRows.filter((row) => !row.run_id || row.run_id === queue.run_id || row.run_status !== "queued");
+    const latestCompaction = visibleRows.slice().reverse().find((row) => row.kind === "compaction");
+    let rows = visibleRows;
+    if (latestCompaction) {
+      const parts = JSON.parse(latestCompaction.parts_json) as MessagePart[];
+      const marker = parts.find((part) => part.type === "compaction");
+      const covered = marker?.type === "compaction"
+        ? visibleRows.find((row) => row.id === marker.coversThroughMessageId)
+        : undefined;
+      const coversThroughSeq = covered?.seq ?? 0;
+      rows = [latestCompaction, ...visibleRows.filter((row) => row.seq > coversThroughSeq && row.id !== latestCompaction.id)];
     }
-    const rows = latestCompaction < 0 ? allRows : allRows.slice(latestCompaction);
+    const compactionRow = latestCompaction;
+    const historyRows = rows.filter((row) => row !== compactionRow).sort((left, right) => {
+      if (left.run_order !== null && right.run_order !== null && left.run_order !== right.run_order) {
+        return left.run_order - right.run_order;
+      }
+      return left.seq - right.seq;
+    });
+    rows = compactionRow ? [compactionRow, ...historyRows] : historyRows;
     const fromEntryId = runRow.message_id ?? queue.message_id ?? triggerMessageId;
     if (!rows.some((row) => row.id === fromEntryId)) {
       throw new Error("The handoff input message is missing from the active transcript.");
@@ -1690,6 +2150,7 @@ export class WindlineAgent {
         timestamp: row.created_at,
         role: row.role,
         ...(row.untrusted ? { untrusted: true } : {}),
+        ...(this.store.getMessageHeaders(row.id) ? { meta: this.store.getMessageHeaders(row.id) } : {}),
       };
       let decorations: string[] = [];
       if (contextProvider) {
@@ -1727,7 +2188,9 @@ export class WindlineAgent {
         }
       }
       const kind = row.kind === "compaction" ? "compaction" : "message";
-      const status = row.aborted
+      const status = row.role === "user"
+        ? "completed"
+        : row.aborted
         ? "interrupted"
         : row.run_outcome === "cancelled"
           ? "cancelled"
@@ -1746,7 +2209,7 @@ export class WindlineAgent {
         : undefined;
       entries.push({
         id: row.id,
-        seq: row.seq,
+        seq: entries.length + 1,
         role: row.role,
         kind,
         status,
@@ -1758,7 +2221,7 @@ export class WindlineAgent {
       });
     }
 
-    const previous = this.findPreviousTurn(allRows, model);
+    const previous = session.forkedFrom ? undefined : this.findPreviousTurn(rows, model);
     const handoff: ContextHandoff = {
       version: 1,
       sessionId: session.id,
@@ -1771,6 +2234,19 @@ export class WindlineAgent {
     };
 
     let systemPrompt: string | undefined;
+    let modelInfo: ModelInfo | undefined;
+    try {
+      const models = await this.context.scopes.call("inference@1", model.provider, "listModels") as ModelInfo[];
+      if (Array.isArray(models)) modelInfo = models.find((item) => item.id === model.model);
+    } catch {
+      modelInfo = undefined;
+    }
+    const estimateFallback = (value: string): number => Math.ceil(Buffer.byteLength(value, "utf8") / 4);
+    let historyTokens = estimateFallback(canonicalJson(entries));
+    let systemPromptTokens = 0;
+    let toolSchemaTokens = estimateFallback(JSON.stringify(toolCatalog.specs));
+    const attachmentRefs = entries.flatMap((entry) => entry.parts.filter((part) => part.type === "attachment_ref"));
+    let attachmentTokens = estimateFallback(JSON.stringify(attachmentRefs));
     let toolBridge: InferenceToolBridge | undefined;
     if (toolCatalog.specs.length > 0) {
       toolBridge = {
@@ -1797,16 +2273,8 @@ export class WindlineAgent {
         }
         return value;
       };
-      const toolSchemaTokens = await estimateTokens(JSON.stringify(toolCatalog.specs));
-      const attachmentRefs = entries.flatMap((entry) => entry.parts.filter((part) => part.type === "attachment_ref"));
-      const attachmentTokens = await estimateTokens(JSON.stringify(attachmentRefs));
-      let modelInfo: ModelInfo | undefined;
-      try {
-        const models = await this.context.scopes.call("inference@1", model.provider, "listModels") as ModelInfo[];
-        if (Array.isArray(models)) modelInfo = models.find((item) => item.id === model.model);
-      } catch {
-        modelInfo = undefined;
-      }
+      toolSchemaTokens = await estimateTokens(JSON.stringify(toolCatalog.specs));
+      attachmentTokens = await estimateTokens(JSON.stringify(attachmentRefs));
       const promptRequest: ContextPullRequest = {
         sessionId: session.id,
         projectId: session.projectId,
@@ -1825,19 +2293,33 @@ export class WindlineAgent {
       if (!prompt || typeof prompt.rendered !== "string") throw new TypeError("context@1 returned an invalid system prompt.");
       systemPrompt = prompt.rendered;
       handoff.systemPromptHash = sha256(systemPrompt);
+      systemPromptTokens = await estimateTokens(systemPrompt);
+      historyTokens = await estimateTokens(canonicalJson(entries));
       handoff.estimates = {
-        systemPromptTokens: await estimateTokens(systemPrompt),
+        systemPromptTokens,
         toolSchemaTokens,
-        inputTokens: await estimateTokens(canonicalJson(entries)),
+        inputTokens: historyTokens,
       };
+    } else {
+      systemPrompt = "You are an assistant. Follow the user's instructions and use available tools only when needed.";
+      systemPromptTokens = estimateFallback(systemPrompt);
+      handoff.systemPromptHash = sha256(systemPrompt);
     }
 
     return {
       handoff,
       ...(systemPrompt === undefined ? {} : { systemPrompt }),
+      ...(contextProvider ? { contextProvider } : {}),
+      ...(modelInfo ? { modelInfo } : {}),
+      historyTokens,
+      systemPromptTokens,
+      toolSchemaTokens,
+      attachmentTokens,
       readAttachment: async (attachmentId, signal) => {
         if (signal.aborted) throw new Error("Attachment read was cancelled.");
-        const value = await readAttachment(this.store.blobsDir, attachmentId, attachments.get(attachmentId));
+        const mimeType = attachments.get(attachmentId);
+        if (!mimeType) throw new Error("Attachment is not part of this handoff.");
+        const value = await readAttachment(this.store.blobsDir, attachmentId, mimeType);
         if (signal.aborted) throw new Error("Attachment read was cancelled.");
         return value;
       },
@@ -1947,7 +2429,17 @@ export class WindlineAgent {
     try {
       const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive);
       this.persistToolResult(session, queue, payload, result, resolved.spec.name);
-      return result;
+      const projected = await this.transformHandoffParts("tool", [{
+        type: "tool_result",
+        callId,
+        name: resolved.spec.name,
+        content: result.content,
+        ...(result.isError === undefined ? {} : { isError: result.isError }),
+        ...(result.errorCode === undefined ? {} : { errorCode: result.errorCode }),
+        ...(result.cancelled === undefined ? {} : { cancelled: result.cancelled }),
+      }], this.transformSnapshot);
+      const transformedResult = projected.find((part) => part.type === "tool_result");
+      return transformedResult?.type === "tool_result" ? { ...result, content: transformedResult.content } : result;
     } finally {
       active.controller.signal.removeEventListener("abort", abortTool);
       signal.removeEventListener("abort", abortTool);
@@ -1989,39 +2481,77 @@ export class WindlineAgent {
     let errorMessage: string | undefined;
     let errorCode: string | undefined;
     try {
-      const built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
-      const request: InferenceRunRequest = {
-        runId: queue.run_id,
-        ownerUserId: session.ownerUserId,
-        workspaceDir: project?.workspaceDir,
-        model: model.model,
-        ...(model.effort ? { effort: model.effort } : {}),
-        ...(model.fast === undefined ? {} : { fast: model.fast }),
-        allowNativeTools: false,
-        ...(payload.outputSchema ? { outputSchema: payload.outputSchema } : {}),
-        ...(built.systemPrompt === undefined ? {} : { systemPrompt: built.systemPrompt }),
-        handoff: built.handoff,
-      };
-      const inferenceResult = await this.callInference(model.provider, request, {
-        signal: controller.signal,
-        attachments: { read: built.readAttachment },
-        ...(built.toolBridge ? { tools: built.toolBridge } : {}),
-        onEvent: (event) => {
-          if (event.type === "usage") streamedUsage = true;
-          this.onInferenceEvent(queue, event, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
-        },
-      });
-      result = inferenceResult;
-      if (inferenceResult.error) {
-        errorCode = inferenceResult.error.code;
-        errorMessage = inferenceResult.error.message;
-      } else if (inferenceResult.reason === "error") {
-        errorCode = "inference_error";
-        errorMessage = "The inference provider ended the run with an error.";
+      let retriedOverflow = false;
+      while (true) {
+        let built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
+        if (!retriedOverflow && await this.maybeAutoCompact(queue, session, project ?? undefined, model, built, controller.signal)) {
+          built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
+        }
+        const reports: CompactionReport[] = [];
+        const request: InferenceRunRequest = {
+          runId: queue.run_id,
+          ownerUserId: session.ownerUserId,
+          workspaceDir: project?.workspaceDir,
+          model: model.model,
+          ...(model.effort ? { effort: model.effort } : {}),
+          ...(model.fast === undefined ? {} : { fast: model.fast }),
+          allowNativeTools: false,
+          ...(payload.outputSchema ? { outputSchema: payload.outputSchema } : {}),
+          ...(built.systemPrompt === undefined ? {} : { systemPrompt: built.systemPrompt }),
+          handoff: built.handoff,
+        };
+        const inferenceResult = await this.callInference(model.provider, request, {
+          signal: controller.signal,
+          attachments: { read: built.readAttachment },
+          ...(built.toolBridge ? { tools: built.toolBridge } : {}),
+          onEvent: (event) => {
+            if (event.type === "usage") streamedUsage = true;
+            if (event.type === "compaction") reports.push(event.report);
+            this.onInferenceEvent(queue, event, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
+          },
+        });
+        result = inferenceResult;
+        await this.persistProviderCompactions(session, queue.run_id, model, [
+          ...reports,
+          ...(inferenceResult.compactions ?? []),
+        ]);
+        if (inferenceResult.error) {
+          errorCode = inferenceResult.error.code;
+          errorMessage = inferenceResult.error.message;
+        } else if (inferenceResult.reason === "error") {
+          errorCode = "inference_error";
+          errorMessage = "The inference provider ended the run with an error.";
+        } else {
+          errorCode = undefined;
+          errorMessage = undefined;
+        }
+        if (errorCode !== "context_overflow" || retriedOverflow || controller.signal.aborted) break;
+        this.compactingSessions.add(session.id);
+        try {
+          await this.performCompaction({
+            session,
+            project: project ?? undefined,
+            model,
+            trigger: "overflow",
+            caller: this.context.name,
+            runId: queue.run_id,
+            triggerMessageId: message.id,
+            signal: controller.signal,
+          });
+        } finally {
+          this.compactingSessions.delete(session.id);
+        }
+        retriedOverflow = true;
+        streamedText = "";
+        streamedReasoning = "";
+        streamedUsage = false;
+        result = undefined;
+        errorCode = undefined;
+        errorMessage = undefined;
       }
     } catch (error) {
       errorMessage = error instanceof Error ? error.message : String(error);
-      errorCode = controller.signal.aborted ? "cancelled" : "provider_error";
+      errorCode = controller.signal.aborted ? "cancelled" : error instanceof CompactionUnavailableError ? "context_overflow" : "provider_error";
     }
 
     const text = streamedText || result?.text || "";
