@@ -2934,9 +2934,11 @@ export class WindlineAgent {
     });
     rows = compactionRow ? [compactionRow, ...historyRows] : historyRows;
     const fromEntryId = runRow.message_id ?? queue.message_id ?? triggerMessageId;
-    if (!rows.some((row) => row.id === fromEntryId)) {
+    const inputIndex = rows.findIndex((row) => row.id === fromEntryId);
+    if (inputIndex < 0) {
       throw new Error("The handoff input message is missing from the active transcript.");
     }
+    rows = rows.slice(0, inputIndex + 1);
 
     const toolCatalog = await this.discoverTurnTools();
     let contextProvider: string | undefined;
