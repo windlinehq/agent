@@ -516,3 +516,20 @@ test("compaction preserves untrusted input when replaying it to inference", asyn
     expect(replay).toMatchObject({ id: turn.messageId, untrusted: true });
   }, { [model.provider]: withCapabilities(provider) }, { contextProvider });
 });
+
+test("turn and compaction token estimates keep transcript bodies out of context", async () => {
+  const estimates: string[] = [];
+  const provider = inference(async () => ({ reason: "stop", text: "private answer" }));
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "private input" }]);
+    await turn.done;
+    await scope.compactSession(surface, session.id, ownerProof);
+    expect(estimates.filter(text => /private (input|answer)/.test(text))).toEqual([]);
+  }, { [model.provider]: withCapabilities(provider) }, {
+    contextProvider: {
+      ...contextProvider,
+      async estimateTokens(_call, text) { estimates.push(text); return 10; },
+    },
+  });
+});
