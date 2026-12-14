@@ -145,3 +145,20 @@ test("a provisioned subagent tool can send input to a child using its active par
     principalGrants: { [subagent.caller]: ["agent.subagents.spawn"] },
   });
 });
+
+test("a delegated reader can list and search a shared session through a separate caller", async () => {
+  const grants: string[] = [];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    grants.push(`agent.sessions.${session.id}.read`);
+    const turn = await send(scope, session.id, [{ type: "text", text: "searchable" }]);
+    await turn.done;
+    expect((await scope.getSession(surface, session.id, otherProof))?.id).toBe(session.id);
+    const listed = await scope.listSessions(surface, otherProof);
+    const hits = await scope.searchMessages(surface, { text: "searchable", ...otherProof });
+    expect({ listed: listed.sessions.map(item => item.id), hits: hits.map(item => item.messageId) })
+      .toEqual({ listed: [session.id], hits: [turn.messageId] });
+  }, { [model.provider]: inference(async () => ({ reason: "stop", text: "answer" })) }, {
+    userGrants: { "other-user": grants },
+  });
+});

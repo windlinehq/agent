@@ -57,7 +57,10 @@ function context(
   { tools = {}, config = {}, userGrants = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent }: FixtureOptions,
 ): PluginContext {
   const proofs = new Map([[ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
-  const check = ({ permission, delegation, userId, principal }: PermissionCheckInput) => {
+  const check = ({ permission, delegation, userId, principal, caller }: PermissionCheckInput) => {
+    if (delegation !== undefined && caller !== undefined && caller.split(":", 2).join(":") !== `plugin:${pluginName}`) {
+      return { allowed: false, reason: "Delegation caller mismatch." };
+    }
     const subject = delegation === undefined ? userId : proofs.get(delegation);
     const grants = subject
       ? userGrants[subject] ?? ([...proofs.values()].includes(subject) ? defaultUserGrants : [])
