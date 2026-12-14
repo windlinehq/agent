@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type {
   AgentModelSwitchEvent,
   AgentCompactEvent,
@@ -492,23 +493,40 @@ export class WindlineAgent {
     return resolveConfiguredModel(this.context.config.summarizerModel);
   }
 
-  private configuredWorkspaceRoots(): string[] | undefined {
+  private async canonicalWorkspacePath(path: string): Promise<string> {
+    let current = resolve(path);
+    const missing: string[] = [];
+    while (true) {
+      try {
+        return resolve(await realpath(current), ...missing.reverse());
+      } catch (error) {
+        const code = isRecord(error) && typeof error.code === "string" ? error.code : undefined;
+        if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+        const parent = dirname(current);
+        if (parent === current) throw error;
+        missing.push(basename(current));
+        current = parent;
+      }
+    }
+  }
+
+  private async configuredWorkspaceRoots(): Promise<string[] | undefined> {
     const value = this.context.config.allowedWorkspaceRoots;
     if (value === undefined) return undefined;
     if (!Array.isArray(value)) throw new TypeError("allowedWorkspaceRoots config must be an array.");
-    return value.map((root) => {
+    return Promise.all(value.map(async (root) => {
       if (typeof root !== "string" || !isAbsolute(root)) {
         throw new TypeError("allowedWorkspaceRoots entries must be absolute paths.");
       }
-      return resolve(root);
-    });
+      return this.canonicalWorkspacePath(root);
+    }));
   }
 
-  private validateWorkspaceDir(workspaceDir: string): string {
+  private async validateWorkspaceDir(workspaceDir: string): Promise<string> {
     validateString(workspaceDir, "Workspace directory");
     if (!isAbsolute(workspaceDir)) throw new TypeError("Workspace directory must be an absolute path.");
-    const canonical = resolve(workspaceDir);
-    const roots = this.configuredWorkspaceRoots();
+    const canonical = await this.canonicalWorkspacePath(workspaceDir);
+    const roots = await this.configuredWorkspaceRoots();
     if (roots && !roots.some((root) => pathIsWithin(root, canonical))) {
       throw new PermissionDeniedError("Workspace directory is outside the configured allowedWorkspaceRoots.");
     }
@@ -681,18 +699,18 @@ export class WindlineAgent {
     return session;
   }
 
-  private createProject(input: CreateProjectInput): Promise<Project> {
+  private async createProject(input: CreateProjectInput): Promise<Project> {
     this.verify(input.delegation);
     validateString(input.name, "Project name");
-    const workspaceDir = this.validateWorkspaceDir(input.workspaceDir);
+    const workspaceDir = await this.validateWorkspaceDir(input.workspaceDir);
     validateModel(input.defaultModel);
-    return Promise.resolve(this.store.createProject({
+    return this.store.createProject({
       id: newId(),
       name: input.name.trim(),
       workspaceDir,
       ...(input.defaultModel ? { defaultModel: input.defaultModel } : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
-    }));
+    });
   }
 
   private listProjects(opts: AgentAuthOptions): Promise<Project[]> {
@@ -705,14 +723,14 @@ export class WindlineAgent {
     return Promise.resolve(this.store.getProject(projectId));
   }
 
-  private updateProject(projectId: string, patch: UpdateProjectPatch, opts: AgentAuthOptions): Promise<Project> {
+  private async updateProject(projectId: string, patch: UpdateProjectPatch, opts: AgentAuthOptions): Promise<Project> {
     this.verify(opts?.delegation);
     if (patch.name !== undefined) validateString(patch.name, "Project name");
     const normalizedPatch = patch.workspaceDir === undefined
       ? patch
-      : { ...patch, workspaceDir: this.validateWorkspaceDir(patch.workspaceDir) };
+      : { ...patch, workspaceDir: await this.validateWorkspaceDir(patch.workspaceDir) };
     validateModel(patch.defaultModel);
-    return Promise.resolve(this.store.updateProject(projectId, normalizedPatch));
+    return this.store.updateProject(projectId, normalizedPatch);
   }
 
   private async deleteProject(projectId: string, opts: AgentAuthOptions): Promise<void> {
@@ -1973,6 +1991,17 @@ export class WindlineAgent {
           parts: [{ type: "text" as const, text: this.compactionMessageText(row, transformedParts) }],
         };
       })) as InferenceMessage[];
+      const capabilities = await this.context.scopes.call(
+        "inference@1", selectedModel.provider, "getCapabilities",
+      ) as ProviderCapabilities;
+      if (!capabilities || typeof capabilities.canDisableNativeTools !== "boolean" ||
+          typeof capabilities.nativeToolsDisabled !== "boolean" || !Array.isArray(capabilities.unmediatedNativeTools)) {
+        throw new TypeError("Inference provider returned invalid native tool capabilities.");
+      }
+      if (!capabilities.nativeToolsDisabled &&
+          (!capabilities.canDisableNativeTools || capabilities.unmediatedNativeTools.length > 0)) {
+        throw new Error("Compaction summarizers cannot use active unmediated native tools.");
+      }
       const summaryResult = await this.callInference(selectedModel.provider, {
         runId: input.runId,
         ownerUserId: input.session.ownerUserId,
