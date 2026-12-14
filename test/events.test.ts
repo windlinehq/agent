@@ -1,0 +1,115 @@
+import { expect, test } from "bun:test";
+import type { EventEnd, ToolInvocationRequest, ToolResult } from "@windline/sdk";
+import { controlledInference, createSession, model, ownerProof, send, surface, toolProvider, triggers, withAgent } from "./fixture";
+
+test("TurnStart cancellation skips inference and emits a single redacted RunEnded", async () => {
+  const controlled = controlledInference();
+  const ended = Promise.withResolvers<EventEnd>();
+  const events: EventEnd[] = [];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "private turn body" }], { untrusted: true });
+    expect(await turn.done).toMatchObject({ outcome: "cancelled" });
+    expect((await ended.promise).envelope.data).toMatchObject({
+      runId: turn.runId, sessionId: session.id, untrusted: true, outcome: "cancelled",
+    });
+    expect(events.map(({ envelope }) => envelope.event)).toEqual(["TurnStart", "RunEnded"]);
+    expect(events[0].cancelled).toBe(true);
+    expect(JSON.stringify(events)).not.toContain("private turn body");
+    expect(JSON.stringify(events)).not.toContain(ownerProof.delegation);
+    expect(controlled.calls).toHaveLength(0);
+  }, { [model.provider]: controlled.provider }, {
+    beforeEvent({ event }, options) {
+      if (event !== "TurnStart") return;
+      expect(options?.editableFields).toEqual(["/metadata"]);
+      return false;
+    },
+    afterEvent(end) {
+      if (end.envelope.event === "TurnStart" || end.envelope.event === "RunEnded") events.push(end);
+      if (end.envelope.event === "RunEnded") ended.resolve(end);
+    },
+  });
+});
+
+test("failed provider lifecycle preserves partial output with an aborted marker", async () => {
+  const controlled = controlledInference();
+  const ended = Promise.withResolvers<EventEnd>();
+  await withAgent(async ({ agent, scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "input" }]);
+    const run = await controlled.waitForCall(0);
+    run.options.onEvent?.({ type: "text_delta", text: "partial answer" });
+    agent.handleProviderLifecycle("core:PluginMIA", {
+      plugin: model.provider, scopes: ["inference@1"], severity: "minor", reason: "test timeout",
+    });
+    expect(run.options.signal?.aborted).toBe(true);
+    expect(await turn.done).toMatchObject({ outcome: "failed" });
+    expect((await ended.promise).envelope.data).toMatchObject({ runId: turn.runId, outcome: "failed" });
+    expect((await scope.getSessionMessages(surface, session.id, ownerProof)).at(-1)).toMatchObject({
+      role: "assistant", aborted: true, parts: [{ type: "text", text: "partial answer" }],
+    });
+  }, { [model.provider]: controlled.provider }, {
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") ended.resolve(end);
+    },
+  });
+});
+
+test("records unknown outcome after an in-flight tool with default idempotency goes MIA", async () => {
+  const invoked = Promise.withResolvers<ToolInvocationRequest>();
+  const ended = Promise.withResolvers<EventEnd>();
+  await withAgent(async ({ agent, scope }) => {
+    const { session } = await createSession(scope);
+    const tool = await scope.runToolInSession(surface, { sessionId: session.id, toolName: "lookup", input: {}, ...ownerProof });
+    const request = await invoked.promise;
+    agent.handleProviderLifecycle("core:PluginMIA", {
+      plugin: "catalog", scopes: ["tools@1"], severity: "minor", reason: "test timeout",
+    });
+    await ended.promise;
+    expect(request.signal?.aborted).toBe(true);
+    expect((await scope.getRun(surface, tool.runId, ownerProof))?.toolResult).toMatchObject({
+      isError: true, errorCode: "TOOL_OUTCOME_UNKNOWN",
+    });
+  }, {}, {
+    tools: {
+      catalog: toolProvider("catalog", async (_call, request) => {
+        const stopped = Promise.withResolvers<ToolResult>();
+        request.signal?.addEventListener("abort", () => stopped.resolve({ content: [], isError: true, cancelled: true }), { once: true });
+        invoked.resolve(request);
+        return stopped.promise;
+      }, async () => true),
+    },
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") ended.resolve(end);
+    },
+  });
+});
+
+test("ToolRun exposes both trigger and session owners without private tool input", async () => {
+  const events: EventEnd[] = [];
+  const ended = Promise.withResolvers<EventEnd>();
+  const ownerGrants = ["agent.projects.write", "agent.sessions.create"];
+  const otherGrants: string[] = [];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const write = `agent.sessions.${session.id}.write`;
+    ownerGrants.push(write);
+    otherGrants.push(write);
+    const tool = await scope.runToolInSession(triggers, {
+      sessionId: session.id, toolName: "lookup", input: { text: "private tool input" }, untrusted: true,
+      triggerContext: { triggerId: "test-trigger", grantId: "test-grant", triggerOwnerUserId: "other-user", allowedPermissions: [] },
+    });
+    await ended.promise;
+    expect(events.find(({ envelope }) => envelope.event === "ToolRun")?.envelope.data).toMatchObject({
+      runId: tool.runId, ownerUserId: session.ownerUserId, triggerOwnerUserId: "other-user", untrusted: true,
+    });
+    expect(JSON.stringify(events)).not.toContain("private tool input");
+  }, {}, {
+    userGrants: { "owner-user": ownerGrants, "other-user": otherGrants },
+    tools: { catalog: toolProvider("catalog", async () => ({ content: [] })) },
+    afterEvent(end) {
+      events.push(end);
+      if (end.envelope.event === "RunEnded") ended.resolve(end);
+    },
+  });
+});

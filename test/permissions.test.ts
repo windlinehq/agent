@@ -1,0 +1,147 @@
+import { expect, test } from "bun:test";
+import type { EventEnd, TriggerExecutionContext } from "@windline/sdk";
+import { controlledInference, createSession, inference, model, otherProof, ownerProof, send, surface, toolProvider, triggers, withAgent } from "./fixture";
+
+const projectAndSessionGrants = ["agent.projects.read", "agent.projects.write", "agent.sessions.create"];
+
+test("denies project writes without the project write grant", async () => {
+  await withAgent(async ({ scope }) => {
+    const create = async () => scope.createProject(surface, { name: "Denied project", workspaceDir: process.cwd(), ...ownerProof });
+    await expect(create()).rejects.toThrow();
+    expect(await scope.listProjects(surface, ownerProof)).toEqual([]);
+  }, {}, { userGrants: { "owner-user": ["agent.projects.read"] } });
+});
+
+test("checks the session owner's inference permission for a delegated writer", async () => {
+  const otherGrants = ["inference.run"];
+  let called = false;
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    otherGrants.push(`agent.sessions.${session.id}.write`);
+    const done = Promise.withResolvers<unknown>();
+    await scope.sendMessage(surface, {
+      sessionId: session.id, ...otherProof, parts: [{ type: "text", text: "write on another session" }],
+    }, { onDelta(delta) { if (delta.type === "finish") done.resolve(delta); } });
+    const result = await done.promise;
+    expect(called).toBe(false);
+    expect(result).toMatchObject({ outcome: "failed", errorCode: "permission_denied" });
+  }, { [model.provider]: inference(async () => { called = true; return { reason: "stop", text: "answer" }; }) }, {
+    userGrants: { "owner-user": projectAndSessionGrants, "other-user": otherGrants },
+  });
+});
+
+test("checks both users at trigger dispatch and calls inference under the agent principal", async () => {
+  const controlled = controlledInference();
+  const ownerGrants = [...projectAndSessionGrants, "inference.run"];
+  const otherGrants: string[] = [];
+  const received: Array<{ caller: string; proof?: string }> = [];
+  const provider = {
+    ...controlled.provider,
+    run: ((call, request, options) => {
+      received.push({ caller: call.caller, proof: request.delegation });
+      return controlled.provider.run(call, request, options);
+    }) satisfies typeof controlled.provider.run,
+  };
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const write = `agent.sessions.${session.id}.write`;
+    ownerGrants.push(write);
+    otherGrants.push(write);
+    const triggerContext: TriggerExecutionContext = {
+      triggerId: "test-trigger", grantId: "test-grant", triggerOwnerUserId: "other-user",
+      allowedPermissions: ["inference.run"],
+    };
+    const execute = async (context = triggerContext) => {
+      const done = Promise.withResolvers<unknown>();
+      const turn = await scope.sendMessage(triggers, {
+        sessionId: session.id, parts: [{ type: "text", text: "trigger input" }], triggerContext: context, untrusted: true,
+      }, { onDelta(delta) { if (delta.type === "finish") done.resolve(delta); } });
+      return { ...turn, done: done.promise };
+    };
+    const denied = await execute();
+    expect(await denied.done).toMatchObject({ outcome: "failed", errorCode: "permission_denied" });
+    expect(received).toEqual([]);
+    otherGrants.push("inference.run");
+    const capped = await execute({ ...triggerContext, deniedPermissions: ["inference.run"] });
+    expect(await capped.done).toMatchObject({ outcome: "failed", errorCode: "permission_denied" });
+    expect(received).toEqual([]);
+    const allowed = await execute();
+    const invocation = await controlled.waitForCall(0);
+    expect(received).toEqual([{ caller: "plugin:windline-agent", proof: undefined }]);
+    expect(invocation.request.handoff?.entries.find(({ id }) => id === allowed.messageId)?.untrusted).toBe(true);
+    invocation.finish({ reason: "stop", text: "answer" });
+    expect(await allowed.done).toMatchObject({ outcome: "completed" });
+    expect(await scope.getRun(triggers, allowed.runId)).toMatchObject({
+      triggerId: triggerContext.triggerId, grantId: triggerContext.grantId, triggerOwnerUserId: "other-user",
+    });
+    const unrelated = async () => scope.getRun(surface, allowed.runId);
+    await expect(unrelated()).rejects.toThrow();
+  }, { [model.provider]: provider }, {
+    userGrants: { "owner-user": ownerGrants, "other-user": otherGrants },
+  });
+});
+
+test("checks both users' live tool grants after a ToolRun hook before dispatch", async () => {
+  const finished = Promise.withResolvers<EventEnd>();
+  const permission = "tools.catalog.lookup";
+  const ownerGrants = [...projectAndSessionGrants, permission];
+  const otherGrants = [permission];
+  let invoked = false;
+  const provider = toolProvider("catalog", async () => {
+    invoked = true;
+    return { content: [] };
+  });
+  const list = provider.listTools;
+  provider.listTools = async (call) => (await list(call)).map((spec) => ({ ...spec, permission }));
+
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const write = `agent.sessions.${session.id}.write`;
+    ownerGrants.push(write);
+    otherGrants.push(write);
+    const tool = await scope.runToolInSession(triggers, {
+      sessionId: session.id, toolName: "lookup", input: {},
+      triggerContext: { triggerId: "test-trigger", grantId: "test-grant", triggerOwnerUserId: "other-user", allowedPermissions: [permission] },
+    });
+    await finished.promise;
+    expect(invoked).toBe(false);
+    expect((await scope.getRun(surface, tool.runId, ownerProof))?.toolResult).toMatchObject({
+      isError: true, errorCode: "TOOL_PERMISSION_DENIED",
+    });
+  }, {}, {
+    userGrants: { "owner-user": ownerGrants, "other-user": otherGrants },
+    tools: { catalog: provider },
+    beforeEvent({ event }) {
+      if (event === "ToolRun") otherGrants.splice(otherGrants.indexOf(permission), 1);
+    },
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") finished.resolve(end);
+    },
+  });
+});
+
+test("a provisioned subagent tool can send input to a child using its active parent run", async () => {
+  const controlled = controlledInference();
+  const subagent = { caller: "plugin:test-subagent" };
+  await withAgent(async ({ scope }) => {
+    const { project, session } = await createSession(scope);
+    const parent = await send(scope, session.id, [{ type: "text", text: "parent input" }]);
+    const parentCall = await controlled.waitForCall(0);
+    const child = await scope.createSession(subagent, {
+      projectId: project.id, parentSessionId: session.id, parentRunId: parent.runId, model,
+    });
+    expect(child.ownerUserId).toBe(session.ownerUserId);
+    const done = Promise.withResolvers<unknown>();
+    const kickoff = await scope.sendMessage(subagent, {
+      sessionId: child.id, parentRunId: parent.runId, parts: [{ type: "text", text: "child input" }],
+    }, { onDelta(delta) { if (delta.type === "finish") done.resolve(delta); } });
+    const childCall = await controlled.waitForCall(1);
+    expect(childCall.request.handoff).toMatchObject({ sessionId: child.id, input: { fromEntryId: kickoff.messageId } });
+    childCall.finish({ reason: "stop", text: "child answer" });
+    expect(await done.promise).toMatchObject({ outcome: "completed" });
+    parentCall.finish({ reason: "stop", text: "parent answer" });
+    await parent.done;
+  }, { [model.provider]: controlled.provider }, {
+    principalGrants: { [subagent.caller]: ["agent.subagents.spawn"] },
+  });
+});
