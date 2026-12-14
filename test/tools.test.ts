@@ -1,0 +1,231 @@
+import { expect, test } from "bun:test";
+import type { EventEnd, ToolInvocationRequest, ToolResult } from "@windline/sdk";
+import { controlledInference, createSession, model, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
+
+const toolOutput: ToolResult = { content: [{ type: "text", text: "private tool output" }] };
+
+test("queues a tool behind inference, persists intent before invocation, and redacts tool events", async () => {
+  const controlled = controlledInference();
+  const finished = Promise.withResolvers<EventEnd>();
+  const events: EventEnd[] = [];
+  const input = { query: "private tool input" };
+  const tools = { catalog: toolProvider("catalog", async () => toolOutput) };
+  const invoked = Promise.withResolvers<{
+    caller: string;
+    request: ToolInvocationRequest;
+    parts: unknown[];
+  }>();
+
+  await withAgent(async ({ scope }) => {
+    const { session, project } = await createSession(scope);
+    const provider = tools.catalog;
+    provider.invokeTool = async (call, request) => {
+      const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+      invoked.resolve({ caller: call.caller, request, parts: messages.flatMap(({ parts }) => parts) });
+      return toolOutput;
+    };
+    const turn = await send(scope, session.id, [{ type: "text", text: "turn before tools" }]);
+    const first = await controlled.waitForCall(0);
+    const tool = await scope.runToolInSession(surface, {
+      sessionId: session.id,
+      toolName: "lookup",
+      input,
+      untrusted: true,
+      ...ownerProof,
+    });
+    expect(tool.queued).toBe(true);
+    expect(await scope.getRun(surface, tool.runId, ownerProof)).toMatchObject({ status: "queued", callId: tool.callId });
+    expect(events).toEqual([]);
+    first.finish({ reason: "stop", text: "answer" });
+    expect((await turn.done).outcome).toBe("completed");
+
+    const call = await invoked.promise;
+    expect(call.caller).toBe("plugin:windline-agent");
+    expect(call.request).toMatchObject({
+      sessionId: session.id,
+      projectId: project.id,
+      workspaceDir: project.workspaceDir,
+      runId: tool.runId,
+      callId: tool.callId,
+      name: "lookup",
+      input,
+      ownerUserId: session.ownerUserId,
+      untrusted: true,
+      timeoutMs: 1000,
+    });
+    expect(call.request.signal).toBeInstanceOf(AbortSignal);
+    expect(call.request).not.toHaveProperty("delegation");
+    expect(call.parts.at(-1)).toMatchObject({ type: "tool_call", callId: tool.callId, input, provider: "catalog" });
+
+    const ended = await finished.promise;
+    expect(ended.envelope.data).toMatchObject({ runId: tool.runId, outcome: "completed" });
+    expect(events.find(({ envelope }) => envelope.event === "ToolRun")?.result)
+      .toMatchObject({ callId: tool.callId, toolProvider: "catalog", toolName: "lookup", isError: false });
+    expect(JSON.stringify(events)).not.toContain("private tool");
+    expect(await scope.getRun(surface, tool.runId, ownerProof)).toMatchObject({ toolResult: toolOutput });
+    const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+    expect(messages.at(-1)).toMatchObject({
+      role: "tool",
+      runId: tool.runId,
+      parts: [{ type: "tool_result", callId: tool.callId, content: toolOutput.content }],
+    });
+    expect(controlled.calls).toHaveLength(1);
+  }, { [model.provider]: controlled.provider }, {
+    tools,
+    beforeEvent({ event, data }, options) {
+      if (event === "ToolRun") {
+        expect(options?.editableFields).toEqual(["/timeoutMs", "/metadata"]);
+        Object.assign(data as object, { timeoutMs: 1000 });
+      }
+    },
+    afterEvent(end) {
+      if (end.envelope.event === "ToolRun" || end.envelope.event === "RunEnded") events.push(end);
+      if (end.envelope.event === "RunEnded" && (end.envelope.data as { kind: string }).kind === "tool") finished.resolve(end);
+    },
+  });
+});
+
+test("fails missing and ambiguous tools, then routes a qualified name to its provider", async () => {
+  const ended: Array<ReturnType<typeof Promise.withResolvers<EventEnd>>> = [
+    Promise.withResolvers<EventEnd>(), Promise.withResolvers<EventEnd>(), Promise.withResolvers<EventEnd>(),
+  ];
+  const invoked: string[] = [];
+  let endIndex = 0;
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    for (const [index, toolName] of ["missing", "lookup", "second_lookup"].entries()) {
+      const tool = await scope.runToolInSession(surface, { sessionId: session.id, toolName, input: {}, ...ownerProof });
+      const event = await ended[index].promise;
+      const run = await scope.getRun(surface, tool.runId, ownerProof);
+      expect(event.envelope.data).toMatchObject({ runId: tool.runId, outcome: index < 2 ? "failed" : "completed" });
+      if (index === 0) expect(run?.errorCode).toBe("TOOL_NOT_FOUND");
+    }
+    expect(invoked).toEqual(["second"]);
+  }, {}, {
+    tools: {
+      first: toolProvider("first", async () => { invoked.push("first"); return toolOutput; }),
+      second: toolProvider("second", async () => { invoked.push("second"); return toolOutput; }),
+    },
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") ended[endIndex++].resolve(end);
+    },
+  });
+});
+
+test("records a denied tool result without invoking the provider", async () => {
+  const finished = Promise.withResolvers<EventEnd>();
+  let invoked = false;
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const tool = await scope.runToolInSession(surface, { sessionId: session.id, toolName: "lookup", input: {}, ...ownerProof });
+    await finished.promise;
+    expect(invoked).toBe(false);
+    expect((await scope.getRun(surface, tool.runId, ownerProof))?.toolResult)
+      .toMatchObject({ errorCode: "TOOL_RUN_CANCELLED", isError: true, cancelled: true });
+    const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+    expect(messages.at(-1)?.parts[0]).toMatchObject({
+      type: "tool_result", callId: tool.callId, errorCode: "TOOL_RUN_CANCELLED", cancelled: true,
+    });
+  }, {}, {
+    tools: { catalog: toolProvider("catalog", async () => { invoked = true; return toolOutput; }) },
+    beforeEvent: ({ event }) => event === "ToolRun" ? false : undefined,
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") finished.resolve(end);
+    },
+  });
+});
+
+test("rejects a qualified tool name that also names a different provider's bare tool", async () => {
+  const finished = Promise.withResolvers<EventEnd>();
+  let dispatched = false;
+  const invoke = async () => { dispatched = true; return toolOutput; };
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const tool = await scope.runToolInSession(surface, {
+      sessionId: session.id, toolName: "first_lookup", input: {}, ...ownerProof,
+    });
+    const { envelope } = await finished.promise;
+    expect(envelope.data).toMatchObject({ runId: tool.runId, outcome: "failed" });
+    expect(dispatched).toBe(false);
+  }, {}, {
+    tools: {
+      first: toolProvider("first", invoke),
+      second: toolProvider("second", invoke),
+      third: toolProvider("third", invoke, undefined, "first_lookup"),
+    },
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") finished.resolve(end);
+    },
+  });
+});
+
+test("keeps the timeout error when the agent aborts a running tool", async () => {
+  const finished = Promise.withResolvers<EventEnd>();
+  const cancelCalls: string[] = [];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const tool = await scope.runToolInSession(surface, {
+      sessionId: session.id, toolName: "lookup", input: {}, timeoutMs: 20, ...ownerProof,
+    });
+    await finished.promise;
+    expect(cancelCalls).toEqual([tool.callId]);
+    expect(await scope.getRun(surface, tool.runId, ownerProof)).toMatchObject({
+      errorCode: "TOOL_TIMEOUT",
+      toolResult: { isError: true, errorCode: "TOOL_TIMEOUT", cancelled: true },
+    });
+  }, {}, {
+    tools: {
+      catalog: toolProvider("catalog", async (_call, { signal }) => {
+        if (!signal) throw new Error("Tool call needs an abort signal.");
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { content: [], isError: true, cancelled: true, errorCode: "TOOL_TIMEOUT" };
+      }, async (_call, callId) => { cancelCalls.push(callId); return true; }),
+    },
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") finished.resolve(end);
+    },
+  });
+});
+
+test("interrupt delivery from sendMessage also calls the running tool's cancel method", async () => {
+  const invoked = Promise.withResolvers<ToolInvocationRequest>();
+  const cancelCalls: string[] = [];
+  const controlled = controlledInference();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const tool = await scope.runToolInSession(surface, { sessionId: session.id, toolName: "lookup", input: {}, ...ownerProof });
+    const request = await invoked.promise;
+    const turn = await send(scope, session.id, [{ type: "text", text: "interrupt the tool" }], { delivery: "interrupt" });
+    const call = await controlled.waitForCall(0);
+    call.finish({ reason: "stop", text: "answer" });
+    await turn.done;
+    expect(request.signal?.aborted).toBe(true);
+    expect(await scope.getRun(surface, tool.runId, ownerProof)).toMatchObject({
+      outcome: "cancelled", toolResult: { errorCode: "TOOL_ABORTED", cancelled: true },
+    });
+    expect(cancelCalls).toEqual([tool.callId]);
+  }, { [model.provider]: controlled.provider }, {
+    tools: {
+      catalog: toolProvider("catalog", async (_call, request) => {
+        invoked.resolve(request);
+        return new Promise<ToolResult>((resolve) => request.signal?.addEventListener("abort", () => {
+          resolve({ content: [], isError: true, cancelled: true, errorCode: "TOOL_ABORTED" });
+        }, { once: true }));
+      }, async (_call, callId) => { cancelCalls.push(callId); return true; }),
+    },
+  });
+});
+
+test("reports a string input identifier for a queued tool run", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "turn before tools" }]);
+    await controlled.waitForCall(0);
+    const tool = await scope.runToolInSession(surface, { sessionId: session.id, toolName: "lookup", input: {}, ...ownerProof });
+    const state = await scope.getSessionState(surface, session.id, ownerProof);
+    expect(await scope.cancelRun(surface, session.id, tool.runId, ownerProof)).toEqual({ cancelled: true, wasQueued: true });
+    expect((await scope.getRun(surface, turn.runId, ownerProof))?.status).toBe("running");
+    expect(state.queuedInputs).toMatchObject([{ runId: tool.runId, inputId: expect.any(String) }]);
+  }, { [model.provider]: controlled.provider });
+});
