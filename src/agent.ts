@@ -1124,7 +1124,7 @@ export class WindlineAgent {
     const existingCount = (this.store.db.query("SELECT COUNT(*) AS count FROM queue WHERE session_id = ?")
       .get(input.sessionId) as { count: number }).count;
     const active = this.activeRuns.get(input.sessionId);
-    const queued = existingCount > 0 || active !== undefined;
+    const queued = existingCount > 0 || active !== undefined || this.compactingSessions.has(input.sessionId);
     this.store.db.query(`
       INSERT INTO queue (id, run_id, session_id, kind, message_id, payload_json, delivery, caller, created_at)
       VALUES (?, ?, ?, 'turn', ?, ?, ?, ?, ?)
@@ -1219,7 +1219,7 @@ export class WindlineAgent {
     const existingCount = (this.store.db.query("SELECT COUNT(*) AS count FROM queue WHERE session_id = ?")
       .get(input.sessionId) as { count: number }).count;
     const active = this.activeRuns.get(input.sessionId);
-    const queued = existingCount > 0 || active !== undefined;
+    const queued = existingCount > 0 || active !== undefined || this.compactingSessions.has(input.sessionId);
     this.store.db.query(`
       INSERT INTO queue (id, run_id, session_id, kind, message_id, payload_json, delivery, caller, created_at)
       VALUES (?, ?, ?, 'tool', NULL, ?, ?, ?, ?)
@@ -1968,6 +1968,15 @@ export class WindlineAgent {
     return privateResult;
   }
 
+  private orderTranscriptRows(rows: HandoffMessageRow[]): HandoffMessageRow[] {
+    return rows.slice().sort((left, right) => {
+      if (left.run_order !== null && right.run_order !== null && left.run_order !== right.run_order) {
+        return left.run_order - right.run_order;
+      }
+      return left.seq - right.seq;
+    });
+  }
+
   private readCompactionHistory(sessionId: string): { rows: HandoffMessageRow[]; } {
     const allRows = this.store.db.query(`
       SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
@@ -1976,14 +1985,18 @@ export class WindlineAgent {
       FROM messages AS m LEFT JOIN runs AS r ON r.id = m.run_id
       WHERE m.session_id = ? AND m.reverted = 0 ORDER BY m.seq
     `).all(sessionId) as HandoffMessageRow[];
-    const marker = allRows.slice().reverse().find((row) => row.kind === "compaction");
-    if (!marker) return { rows: allRows };
+    const visibleRows = allRows.filter((row) => !row.run_id || row.run_status !== "queued");
+    const marker = visibleRows.slice().reverse().find((row) => row.kind === "compaction");
+    const orderedRows = this.orderTranscriptRows(visibleRows);
+    if (!marker) return { rows: orderedRows };
     const parts = JSON.parse(marker.parts_json) as MessagePart[];
     const compaction = parts.find((part) => part.type === "compaction");
-    const covered = compaction?.type === "compaction"
-      ? allRows.find((row) => row.id === compaction.coversThroughMessageId)
+    const coveredIndex = compaction?.type === "compaction"
+      ? orderedRows.findIndex((row) => row.id === compaction.coversThroughMessageId)
       : undefined;
-    return { rows: [marker, ...allRows.filter((row) => row.seq > (covered?.seq ?? 0) && row.id !== marker.id)] };
+    return {
+      rows: [marker, ...orderedRows.filter((row, index) => index > (coveredIndex ?? -1) && row.id !== marker.id)],
+    };
   }
 
   private async selectCompactionPrefix(
@@ -2943,24 +2956,16 @@ export class WindlineAgent {
     `).all(session.id) as HandoffMessageRow[];
     const visibleRows = allRows.filter((row) => !row.run_id || row.run_id === queue.run_id || row.run_status !== "queued");
     const latestCompaction = visibleRows.slice().reverse().find((row) => row.kind === "compaction");
-    let rows = visibleRows;
+    let rows = this.orderTranscriptRows(visibleRows);
     if (latestCompaction) {
       const parts = JSON.parse(latestCompaction.parts_json) as MessagePart[];
       const marker = parts.find((part) => part.type === "compaction");
-      const covered = marker?.type === "compaction"
-        ? visibleRows.find((row) => row.id === marker.coversThroughMessageId)
+      const coveredIndex = marker?.type === "compaction"
+        ? rows.findIndex((row) => row.id === marker.coversThroughMessageId)
         : undefined;
-      const coversThroughSeq = covered?.seq ?? 0;
-      rows = [latestCompaction, ...visibleRows.filter((row) => row.seq > coversThroughSeq && row.id !== latestCompaction.id)];
+      rows = [latestCompaction, ...rows.filter((row, index) =>
+        index > (coveredIndex ?? -1) && row.id !== latestCompaction.id)];
     }
-    const compactionRow = latestCompaction;
-    const historyRows = rows.filter((row) => row !== compactionRow).sort((left, right) => {
-      if (left.run_order !== null && right.run_order !== null && left.run_order !== right.run_order) {
-        return left.run_order - right.run_order;
-      }
-      return left.seq - right.seq;
-    });
-    rows = compactionRow ? [compactionRow, ...historyRows] : historyRows;
     const fromEntryId = runRow.message_id ?? queue.message_id ?? triggerMessageId;
     const inputIndex = rows.findIndex((row) => row.id === fromEntryId);
     if (inputIndex < 0) {
