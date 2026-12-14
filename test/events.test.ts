@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { EventEnd, ToolInvocationRequest, ToolResult } from "@windline/sdk";
-import { controlledInference, createSession, model, ownerProof, send, surface, toolProvider, triggers, withAgent } from "./fixture";
+import { controlledInference, createSession, inference, model, ownerProof, send, surface, toolProvider, triggers, withAgent } from "./fixture";
 
 test("TurnStart cancellation skips inference and emits a single redacted RunEnded", async () => {
   const controlled = controlledInference();
@@ -110,6 +110,33 @@ test("ToolRun exposes both trigger and session owners without private tool input
     afterEvent(end) {
       events.push(end);
       if (end.envelope.event === "RunEnded") ended.resolve(end);
+    },
+  });
+});
+
+test("cancelRun prevents dispatch while a TurnStart check is pending", async () => {
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const provider = inference(async () => {
+    calls++;
+    return { reason: "stop", text: "answer" };
+  });
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "cancel before dispatch" }]);
+    await checking.promise;
+    const cancellation = scope.cancelRun(surface, session.id, turn.runId, ownerProof);
+    release.resolve();
+    const [result, finish] = await Promise.all([cancellation, turn.done]);
+    expect({ cancelled: result.cancelled, outcome: finish.outcome, calls })
+      .toEqual({ cancelled: true, outcome: "cancelled", calls: 0 });
+  }, { [model.provider]: provider }, {
+    async beforeEvent({ event }) {
+      if (event === "TurnStart") {
+        checking.resolve();
+        await release.promise;
+      }
     },
   });
 });
