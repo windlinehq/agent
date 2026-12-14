@@ -1928,7 +1928,7 @@ export class WindlineAgent {
           attachmentTokens,
           ...(modelInfo.maxOutputTokens === undefined ? {} : { completionReserveTokens: modelInfo.maxOutputTokens }),
         }) as { targetHistoryTokens?: number };
-        if (Number.isFinite(budget?.targetHistoryTokens) && budget.targetHistoryTokens! >= 0) {
+        if (input.trigger !== "manual" && Number.isFinite(budget?.targetHistoryTokens) && budget.targetHistoryTokens! >= 0) {
           targetHistoryTokens = budget.targetHistoryTokens;
         }
       }
@@ -1965,10 +1965,14 @@ export class WindlineAgent {
       );
       const selectedModel = envelope.data.model ?? input.model;
       validateModel(selectedModel);
-      const summaryInput = selected.rows.map((row) => ({
-        id: row.id,
-        role: row.role,
-        parts: [{ type: "text", text: this.compactionMessageText(row) }],
+      const summaryInput = await Promise.all(selected.rows.map(async (row) => {
+        const storedParts = JSON.parse(row.parts_json) as MessagePart[];
+        const transformedParts = await this.transformHandoffParts(row.role, storedParts, this.transformSnapshot);
+        return {
+          id: row.id,
+          role: row.role,
+          parts: [{ type: "text" as const, text: this.compactionMessageText(row, transformedParts) }],
+        };
       })) as InferenceMessage[];
       const summaryResult = await this.callInference(selectedModel.provider, {
         runId: input.runId,
@@ -2052,7 +2056,8 @@ export class WindlineAgent {
       ? orderedRows.findIndex((row) => row.id === compaction.coversThroughMessageId)
       : undefined;
     return {
-      rows: [marker, ...orderedRows.filter((row, index) => index > (coveredIndex ?? -1) && row.id !== marker.id)],
+      rows: [marker, ...orderedRows.filter((row, index) =>
+        index > (coveredIndex ?? -1) && row.id !== marker.id && row.kind !== "compaction")],
     };
   }
 
@@ -2076,8 +2081,7 @@ export class WindlineAgent {
     return { rows: selected, totalTokens, remainingTokens };
   }
 
-  private compactionMessageText(row: HandoffMessageRow): string {
-    const parts = JSON.parse(row.parts_json) as MessagePart[];
+  private compactionMessageText(row: HandoffMessageRow, parts = JSON.parse(row.parts_json) as MessagePart[]): string {
     const content = parts.flatMap((part) => {
       if (part.type === "text" || part.type === "notice") return [part.text];
       if (part.type === "compaction") return [part.summary];
@@ -3021,7 +3025,7 @@ export class WindlineAgent {
         ? rows.findIndex((row) => row.id === marker.coversThroughMessageId)
         : undefined;
       rows = [latestCompaction, ...rows.filter((row, index) =>
-        index > (coveredIndex ?? -1) && row.id !== latestCompaction.id)];
+        index > (coveredIndex ?? -1) && row.id !== latestCompaction.id && row.kind !== "compaction")];
     }
     const fromEntryId = runRow.message_id ?? queue.message_id ?? triggerMessageId;
     const inputIndex = rows.findIndex((row) => row.id === fromEntryId);
