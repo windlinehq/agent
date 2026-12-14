@@ -661,7 +661,14 @@ export class WindlineAgent {
       runCreatedAt,
     );
     if (opts?.onDelta) this.callbacks.set(runId, opts.onDelta);
-    if (delivery === "interrupt") this.activeRuns.get(input.sessionId)?.controller.abort();
+    if (delivery === "interrupt") {
+      const active = this.activeRuns.get(input.sessionId);
+      active?.controller.abort();
+      if (active) {
+        this.cancelInteractions((pending) => pending.runId === active.runId);
+        this.cancelToolProvider(active, "Session interrupted by a new input.");
+      }
+    }
     this.scheduleDrain(input.sessionId);
     return { messageId, inputId, runId, queued };
   }
@@ -855,9 +862,7 @@ export class WindlineAgent {
         undefined,
         { editableFields: eventEditableFields["agent@1:AgentInteraction"] },
       );
-      void broadcast.then((result) => {
-        if (result.cancelled) this.cancelInteraction(interactionId);
-      }).catch(() => this.cancelInteraction(interactionId));
+      void broadcast.catch(() => {});
     } catch {
       this.cancelInteraction(interactionId);
     }
@@ -1291,13 +1296,14 @@ export class WindlineAgent {
     }))).flat();
 
     const bare = tools.filter(({ spec }) => spec.name === toolName);
+    const qualified = tools.filter(({ provider, spec }) => `${provider}_${spec.name}` === toolName);
+    if (bare.length > 0 && qualified.length > 0) {
+      throw new ToolResolutionError(`Tool name ${JSON.stringify(toolName)} is ambiguous between a bare and provider-qualified name.`);
+    }
     if (bare.length === 1) return bare[0];
     if (bare.length > 1) {
-      const qualified = tools.filter(({ provider, spec }) => `${provider}_${spec.name}` === toolName);
-      if (qualified.length === 1) return qualified[0];
       throw new ToolResolutionError(`Tool name ${JSON.stringify(toolName)} is ambiguous; use a provider-qualified name.`);
     }
-    const qualified = tools.filter(({ provider, spec }) => `${provider}_${spec.name}` === toolName);
     if (qualified.length === 1) return qualified[0];
     if (qualified.length > 1) throw new ToolResolutionError(`Tool name ${JSON.stringify(toolName)} is ambiguous after qualification.`);
     return undefined;
@@ -1385,7 +1391,9 @@ export class WindlineAgent {
       if (emitted === null) {
         abandoned = true;
         persistIntent();
-        return failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true);
+        return active.timedOut
+          ? failedToolResult("TOOL_TIMEOUT", "Tool run timed out.", true)
+          : failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true);
       }
       if (emitted.cancelled) {
         persistIntent();
@@ -1395,7 +1403,9 @@ export class WindlineAgent {
       persistIntent();
       if (!toolResult) {
         toolResult = active.controller.signal.aborted
-          ? failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true)
+          ? active.timedOut
+            ? failedToolResult("TOOL_TIMEOUT", "Tool run timed out.", true)
+            : failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true)
           : failedToolResult("TOOL_RUN_CANCELLED", error instanceof Error ? error.message : "PreToolRun failed closed.", true);
       }
     }
@@ -1453,6 +1463,7 @@ export class WindlineAgent {
     if (timeoutMs !== undefined) {
       timeout = setTimeout(() => {
         timedOut = true;
+        active.timedOut = true;
         active.controller.abort();
         this.cancelToolProvider(active, "Tool run timed out.");
       }, timeoutMs);
@@ -1466,18 +1477,24 @@ export class WindlineAgent {
   }
 
   private cancelToolProvider(active: ActiveRun, reason: string): void {
-    const tool = active.tool;
-    if (!tool) return;
-    try {
-      void Promise.resolve(this.context.scopes.call(
-        "tools@1",
-        tool.provider,
-        "cancelToolRun",
-        tool.callId,
-        reason,
-      ) as Promise<boolean>).catch(() => {});
-    } catch {
-      // Provider shutdown or an unavailable tool provider cannot prevent local cancellation.
+    const tools = [
+      ...(active.tool ? [active.tool] : []),
+      ...[...(active.toolCalls?.values() ?? [])]
+        .filter((tool) => !tool.controller.signal.aborted)
+        .flatMap((tool) => tool.tool ? [tool.tool] : []),
+    ];
+    for (const tool of tools) {
+      try {
+        void Promise.resolve(this.context.scopes.call(
+          "tools@1",
+          tool.provider,
+          "cancelToolRun",
+          tool.callId,
+          reason,
+        ) as Promise<boolean>).catch(() => {});
+      } catch {
+        // Provider shutdown or an unavailable tool provider cannot prevent local cancellation.
+      }
     }
   }
 
