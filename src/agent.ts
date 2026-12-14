@@ -1055,8 +1055,8 @@ export class WindlineAgent {
       this.requirePrincipalPermission(call, "agent.subagents.spawn");
       const parentRun = getRunRow(this.store.db, input.parentRunId);
       session = this.store.getSession(input.sessionId)!;
-      if (!parentRun || parentRun.status !== "running" || parentRun.session_id !== input.sessionId || !session) {
-        throw new Error("parentRunId must identify an active run on this session.");
+      if (!parentRun || parentRun.status !== "running" || !session || session.parentSessionId !== parentRun.session_id) {
+        throw new Error("parentRunId must identify an active run on this session's parent.");
       }
       effectiveUserId = session.ownerUserId;
     } else {
