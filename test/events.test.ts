@@ -115,6 +115,7 @@ test("ToolRun exposes both trigger and session owners without private tool input
 });
 
 test("cancelRun prevents dispatch while a TurnStart check is pending", async () => {
+  const ended: EventEnd[] = [];
   const checking = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let calls = 0;
@@ -132,6 +133,9 @@ test("cancelRun prevents dispatch while a TurnStart check is pending", async () 
     expect({ cancelled: result.cancelled, outcome: finish.outcome, calls })
       .toEqual({ cancelled: true, outcome: "cancelled", calls: 0 });
   }, { [model.provider]: provider }, {
+    afterEvent(end) {
+      if (end.envelope.event === "RunEnded") ended.push(end);
+    },
     async beforeEvent({ event }) {
       if (event === "TurnStart") {
         checking.resolve();
@@ -139,4 +143,5 @@ test("cancelRun prevents dispatch while a TurnStart check is pending", async () 
       }
     },
   });
+  expect(ended.map(end => end.envelope.data)).toMatchObject([{ outcome: "cancelled" }]);
 });
