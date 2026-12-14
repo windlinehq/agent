@@ -501,3 +501,18 @@ test("manual compaction checks the session owner's inference grant for a delegat
     contextProvider, userGrants: { "owner-user": owner, "other-user": writer },
   });
 });
+
+test("compaction preserves untrusted input when replaying it to inference", async () => {
+  const provider = inference(async (_call, request) => {
+    if (request.messages) replay = request.messages.find(message => message.role === "user");
+    return { reason: "stop", text: "answer" };
+  });
+  let replay: unknown;
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "external input" }], { untrusted: true });
+    await turn.done;
+    await scope.compactSession(surface, session.id, ownerProof);
+    expect(replay).toMatchObject({ id: turn.messageId, untrusted: true });
+  }, { [model.provider]: withCapabilities(provider) }, { contextProvider });
+});
