@@ -556,3 +556,28 @@ test("a fork keeps messages covered by the source summary out of the handoff", a
     ]);
   }, { [model.provider]: withCapabilities(provider) }, { contextProvider });
 });
+
+test("compacting the summary alone cannot discard the preserved conversation tail", async () => {
+  const provider = inference(async (_call, request) => {
+    if (request.handoff) ids = request.handoff.entries.map(entry => entry.id);
+    return { reason: "stop", text: request.messages ? summary : "preserved answer" };
+  });
+  let ids: string[] = [];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const first = await send(scope, session.id, [{ type: "text", text: "old input" }]);
+    await first.done;
+    const answer = (await scope.getSessionMessages(surface, session.id, ownerProof)).at(-1)!;
+    const compact = await scope.compactSession(surface, session.id, ownerProof);
+    expect(compact.coversThroughMessageId).toBe(first.messageId);
+    // With no new history, declining another compaction also preserves the tail.
+    try {
+      await scope.compactSession(surface, session.id, ownerProof);
+    } catch {
+      // The next handoff must retain the answer in either case.
+    }
+    const next = await send(scope, session.id, [{ type: "text", text: "new input" }]);
+    expect(await next.done).toMatchObject({ outcome: "completed" });
+    expect(ids.slice(1)).toEqual([answer.id, next.messageId]);
+  }, { [model.provider]: withCapabilities(provider) }, { contextProvider });
+});
