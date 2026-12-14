@@ -35,7 +35,7 @@ function unexpected(): never {
 interface FixtureOptions {
   tools?: Readonly<Record<string, ToolsScopeProvider>>;
   contextProvider?: Pick<ContextScopeProvider, "buildSystemPrompt" | "decorateMessage" | "listTransformRules" | "estimateTokens">
-    & Partial<Pick<ContextScopeProvider, "computeBudget">>;
+    & Partial<Pick<ContextScopeProvider, "computeBudget" | "getCompactionPrompt">>;
   beforeEvent?: (envelope: EventEnvelope, options?: EmitOptions) => boolean | void | Promise<boolean | void>;
   afterEvent?: (end: EventEnd) => void;
 }
@@ -66,6 +66,9 @@ function context(
         if (method === "estimateTokens") return contextProvider.estimateTokens(caller, args[0] as string);
         if (method === "computeBudget" && contextProvider.computeBudget) {
           return contextProvider.computeBudget(caller, args[0] as Parameters<ContextScopeProvider["computeBudget"]>[1]);
+        }
+        if (method === "getCompactionPrompt" && contextProvider.getCompactionPrompt) {
+          return contextProvider.getCompactionPrompt(caller, args[0] as Parameters<ContextScopeProvider["getCompactionPrompt"]>[1]);
         }
         return unexpected();
       }
