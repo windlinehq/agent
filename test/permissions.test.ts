@@ -162,3 +162,32 @@ test("a delegated reader can list and search a shared session through a separate
     userGrants: { "other-user": grants },
   });
 });
+
+test("revoking trigger inference permission during handoff prevents dispatch", async () => {
+  const grants = [...projectAndSessionGrants, "inference.run"];
+  let calls = 0;
+  const provider = inference(async () => {
+    calls++;
+    return { reason: "stop", text: "answer" };
+  });
+  provider.listModels = async () => {
+    const index = grants.indexOf("inference.run");
+    if (index >= 0) grants.splice(index, 1);
+    return [];
+  };
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    grants.push(`agent.sessions.${session.id}.write`);
+    const done = Promise.withResolvers<unknown>();
+    await scope.sendMessage(triggers, {
+      sessionId: session.id, parts: [{ type: "text", text: "trigger input" }],
+      triggerContext: {
+        triggerId: "test-trigger", grantId: "test-grant", triggerOwnerUserId: session.ownerUserId,
+        allowedPermissions: ["inference.run"],
+      },
+    }, { onDelta(delta) { if (delta.type === "finish") done.resolve(delta); } });
+    const result = await done.promise;
+    expect(calls).toBe(0);
+    expect(result).toMatchObject({ outcome: "failed", errorCode: "permission_denied" });
+  }, { [model.provider]: provider }, { userGrants: { "owner-user": grants } });
+});
