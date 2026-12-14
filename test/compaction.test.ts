@@ -16,6 +16,7 @@ import {
   inference,
   model,
   ownerProof,
+  otherProof,
   send,
   surface,
   toolProvider,
@@ -476,5 +477,27 @@ test("deduplicates provider reports across the stream and result and replays the
     afterEvent(end) {
       if (end.envelope.event === "Compact") events.push(end);
     },
+  });
+});
+
+test("manual compaction checks the session owner's inference grant for a delegated writer", async () => {
+  const owner = ["agent.projects.write", "agent.sessions.create", "inference.run"];
+  const writer = ["inference.run"];
+  let summaries = 0;
+  const provider = inference(async (_call, request) => {
+    if (request.messages) summaries++;
+    return { reason: "stop", text: "answer" };
+  });
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "old input" }]);
+    expect(await turn.done).toMatchObject({ outcome: "completed" });
+    owner.pop();
+    writer.push(`agent.sessions.${session.id}.write`);
+    const compact = scope.compactSession(surface, session.id, otherProof);
+    await expect(compact).rejects.toThrow();
+    expect(summaries).toBe(0);
+  }, { [model.provider]: withCapabilities(provider) }, {
+    contextProvider, userGrants: { "owner-user": owner, "other-user": writer },
   });
 });
