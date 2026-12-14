@@ -164,7 +164,7 @@ test("a configured tool-free summarizer cannot run on a provider with unavoidabl
   }, { config: { summarizerModel: summarizer } });
 });
 
-test("rechecks workspace confinement before dispatch when a missing directory becomes a symlink", async () => {
+test.each(["default", "configured"])("rechecks %s workspace confinement when a missing directory becomes a symlink", async (policy) => {
   const parent = await mkdtemp(join(tmpdir(), "windline-agent-dispatch-"));
   try {
     const allowed = join(parent, "allowed");
@@ -185,7 +185,7 @@ test("rechecks workspace confinement before dispatch when a missing directory be
       const result = await turn.done;
       expect(requests).toHaveLength(0);
       expect(result.outcome).toBe("failed");
-    }, { [model.provider]: provider }, { config: { allowedWorkspaceRoots: [allowed] } });
+    }, { [model.provider]: provider }, { config: policy === "configured" ? { allowedWorkspaceRoots: [allowed] } : {} });
   } finally {
     discardTemporaryDirectory(parent);
   }
