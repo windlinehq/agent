@@ -138,6 +138,7 @@ type HandoffMessageRow = {
   run_outcome: "completed" | "cancelled" | "failed" | null;
   run_status: "queued" | "running" | "completed" | "cancelled" | "failed" | null;
   run_order: number | null;
+  origin_session_id: string | null;
   origin_provider: string | null;
   origin_model_json: string | null;
 };
@@ -311,6 +312,8 @@ export class WindlineAgent {
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
   private readonly workers = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly pendingTurnStarts = new Set<string>();
+  private readonly cancelledPendingTurnStarts = new Set<string>();
   private readonly compactingSessions = new Set<string>();
   private readonly compactionControllers = new Map<string, AbortController>();
   private readonly manualCompactions = new Map<string, Promise<CompactSessionResult>>();
@@ -835,7 +838,7 @@ export class WindlineAgent {
       if (!session) return [];
       if (userId === "root" || session.ownerUserId === userId) return [session];
       const allowed = this.context.permissions.check({
-        permission: `agent.sessions.${id}.read`, delegation: filter.delegation, caller: call.caller,
+        permission: `agent.sessions.${id}.read`, delegation: filter.delegation,
       }).allowed;
       return allowed ? [session] : [];
     });
@@ -945,10 +948,15 @@ export class WindlineAgent {
         ...(envelope.data.metadata ? { metadata: envelope.data.metadata } : {}),
       });
       if (selected) {
-        for (const message of sourceRows) {
-          if (message.seq > selected.seq) break;
-          const parts = JSON.parse(message.parts_json) as MessagePart[];
-          const forkMessageId = newId();
+        const selectedRows = sourceRows.filter((message) => message.seq <= selected.seq);
+        const messageIds = new Map(selectedRows.map((message) => [message.id, newId()]));
+        for (const message of selectedRows) {
+          const parts = (JSON.parse(message.parts_json) as MessagePart[]).map((part) => {
+            if (part.type !== "compaction") return part;
+            const forkedBoundary = messageIds.get(part.coversThroughMessageId);
+            return forkedBoundary ? { ...part, coversThroughMessageId: forkedBoundary } : part;
+          });
+          const forkMessageId = messageIds.get(message.id)!;
           const forkMessage = this.store.insertMessage({
             id: forkMessageId,
             sessionId: forkId,
@@ -1560,8 +1568,14 @@ export class WindlineAgent {
     if (queued) {
       this.store.db.query("DELETE FROM queue WHERE id = ?").run(queued.id);
       const reason = opts?.reason ?? "Run cancelled.";
+      if (this.pendingTurnStarts.has(runId)) this.cancelledPendingTurnStarts.add(runId);
       if (queued.kind === "tool") this.finishQueuedToolRun(runId, JSON.parse(queued.payload_json) as ToolPayload, reason);
       else this.finishQueuedRun(runId, "cancelled", reason);
+      return { cancelled: true, wasQueued: true };
+    }
+    if (this.pendingTurnStarts.has(runId)) {
+      this.cancelledPendingTurnStarts.add(runId);
+      this.finishQueuedRun(runId, "cancelled", opts?.reason ?? "Run cancelled.");
       return { cancelled: true, wasQueued: true };
     }
     const active = this.activeRuns.get(sessionId);
@@ -1763,7 +1777,10 @@ export class WindlineAgent {
       const worker = this.workers.get(session.id);
       if (worker) await worker;
       if (this.closing) throw new Error("windline-agent is stopping.");
-      const project = this.store.getProject(session.projectId);
+      const storedProject = this.store.getProject(session.projectId);
+      const project = storedProject
+        ? { ...storedProject, workspaceDir: await this.validateWorkspaceDir(storedProject.workspaceDir) }
+        : undefined;
       const model = opts.model ?? this.configuredSummarizerModel() ?? this.resolveSessionModel(session, project ?? undefined);
       if (!model) throw new Error("No model is configured for this session, project, or plugin.");
       const controller = new AbortController();
@@ -1775,7 +1792,7 @@ export class WindlineAgent {
           model,
           trigger: "manual",
           caller,
-          effectiveUserId: this.verify(opts.delegation),
+          effectiveUserId: session.ownerUserId,
           ...(opts.instructions === undefined ? {} : { instructions: opts.instructions }),
           signal: controller.signal,
         });
@@ -1901,7 +1918,7 @@ export class WindlineAgent {
 
     if (input.triggerMessageId && input.contextWindow && input.contextWindow > 0) {
       const protectedRow = history.rows.find((row) => row.id === input.triggerMessageId);
-      if (protectedRow && await this.estimateTextTokens(this.compactionMessageText(protectedRow)) >= input.contextWindow) {
+      if (protectedRow && await this.estimateTranscriptTokens(this.compactionMessageText(protectedRow)) >= input.contextWindow) {
         throw new CompactionUnavailableError("The current input alone exceeds the model context window.");
       }
     }
@@ -1932,7 +1949,7 @@ export class WindlineAgent {
         };
         const [systemPromptTokens, historyTokens, toolSchemaTokens, attachmentTokens] = await Promise.all([
           estimateTokens(prompt),
-          estimateTokens(history.rows.map((row) => this.compactionMessageText(row)).join("\n")),
+          this.estimateTranscriptTokens(history.rows.map((row) => this.compactionMessageText(row)).join("\n")),
           estimateTokens(JSON.stringify(toolCatalog.specs)),
           estimateTokens(JSON.stringify(attachmentRefs)),
         ]);
@@ -1955,7 +1972,20 @@ export class WindlineAgent {
     if (selected.rows.length === 0) throw new CompactionUnavailableError("There is not enough older conversation history to compact.");
     if (input.signal.aborted) throw new Error("Compaction was cancelled.");
     const compactionId = newId();
-    const covers = selected.rows.at(-1)!;
+    const lastSelected = selected.rows.at(-1)!;
+    let coversThroughMessageId = lastSelected.id;
+    let coversThroughSeq = lastSelected.seq;
+    if (lastSelected.kind === "compaction") {
+      const marker = (JSON.parse(lastSelected.parts_json) as MessagePart[])
+        .find((part) => part.type === "compaction");
+      if (marker?.type === "compaction") {
+        const covered = this.store.getMessageRow(marker.coversThroughMessageId, input.session.id);
+        if (covered) {
+          coversThroughMessageId = covered.id;
+          coversThroughSeq = covered.seq;
+        }
+      }
+    }
     const event: AgentCompactEvent = {
       sessionId: input.session.id,
       compactionId,
@@ -1988,6 +2018,7 @@ export class WindlineAgent {
         return {
           id: row.id,
           role: row.role,
+          ...(row.untrusted ? { untrusted: true } : {}),
           parts: [{ type: "text" as const, text: this.compactionMessageText(row, transformedParts) }],
         };
       })) as InferenceMessage[];
@@ -2024,14 +2055,14 @@ export class WindlineAgent {
         throw new Error(summaryResult.error?.message ?? "The compaction provider returned no summary.");
       }
       const tokensBefore = selected.totalTokens;
-      const summaryTokens = await this.estimateTextTokens(summaryResult.text);
+      const summaryTokens = await this.estimateTranscriptTokens(summaryResult.text);
       const tokensAfter = Math.max(summaryTokens, selected.remainingTokens);
       const result = this.persistCompaction({
         id: compactionId,
         session: input.session,
         runId: input.runId,
-        coversThroughSeq: covers.seq,
-        coversThroughMessageId: covers.id,
+        coversThroughSeq,
+        coversThroughMessageId,
         trigger: input.trigger,
         summary: summaryResult.text,
         ...(tokensBefore === undefined ? {} : { tokensBefore }),
@@ -2039,14 +2070,14 @@ export class WindlineAgent {
       });
       privateResult = {
         compactionId,
-        coversThroughMessageId: covers.id,
+        coversThroughMessageId,
         summary: result.summary,
         ...(tokensBefore === undefined ? {} : { tokensBefore }),
         ...(tokensAfter === undefined ? {} : { tokensAfter }),
       };
       return {
         compactionId,
-        coversThroughMessageId: covers.id,
+        coversThroughMessageId,
         trigger: input.trigger,
         ...(tokensBefore === undefined ? {} : { tokensBefore }),
         ...(tokensAfter === undefined ? {} : { tokensAfter }),
@@ -2070,6 +2101,7 @@ export class WindlineAgent {
     const allRows = this.store.db.query(`
       SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
         r.status AS run_status, r.rowid AS run_order,
+        r.session_id AS origin_session_id,
         r.inference_provider AS origin_provider, r.model_json AS origin_model_json
       FROM messages AS m LEFT JOIN runs AS r ON r.id = m.run_id
       WHERE m.session_id = ? AND m.reverted = 0 ORDER BY m.seq
@@ -2095,7 +2127,7 @@ export class WindlineAgent {
     preserveRecentTokens: number,
     targetHistoryTokens: number | undefined,
   ): Promise<{ rows: HandoffMessageRow[]; totalTokens: number; remainingTokens: number }> {
-    const tokenCounts = await Promise.all(rows.map((row) => this.estimateTextTokens(this.compactionMessageText(row))));
+    const tokenCounts = await Promise.all(rows.map((row) => this.estimateTranscriptTokens(this.compactionMessageText(row))));
     const totalTokens = tokenCounts.reduce((sum, value) => sum + value, 0);
     const keepAtLeast = Math.max(preserveRecentTokens, targetHistoryTokens ?? 0);
     const selected: HandoffMessageRow[] = [];
@@ -2121,13 +2153,14 @@ export class WindlineAgent {
     return `${row.role.toUpperCase()}: ${content}`;
   }
 
-  private async estimateTextTokens(text: string): Promise<number> {
+  private async estimateTranscriptTokens(text: string): Promise<number> {
     let provider: string | undefined;
     for (const candidate of this.context.scopes.providers("context@1")) {
       if (await this.providerAvailable("context@1", candidate)) { provider = candidate; break; }
     }
     if (provider) {
-      const estimate = await this.context.scopes.call("context@1", provider, "estimateTokens", text) as number;
+      const redacted = "x".repeat(Buffer.byteLength(text, "utf8"));
+      const estimate = await this.context.scopes.call("context@1", provider, "estimateTokens", redacted) as number;
       if (typeof estimate === "number" && Number.isFinite(estimate) && estimate >= 0) return estimate;
     }
     return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
@@ -2449,7 +2482,7 @@ export class WindlineAgent {
         }
         if (userId) {
           const permission = `agent.sessions.${id}.read`;
-          const result = this.context.permissions.check({ permission, delegation: query.delegation, caller: call.caller });
+          const result = this.context.permissions.check({ permission, delegation: query.delegation });
           if (result.allowed) permittedSessionIds.add(id);
           continue;
         }
@@ -2735,13 +2768,16 @@ export class WindlineAgent {
             }
           }
           persistIntent();
+          const checkedWorkspaceDir = workspaceDir
+            ? await this.validateWorkspaceDir(workspaceDir)
+            : undefined;
           toolResult = await this.invokeToolProvider(
             resolved,
             session,
             runRow,
             payload,
             timeoutMs,
-            workspaceDir,
+            checkedWorkspaceDir,
             active,
           );
           return {
@@ -3039,9 +3075,11 @@ export class WindlineAgent {
     toolSchemaTokens: number;
     attachmentTokens: number;
   }> {
+    if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir) };
     const allRows = this.store.db.query(`
       SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
         r.status AS run_status, r.rowid AS run_order,
+        r.session_id AS origin_session_id,
         r.inference_provider AS origin_provider, r.model_json AS origin_model_json
       FROM messages AS m
       LEFT JOIN runs AS r ON r.id = m.run_id
@@ -3173,7 +3211,7 @@ export class WindlineAgent {
       });
     }
 
-    const previous = session.forkedFrom ? undefined : this.findPreviousTurn(rows, model);
+    const previous = this.findPreviousTurn(rows, model, session.id);
     const handoff: ContextHandoff = {
       version: 1,
       sessionId: session.id,
@@ -3246,7 +3284,7 @@ export class WindlineAgent {
       systemPrompt = prompt.rendered;
       handoff.systemPromptHash = sha256(systemPrompt);
       systemPromptTokens = await estimateTokens(systemPrompt);
-      historyTokens = await estimateTokens(canonicalJson(entries));
+      historyTokens = await this.estimateTranscriptTokens(canonicalJson(entries));
       handoff.estimates = {
         systemPromptTokens,
         toolSchemaTokens,
@@ -3279,8 +3317,9 @@ export class WindlineAgent {
     };
   }
 
-  private findPreviousTurn(rows: HandoffMessageRow[], target: ModelRef): ContextHandoff["previous"] {
-    const previousRows = rows.filter((row) => row.run_kind === "turn" && row.run_id && row.role !== "user");
+  private findPreviousTurn(rows: HandoffMessageRow[], target: ModelRef, sessionId: string): ContextHandoff["previous"] {
+    const previousRows = rows.filter((row) => row.run_kind === "turn" && row.run_id &&
+      row.origin_session_id === sessionId && row.role !== "user");
     const last = previousRows.at(-1);
     if (!last?.run_id) return undefined;
     const model = last.origin_model_json ? JSON.parse(last.origin_model_json) as ModelRef : undefined;
@@ -3455,7 +3494,19 @@ export class WindlineAgent {
       this.finishQueuedRun(queue.run_id, "failed", "Queued message or session is missing.");
       return;
     }
-    const project = this.store.getProject(session.projectId);
+    const storedProject = this.store.getProject(session.projectId);
+    let project = storedProject ?? undefined;
+    try {
+      if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir) };
+    } catch (error) {
+      this.finishQueuedRun(
+        queue.run_id,
+        "failed",
+        error instanceof Error ? error.message : String(error),
+        "workspace_denied",
+      );
+      return;
+    }
     const model = this.resolveSessionModel(session, project ?? undefined);
     if (!model) {
       this.finishQueuedRun(queue.run_id, "failed", "No model is configured for this session, project, or plugin.", "model_not_configured");
@@ -3475,17 +3526,28 @@ export class WindlineAgent {
     };
     let admitted = false;
     let finalResult: AgentTurnStartEndResult | undefined;
-    const emitted = await this.context.emit<AgentTurnStartEvent, AgentTurnStartEndResult>(
-      "agent@1",
-      "TurnStart",
-      event,
-      async () => {
-        admitted = true;
-        finalResult = await this.runTurnAdmitted(queue, runRow, session, message, project ?? undefined, model, payload);
-        return finalResult;
-      },
-      { editableFields: eventEditableFields["agent@1:TurnStart"] },
-    );
+    this.pendingTurnStarts.add(queue.run_id);
+    let emitted: Awaited<ReturnType<PluginContext["emit"]>>;
+    try {
+      emitted = await this.context.emit<AgentTurnStartEvent, AgentTurnStartEndResult>(
+        "agent@1",
+        "TurnStart",
+        event,
+        async () => {
+          if (this.cancelledPendingTurnStarts.has(queue.run_id) || getRunRow(this.store.db, queue.run_id)?.status !== "queued") {
+            this.cancelledPendingTurnStarts.delete(queue.run_id);
+            return { runId: queue.run_id, outcome: "cancelled", errorCode: "cancelled" };
+          }
+          admitted = true;
+          finalResult = await this.runTurnAdmitted(queue, runRow, session, message, project ?? undefined, model, payload);
+          return finalResult;
+        },
+        { editableFields: eventEditableFields["agent@1:TurnStart"] },
+      );
+    } finally {
+      this.pendingTurnStarts.delete(queue.run_id);
+      this.cancelledPendingTurnStarts.delete(queue.run_id);
+    }
     if (!admitted) {
       this.finishQueuedRun(queue.run_id, "cancelled", "Turn was rejected by a TurnStart check.", "turn_start_cancelled");
       return;
@@ -3510,6 +3572,11 @@ export class WindlineAgent {
       this.finishQueuedRun(queue.run_id, "failed", error, "provider_unavailable");
       return { runId: queue.run_id, outcome: "failed", errorCode: "provider_unavailable" };
     }
+    if (this.cancelledPendingTurnStarts.has(queue.run_id) || getRunRow(this.store.db, queue.run_id)?.status !== "queued") {
+      this.cancelledPendingTurnStarts.delete(queue.run_id);
+      this.finishQueuedRun(queue.run_id, "cancelled", "Run cancelled before dispatch.");
+      return { runId: queue.run_id, outcome: "cancelled", errorCode: "cancelled" };
+    }
     const controller = new AbortController();
     const active: ActiveRun = {
       runId: queue.run_id,
@@ -3520,6 +3587,7 @@ export class WindlineAgent {
       ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
     };
     this.activeRuns.set(session.id, active);
+    this.pendingTurnStarts.delete(queue.run_id);
     const startedAt = nowIso();
     this.store.db.query(`
       UPDATE runs SET status = 'running', started_at = ?, inference_provider = ?, model_json = ? WHERE id = ?
@@ -3571,11 +3639,28 @@ export class WindlineAgent {
         )) {
           built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
         }
+        this.requireEffectivePermission(
+          session,
+          payload.effectiveUserId ?? session.ownerUserId,
+          runRow.caller,
+          payload.triggerContext,
+          "inference.run",
+        );
+        if (allowNativeTools) {
+          this.requireEffectivePermission(
+            session,
+            payload.effectiveUserId ?? session.ownerUserId,
+            runRow.caller,
+            payload.triggerContext,
+            "inference.native_tools.use",
+          );
+        }
+        const workspaceDir = project ? await this.validateWorkspaceDir(project.workspaceDir) : undefined;
         const reports: CompactionReport[] = [];
         const request: InferenceRunRequest = {
           runId: queue.run_id,
           ownerUserId: session.ownerUserId,
-          workspaceDir: project?.workspaceDir,
+          workspaceDir,
           model: model.model,
           ...(model.effort ? { effort: model.effort } : {}),
           ...(model.fast === undefined ? {} : { fast: model.fast }),
