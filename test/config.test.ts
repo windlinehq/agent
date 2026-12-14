@@ -163,3 +163,30 @@ test("a configured tool-free summarizer cannot run on a provider with unavoidabl
     [summarizer.provider]: nativeInference(async () => { invoked = true; return { reason: "stop", text: "summary" }; }),
   }, { config: { summarizerModel: summarizer } });
 });
+
+test("rechecks workspace confinement before dispatch when a missing directory becomes a symlink", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "windline-agent-dispatch-"));
+  try {
+    const allowed = join(parent, "allowed");
+    const outside = join(parent, "outside");
+    const workspaceDir = join(allowed, "project");
+    await mkdir(allowed);
+    await mkdir(outside);
+    const requests: InferenceRunRequest[] = [];
+    const provider = inference(async (_call, request) => {
+      requests.push(request);
+      return { reason: "stop", text: "answer" };
+    });
+    await withAgent(async ({ scope }) => {
+      const project = await scope.createProject(surface, { name: "Test project", workspaceDir, ...ownerProof });
+      const session = await scope.createSession(surface, { projectId: project.id, model, ...ownerProof });
+      await symlink(outside, workspaceDir);
+      const turn = await send(scope, session.id, [{ type: "text", text: "start turn" }]);
+      const result = await turn.done;
+      expect(requests).toHaveLength(0);
+      expect(result.outcome).toBe("failed");
+    }, { [model.provider]: provider }, { config: { allowedWorkspaceRoots: [allowed] } });
+  } finally {
+    discardTemporaryDirectory(parent);
+  }
+});
