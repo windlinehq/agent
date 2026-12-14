@@ -1825,6 +1825,7 @@ export class WindlineAgent {
           session,
           project,
           model: this.configuredSummarizerModel() ?? model,
+          contextWindow: built.modelInfo?.contextWindow,
           trigger: "auto",
           caller,
           runId: queue.run_id,
@@ -1855,6 +1856,7 @@ export class WindlineAgent {
     runId?: string;
     instructions?: string;
     triggerMessageId?: string;
+    contextWindow?: number;
     targetHistoryTokens?: number;
     signal: AbortSignal;
   }): Promise<CompactSessionResult> {
@@ -1878,6 +1880,13 @@ export class WindlineAgent {
       }
     } else if (input.instructions) {
       prompt = `${prompt}\n\nAdditional instructions:\n${input.instructions}`;
+    }
+
+    if (input.triggerMessageId && input.contextWindow && input.contextWindow > 0) {
+      const protectedRow = history.rows.find((row) => row.id === input.triggerMessageId);
+      if (protectedRow && await this.estimateTextTokens(this.compactionMessageText(protectedRow)) >= input.contextWindow) {
+        throw new CompactionUnavailableError("The current input alone exceeds the model context window.");
+      }
     }
 
     let targetHistoryTokens = input.targetHistoryTokens;
@@ -3568,6 +3577,7 @@ export class WindlineAgent {
             session,
             project: project ?? undefined,
             model: this.configuredSummarizerModel() ?? model,
+            contextWindow: built.modelInfo?.contextWindow,
             trigger: "overflow",
             caller: runRow.caller,
             effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
