@@ -2601,6 +2601,32 @@ export class WindlineAgent {
           }
           const timeoutMs = envelope.data.timeoutMs;
           validateOptionalTimeout(timeoutMs, "Tool timeout", maxToolTimeoutMs);
+          if (resolved.spec.permission) {
+            const parent = this.activeRuns.get(session.id);
+            try {
+              this.requireEffectivePermission(
+                session,
+                parent?.effectiveUserId ?? session.ownerUserId,
+                runRow.caller,
+                parent?.triggerContext,
+                resolved.spec.permission,
+              );
+            } catch (error) {
+              persistIntent();
+              toolResult = failedToolResult(
+                "TOOL_PERMISSION_DENIED",
+                error instanceof Error ? error.message : "Tool permission was denied.",
+              );
+              return {
+                callId: payload.callId,
+                toolProvider: resolved.provider,
+                toolName: resolved.spec.name,
+                isError: true,
+                errorCode: "TOOL_PERMISSION_DENIED",
+                durationMs: Math.max(0, Date.now() - startedAtMs),
+              };
+            }
+          }
           persistIntent();
           toolResult = await this.invokeToolProvider(
             resolved,
