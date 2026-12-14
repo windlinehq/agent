@@ -1880,7 +1880,52 @@ export class WindlineAgent {
       prompt = `${prompt}\n\nAdditional instructions:\n${input.instructions}`;
     }
 
-    const selected = await this.selectCompactionPrefix(history.rows, input.triggerMessageId, preserveRecentTokens, input.targetHistoryTokens);
+    let targetHistoryTokens = input.targetHistoryTokens;
+    if (contextProvider && targetHistoryTokens === undefined) {
+      let modelInfo: ModelInfo | undefined;
+      try {
+        const models = await this.context.scopes.call("inference@1", input.model.provider, "listModels") as ModelInfo[];
+        if (Array.isArray(models)) modelInfo = models.find((item) => item.id === input.model.model);
+      } catch {
+        modelInfo = undefined;
+      }
+      if (modelInfo?.contextWindow && modelInfo.contextWindow >= 1) {
+        const toolCatalog = await this.discoverTurnTools();
+        const attachmentRefs = history.rows.flatMap((row) =>
+          (JSON.parse(row.parts_json) as MessagePart[]).flatMap((part) => part.type === "file" ? [{
+            mimeType: part.mimeType,
+            ...(part.name ? { name: part.name } : {}),
+            sizeBytes: part.sizeBytes,
+          }] : []));
+        const estimateTokens = async (value: string): Promise<number> => {
+          const estimate = await this.context.scopes.call("context@1", contextProvider, "estimateTokens", value) as number;
+          if (typeof estimate !== "number" || !Number.isFinite(estimate) || estimate < 0) {
+            throw new TypeError("context@1 returned an invalid token estimate.");
+          }
+          return estimate;
+        };
+        const [systemPromptTokens, historyTokens, toolSchemaTokens, attachmentTokens] = await Promise.all([
+          estimateTokens(prompt),
+          estimateTokens(history.rows.map((row) => this.compactionMessageText(row)).join("\n")),
+          estimateTokens(JSON.stringify(toolCatalog.specs)),
+          estimateTokens(JSON.stringify(attachmentRefs)),
+        ]);
+        const budget = await this.context.scopes.call("context@1", contextProvider, "computeBudget", {
+          contextWindow: modelInfo.contextWindow,
+          ...(modelInfo.maxOutputTokens === undefined ? {} : { maxOutputTokens: modelInfo.maxOutputTokens }),
+          systemPromptTokens,
+          historyTokens,
+          toolSchemaTokens,
+          attachmentTokens,
+          ...(modelInfo.maxOutputTokens === undefined ? {} : { completionReserveTokens: modelInfo.maxOutputTokens }),
+        }) as { targetHistoryTokens?: number };
+        if (Number.isFinite(budget?.targetHistoryTokens) && budget.targetHistoryTokens! >= 0) {
+          targetHistoryTokens = budget.targetHistoryTokens;
+        }
+      }
+    }
+
+    const selected = await this.selectCompactionPrefix(history.rows, input.triggerMessageId, preserveRecentTokens, targetHistoryTokens);
     if (selected.rows.length === 0) throw new CompactionUnavailableError("There is not enough older conversation history to compact.");
     if (input.signal.aborted) throw new Error("Compaction was cancelled.");
     const compactionId = newId();
