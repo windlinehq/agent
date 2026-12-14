@@ -13,6 +13,7 @@ import type {
   InferenceRunResult,
   InferenceScopeProvider,
   ModelRef,
+  PermissionCheckInput,
   PluginContext,
   SendMessageInput,
   ToolsScopeProvider,
@@ -24,6 +25,7 @@ import { discardTemporaryDirectory } from "./cleanup";
 
 const pluginName = "windline-agent";
 export const surface: CallInfo = { caller: "plugin:test-surface" };
+export const triggers: CallInfo = { caller: "plugin:test-triggers" };
 export const ownerProof = { delegation: "owner-proof" };
 export const otherProof = { delegation: "other-proof" };
 export const model: ModelRef = { provider: "test-inference", model: "test-model" };
@@ -33,6 +35,9 @@ function unexpected(): never {
 }
 
 interface FixtureOptions {
+  config?: PluginContext["config"];
+  userGrants?: Readonly<Record<string, readonly string[]>>;
+  principalGrants?: Readonly<Record<string, readonly string[]>>;
   tools?: Readonly<Record<string, ToolsScopeProvider>>;
   contextProvider?: Pick<ContextScopeProvider, "buildSystemPrompt" | "decorateMessage" | "listTransformRules" | "estimateTokens">
     & Partial<Pick<ContextScopeProvider, "computeBudget" | "getCompactionPrompt">>;
@@ -40,12 +45,28 @@ interface FixtureOptions {
   afterEvent?: (end: EventEnd) => void;
 }
 
+const defaultUserGrants = ["agent.projects.read", "agent.projects.write", "agent.sessions.create", "inference.run"];
+const defaultPrincipalGrants = {
+  [surface.caller]: ["agent.sessions.*"],
+  [triggers.caller]: ["agent.triggers.execute"],
+};
+
 function context(
   dataDir: string,
   providers: Readonly<Record<string, InferenceScopeProvider>>,
-  { tools = {}, contextProvider, beforeEvent, afterEvent }: FixtureOptions,
+  { tools = {}, config = {}, userGrants = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent }: FixtureOptions,
 ): PluginContext {
   const proofs = new Map([[ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
+  const check = ({ permission, delegation, userId, principal }: PermissionCheckInput) => {
+    const subject = delegation === undefined ? userId : proofs.get(delegation);
+    const grants = subject
+      ? userGrants[subject] ?? ([...proofs.values()].includes(subject) ? defaultUserGrants : [])
+      : principal ? principalGrants[principal] ?? defaultPrincipalGrants[principal] ?? [] : [];
+    return {
+      allowed: grants.some((grant) => grant === permission || (grant.endsWith(".*") && permission.startsWith(grant.slice(0, -1)))),
+      ...(subject ? { userId: subject } : {}),
+    };
+  };
   const scopes: PluginContext["scopes"] = {
     providers: (ref) => {
       if (ref === "inference@1") return Object.keys(providers);
@@ -104,7 +125,7 @@ function context(
     dataDir,
     missingWantedScopes: (["inference@1", "tools@1", "context@1"] as const)
       .filter((ref) => scopes.providers(ref).length === 0),
-    config: {},
+    config,
     scopes,
     scope: unexpected,
     log() {},
@@ -129,8 +150,10 @@ function context(
       revokeDelegation: unexpected,
     },
     permissions: {
-      check: () => ({ allowed: false }),
-      checkBoth: () => ({ allowed: false }),
+      check,
+      checkBoth: ({ permissions, first, second }) => ({
+        allowed: permissions.every((permission) => check({ ...first, permission }).allowed && check({ ...second, permission }).allowed),
+      }),
       mintTokenNode: unexpected,
       getUser: unexpected,
       listUsers: unexpected,
@@ -165,7 +188,18 @@ function context(
 }
 
 export function inference(run: InferenceScopeProvider["run"]): InferenceScopeProvider {
-  return { run, getCapabilities: unexpected, listModels: unexpected };
+  return {
+    run,
+    async getCapabilities() {
+      return {
+        provider: model.provider, label: "Test inference", supportsStreaming: true,
+        supportsTools: true, supportsStructuredOutput: true, supportsImages: true,
+        canDisableNativeTools: true, nativeToolsDisabled: true, unmediatedNativeTools: [],
+        triggersOwnCompaction: false, exposesCompactionBoundary: false,
+      };
+    },
+    async listModels() { return []; },
+  };
 }
 
 export function toolProvider(
