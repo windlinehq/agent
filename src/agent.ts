@@ -459,8 +459,12 @@ export class WindlineAgent {
   }
 
   private getSession(sessionId: string, opts: AgentAuthOptions): Promise<Session | null> {
-    this.sessionForUser(sessionId, opts?.delegation);
-    return Promise.resolve(this.store.getSession(sessionId));
+    const userId = this.verify(opts?.delegation);
+    const session = this.store.getSession(sessionId);
+    if (session && session.ownerUserId !== userId && userId !== "root") {
+      throw new Error("The verified user does not own this session.");
+    }
+    return Promise.resolve(session);
   }
 
   private getSessionOwner(sessionId: string): Promise<SessionOwnerInfo> {
@@ -564,7 +568,7 @@ export class WindlineAgent {
     `).get(sessionId) as { id: string } | null;
     const queue = this.store.db.query(`
       SELECT run_id, delivery, caller, created_at, payload_json FROM queue
-      WHERE session_id = ? ORDER BY CASE delivery WHEN 'interrupt' THEN 0 ELSE 1 END, created_at, id
+      WHERE session_id = ? ORDER BY CASE delivery WHEN 'interrupt' THEN 0 ELSE 1 END, created_at, rowid
     `).all(sessionId) as Array<{ run_id: string; delivery: "queue" | "interrupt"; caller: string; created_at: string; payload_json: string }>;
     const project = this.store.getProject(session.projectId);
     const effectiveModel = this.resolveSessionModel(session, project ?? undefined);
@@ -577,7 +581,7 @@ export class WindlineAgent {
       ...(running ? { activeRunId: running.id } : {}),
       compacting: false,
       queuedInputs: queue.map((row) => ({
-        inputId: (JSON.parse(row.payload_json) as TurnPayload).inputId,
+        inputId: (JSON.parse(row.payload_json) as TurnPayload).inputId ?? row.run_id,
         runId: row.run_id,
         delivery: row.delivery,
         caller: row.caller,
@@ -1170,9 +1174,9 @@ export class WindlineAgent {
     const matches = this.store.findMessages(query.text, {
       ...(query.sessionId ? { sessionId: query.sessionId } : {}),
       ...(query.projectId ? { projectId: query.projectId } : {}),
+      ...(permittedSessionIds ? { sessionIds: [...permittedSessionIds] } : {}),
       limit,
     });
-    if (permittedSessionIds) return Promise.resolve(matches.filter((match) => permittedSessionIds!.has(match.sessionId)));
     return Promise.resolve(matches);
   }
 
@@ -1201,7 +1205,7 @@ export class WindlineAgent {
     while (true) {
       const row = this.store.db.query(`
         SELECT * FROM queue WHERE session_id = ?
-        ORDER BY CASE delivery WHEN 'interrupt' THEN 0 ELSE 1 END, created_at, id
+        ORDER BY CASE delivery WHEN 'interrupt' THEN 0 ELSE 1 END, created_at, rowid
         LIMIT 1
       `).get(sessionId) as QueueRow | null;
       if (!row) return;

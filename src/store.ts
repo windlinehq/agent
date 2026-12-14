@@ -502,7 +502,7 @@ export class AgentStore {
     return rows.map(({ id }) => id);
   }
 
-  findMessages(text: string, options: { sessionId?: string; projectId?: string; limit: number }): Array<{
+  findMessages(text: string, options: { sessionId?: string; projectId?: string; sessionIds?: string[]; limit: number }): Array<{
     sessionId: string;
     messageId: string;
     seq: number;
@@ -520,6 +520,11 @@ export class AgentStore {
     if (options.projectId !== undefined) {
       clauses.push("f.project_id = ?");
       values.push(options.projectId);
+    }
+    if (options.sessionIds !== undefined) {
+      if (options.sessionIds.length === 0) return [];
+      clauses.push(`f.session_id IN (${options.sessionIds.map(() => "?").join(", ")})`);
+      values.push(...options.sessionIds);
     }
     const rows = this.db.query(`
       SELECT f.session_id AS sessionId, f.message_id AS messageId, m.seq AS seq,
