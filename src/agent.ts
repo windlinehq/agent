@@ -2,6 +2,13 @@ import { createHash } from "node:crypto";
 import type {
   AgentModelSwitchEvent,
   AgentCompactEvent,
+  AgentSessionCreateEvent,
+  AgentSessionDeleteEvent,
+  AgentSessionForkEvent,
+  AgentSessionRewindEvent,
+  AgentTurnDeltaEvent,
+  AgentTurnStartEvent,
+  AgentTurnStartEndResult,
   AgentInteractionEvent,
   AgentPreInteractionEvent,
   AgentRunEndedEvent,
@@ -62,7 +69,9 @@ import type {
   ToolErrorCode,
   ToolInvocationRequest,
   ToolResult,
+  TriggerExecutionContext,
   ToolSpec,
+  TurnDeltaMeta,
   UpdateProjectPatch,
   UpdateSessionPatch,
 } from "@windline/sdk";
@@ -81,17 +90,25 @@ type QueueRow = {
   created_at: string;
 };
 
-type TurnPayload = { inputId: string; outputSchema?: JsonSchema };
+type TurnPayload = {
+  inputId: string;
+  outputSchema?: JsonSchema;
+  triggerContext?: TriggerExecutionContext;
+  effectiveUserId?: string;
+};
 type ToolPayload = {
   callId: string;
   toolName: string;
   input: Record<string, unknown>;
   timeoutMs?: number;
   untrusted?: boolean;
+  triggerContext?: TriggerExecutionContext;
+  effectiveUserId?: string;
 };
 type ResolvedTool = { provider: string; spec: ToolSpec };
 class ToolResolutionError extends Error {}
 class CompactionUnavailableError extends Error {}
+class PermissionDeniedError extends Error {}
 type HandoffMessageRow = {
   id: string;
   session_id: string;
@@ -120,7 +137,12 @@ type TurnToolCatalog = {
 type ActiveRun = {
   runId: string;
   controller: AbortController;
-  tool?: { provider: string; callId: string };
+  provider?: string;
+  triggerContext?: TriggerExecutionContext;
+  effectiveUserId?: string;
+  providerError?: ToolErrorCode;
+  lifecycleError?: { code: string; message: string };
+  tool?: { provider: string; callId: string; idempotency?: ToolSpec["idempotency"] };
   timedOut?: boolean;
   toolCalls?: Map<string, ActiveRun>;
 };
@@ -146,6 +168,12 @@ const maxInteractionTimeoutMs = 10 * 60 * 1_000;
 const maxToolTimeoutMs = 10 * 60 * 1_000;
 const maxInteractionTombstones = 1_000;
 const eventEditableFields = {
+  "agent@1:SessionCreate": ["/title", "/model", "/metadata"],
+  "agent@1:SessionDelete": [],
+  "agent@1:SessionFork": ["/title", "/metadata"],
+  "agent@1:SessionRewind": [],
+  "agent@1:TurnStart": ["/metadata"],
+  "agent@1:TurnDelta": [],
   "agent@1:ToolRun": ["/timeoutMs", "/metadata"],
   "agent@1:PreAgentInteraction": ["/prompt", "/options", "/timeoutMs", "/metadata"],
   "agent@1:AgentInteraction": [],
@@ -271,11 +299,13 @@ export class WindlineAgent {
   private readonly compactionControllers = new Map<string, AbortController>();
   private readonly manualCompactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly warnedCompactionProviders = new Set<string>();
+  private readonly quarantinedProviders = new Set<string>();
   private readonly pendingInteractions = new Map<string, PendingInteraction>();
   private readonly interactionGates = new Map<string, InteractionGate>();
   private readonly settledInteractions = new Map<string, "expired" | "duplicate" | "not_found">();
   private transformSnapshot: TransformRulesSnapshot | undefined;
   private readonly compiledTransforms = new Map<string, import("re2-wasm").RE2>();
+  private transformReindex: Promise<void> = Promise.resolve();
   private closing = false;
   private closePromise: Promise<void> | undefined;
 
@@ -288,6 +318,7 @@ export class WindlineAgent {
     const store = await AgentStore.open(context.dataDir);
     const agent = new WindlineAgent(context, store);
     agent.clearStaleQueue();
+    await agent.handleTransformRulesChanged().catch(() => {});
     return agent;
   }
 
@@ -320,34 +351,94 @@ export class WindlineAgent {
 
   scope(): AgentScopeProvider {
     return {
-      createProject: (_call, input) => this.createProject(input),
-      listProjects: (_call, opts) => this.listProjects(opts),
-      getProject: (_call, projectId, opts) => this.getProject(projectId, opts),
-      updateProject: (_call, projectId, patch, opts) => this.updateProject(projectId, patch, opts),
-      deleteProject: (_call, projectId, opts) => this.deleteProject(projectId, opts),
+      createProject: (call, input) => {
+        this.requireDelegatedPermission(call, input.delegation, "agent.projects.write");
+        return this.createProject(input);
+      },
+      listProjects: (call, opts) => {
+        this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
+        return this.listProjects(opts);
+      },
+      getProject: (call, projectId, opts) => {
+        this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
+        return this.getProject(projectId, opts);
+      },
+      updateProject: (call, projectId, patch, opts) => {
+        this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
+        return this.updateProject(projectId, patch, opts);
+      },
+      deleteProject: (call, projectId, opts) => {
+        this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
+        return this.deleteProject(projectId, opts);
+      },
       createSession: (call, input) => this.createSession(call, input),
-      listSessions: (_call, filter) => this.listSessions(filter),
-      getSession: (_call, sessionId, opts) => this.getSession(sessionId, opts),
-      getSessionOwner: (_call, sessionId) => this.getSessionOwner(sessionId),
-      updateSession: (_call, sessionId, patch, opts) => this.updateSession(sessionId, patch, opts),
-      deleteSession: (_call, sessionId, opts) => this.deleteSession(sessionId, opts),
-      forkSession: (_call, sessionId, opts) => this.forkSession(sessionId, opts),
-      rewindSession: (_call, sessionId, targetMessageId, opts) => this.rewindSession(sessionId, targetMessageId, opts),
-      getSessionMessages: (_call, sessionId, opts) => this.getSessionMessages(sessionId, opts),
-      getSessionState: (_call, sessionId, opts) => this.getSessionState(sessionId, opts),
+      listSessions: (call, filter) => this.listSessions(call, filter),
+      getSession: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        return this.getSession(sessionId, opts);
+      },
+      getSessionOwner: (call, sessionId) => {
+        this.requirePrincipalPermission(call, "agent.triggers.execute");
+        return this.getSessionOwner(sessionId);
+      },
+      updateSession: (call, sessionId, patch, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        return this.updateSession(sessionId, patch, opts);
+      },
+      deleteSession: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        return this.deleteSession(call, sessionId, opts);
+      },
+      forkSession: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        this.requireDelegatedPermission(call, opts?.delegation, "agent.sessions.create");
+        return this.forkSession(call, sessionId, opts);
+      },
+      rewindSession: (call, sessionId, targetMessageId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        return this.rewindSession(call, sessionId, targetMessageId, opts);
+      },
+      getSessionMessages: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        return this.getSessionMessages(sessionId, opts);
+      },
+      getSessionState: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        return this.getSessionState(sessionId, opts);
+      },
       sendMessage: (call, input, opts) => this.sendMessage(call, input, opts),
       runToolInSession: (call, input) => this.runToolInSession(call, input),
-      getRun: (_call, runId, opts) => this.getRun(runId, opts),
-      cancelRun: (_call, sessionId, runId, opts) => this.cancelRun(sessionId, runId, opts),
-      interruptSession: (_call, sessionId, opts) => this.interruptSession(sessionId, opts),
-      cancelQueuedInput: (_call, sessionId, inputId, opts) => this.cancelQueuedInput(sessionId, inputId, opts),
-      listModels: (_call, filter) => this.listModels(filter),
-      setSessionModel: (call, sessionId, model, opts) => this.setSessionModel(call, sessionId, model, opts),
-      compactSession: (call, sessionId, opts) => this.compactSession(call, sessionId, opts),
+      getRun: (call, runId, opts) => this.getRunForCaller(call, runId, opts),
+      cancelRun: (call, sessionId, runId, opts) => {
+        return this.cancelRunForCaller(call, sessionId, runId, opts);
+      },
+      interruptSession: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        return this.interruptSession(sessionId, opts);
+      },
+      cancelQueuedInput: (call, sessionId, inputId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        return this.cancelQueuedInput(sessionId, inputId, opts);
+      },
+      listModels: (call, filter) => this.listModelsForCaller(call, filter),
+      setSessionModel: (call, sessionId, model, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        return this.setSessionModel(call, sessionId, model, opts);
+      },
+      compactSession: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        return this.compactSession(call, sessionId, opts);
+      },
       requestInteraction: (call, input) => this.requestInteraction(call, input),
-      respondToInteraction: (call, interactionId, response) => this.respondToInteraction(call, interactionId, response),
-      getSessionUsage: (_call, sessionId, opts) => this.getSessionUsage(sessionId, opts),
-      searchMessages: (_call, query) => this.searchMessages(query),
+      respondToInteraction: (call, interactionId, response) => {
+        this.requireSessionPermission(call, response.sessionId, response.delegation, "write");
+        return this.respondToInteraction(call, interactionId, response);
+      },
+      getSessionUsage: (call, sessionId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        return this.getSessionUsage(sessionId, opts);
+      },
+      searchMessages: (call, query) => this.searchMessages(call, query),
     };
   }
 
@@ -360,12 +451,107 @@ export class WindlineAgent {
     return this.context.tokens.verifyDelegation(delegation, { expectedPlugin: this.context.name }).userId;
   }
 
+  private requireDelegatedPermission(call: CallInfo, delegation: string | undefined, permission: string): string {
+    this.verify(delegation);
+    const result = this.context.permissions.check({ permission, delegation, caller: call.caller });
+    if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
+    return result.userId ?? this.verify(delegation);
+  }
+
+  private requirePrincipalPermission(call: CallInfo, permission: string): void {
+    const result = this.context.permissions.check({ permission, principal: call.caller });
+    if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
+  }
+
+  private requireSessionPermission(
+    call: CallInfo,
+    sessionId: string,
+    delegation: string | undefined,
+    mode: "read" | "write",
+  ): void {
+    const userId = this.verify(delegation);
+    const session = this.store.getSession(sessionId);
+    if (!session || userId === "root" || session.ownerUserId === userId) return;
+    const permission = `agent.sessions.${sessionId}.${mode}`;
+    const result = this.context.permissions.check({ permission, delegation, caller: call.caller });
+    if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
+  }
+
+  private permissionPatternMatches(pattern: string, permission: string): boolean {
+    if (pattern === permission) return true;
+    return pattern.endsWith(".*") && permission.startsWith(pattern.slice(0, -1));
+  }
+
+  private authorizeTrigger(
+    call: CallInfo,
+    session: Session,
+    triggerContext: TriggerExecutionContext,
+  ): string {
+    if (!triggerContext || typeof triggerContext !== "object") throw new PermissionDeniedError("Trigger context is required.");
+    validateString(triggerContext.triggerId, "Trigger id");
+    validateString(triggerContext.grantId, "Trigger grant id");
+    validateString(triggerContext.triggerOwnerUserId, "Trigger owner user id");
+    if (!Array.isArray(triggerContext.allowedPermissions) ||
+        triggerContext.allowedPermissions.some((item) => typeof item !== "string" || item.length === 0) ||
+        (triggerContext.deniedPermissions !== undefined &&
+          (!Array.isArray(triggerContext.deniedPermissions) || triggerContext.deniedPermissions.some((item) => typeof item !== "string" || item.length === 0)))) {
+      throw new PermissionDeniedError("Trigger permission limits are invalid.");
+    }
+    try {
+      this.requirePrincipalPermission(call, "agent.triggers.execute");
+    } catch (error) {
+      throw new PermissionDeniedError(error instanceof Error ? error.message : "Trigger caller is not authorized.");
+    }
+    const sessionWrite = `agent.sessions.${session.id}.write`;
+    const result = this.context.permissions.checkBoth({
+      permissions: [sessionWrite],
+      first: { userId: triggerContext.triggerOwnerUserId, caller: call.caller },
+      second: { userId: session.ownerUserId, caller: call.caller },
+    });
+    if (!result.allowed) throw new PermissionDeniedError(result.reason ?? "Both trigger and session owners must have session write access.");
+    return triggerContext.triggerOwnerUserId;
+  }
+
+  private requireEffectivePermission(
+    session: Session,
+    effectiveUserId: string,
+    caller: string,
+    triggerContext: TriggerExecutionContext | undefined,
+    permission: string,
+  ): void {
+    if (triggerContext) {
+      const allowed = triggerContext.allowedPermissions.some((pattern) => this.permissionPatternMatches(pattern, permission));
+      const denied = triggerContext.deniedPermissions?.some((pattern) => this.permissionPatternMatches(pattern, permission)) ?? false;
+      if (!allowed || denied) throw new PermissionDeniedError(`Trigger grant does not allow ${JSON.stringify(permission)}.`);
+    }
+    if (triggerContext && triggerContext.triggerOwnerUserId !== session.ownerUserId) {
+      const result = this.context.permissions.checkBoth({
+        permissions: [`agent.sessions.${session.id}.write`, permission],
+        first: { userId: triggerContext.triggerOwnerUserId, caller },
+        second: { userId: session.ownerUserId, caller },
+      });
+      if (!result.allowed) throw new PermissionDeniedError(result.reason ?? `Permission ${JSON.stringify(permission)} is required for both users.`);
+      return;
+    }
+    const userId = triggerContext?.triggerOwnerUserId ?? effectiveUserId;
+    if (triggerContext) {
+      const write = this.context.permissions.check({
+        permission: `agent.sessions.${session.id}.write`, userId, caller,
+      });
+      if (!write.allowed) throw new PermissionDeniedError(write.reason ?? "Session write permission is required.");
+    }
+    const result = this.context.permissions.check({ permission, userId, caller });
+    if (!result.allowed) throw new PermissionDeniedError(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
+  }
+
   private sessionForUser(sessionId: string, delegation: string | undefined): Session {
     const userId = this.verify(delegation);
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error(`Session ${JSON.stringify(sessionId)} was not found.`);
     if (session.ownerUserId !== userId && userId !== "root") {
-      throw new Error("The verified user does not own this session.");
+      const read = this.context.permissions.check({ permission: `agent.sessions.${sessionId}.read`, userId });
+      const write = read.allowed ? read : this.context.permissions.check({ permission: `agent.sessions.${sessionId}.write`, userId });
+      if (!write.allowed) throw new Error(write.reason ?? "The verified user does not have access to this session.");
     }
     return session;
   }
@@ -409,7 +595,7 @@ export class WindlineAgent {
     this.store.deleteProject(projectId);
   }
 
-  private createSession(call: CallInfo, input: CreateSessionInput): Promise<Session> {
+  private async createSession(call: CallInfo, input: CreateSessionInput): Promise<Session> {
     validateString(input.projectId, "Project id");
     validateModel(input.model);
     const project = this.store.getProject(input.projectId);
@@ -418,15 +604,14 @@ export class WindlineAgent {
     let ownerUserId: string;
     let parentSessionId = input.parentSessionId;
     if (input.delegation) {
-      ownerUserId = this.verify(input.delegation);
+      ownerUserId = this.requireDelegatedPermission(call, input.delegation, "agent.sessions.create");
       if (parentSessionId) {
         const parent = this.store.getSession(parentSessionId);
         if (!parent) throw new Error(`Parent session ${JSON.stringify(parentSessionId)} was not found.`);
-        if (ownerUserId !== parent.ownerUserId && ownerUserId !== "root") {
-          throw new Error("The verified user does not own the parent session.");
-        }
+        this.requireSessionPermission(call, parentSessionId, input.delegation, "write");
       }
     } else if (input.parentRunId) {
+      this.requirePrincipalPermission(call, "agent.subagents.spawn");
       const run = getRunRow(this.store.db, input.parentRunId);
       if (!run || run.status !== "running") throw new Error("parentRunId must identify a running parent turn.");
       const parent = this.store.getSession(run.session_id);
@@ -438,35 +623,83 @@ export class WindlineAgent {
       throw new TypeError("A delegation proof or active parentRunId is required.");
     }
 
-    return Promise.resolve(this.store.createSession({
-      id: newId(),
+    const event: AgentSessionCreateEvent = {
       projectId: input.projectId,
       ...(input.title === undefined ? {} : { title: input.title }),
-      ...(input.model ? { model: input.model } : {}),
       ...(parentSessionId ? { parentSessionId } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.metadata ? { metadata: input.metadata } : {}),
       ownerUserId,
       caller: call.caller,
-      ...(input.metadata ? { metadata: input.metadata } : {}),
-    }));
+    };
+    let created: Session | undefined;
+    const emitted = await this.context.emit<AgentSessionCreateEvent, {
+      sessionId: string;
+      projectId: string;
+      status: Session["status"];
+      createdAt: string;
+    }>("agent@1", "SessionCreate", event, (envelope) => {
+      if (envelope.data.title !== undefined) validateString(envelope.data.title, "Session title");
+      validateModel(envelope.data.model);
+      if (envelope.data.metadata !== undefined && !isRecord(envelope.data.metadata)) {
+        throw new TypeError("Session metadata must be an object.");
+      }
+      created = this.store.createSession({
+        id: newId(),
+        projectId: envelope.data.projectId,
+        ...(envelope.data.title === undefined ? {} : { title: envelope.data.title }),
+        ...(envelope.data.model ? { model: envelope.data.model } : {}),
+        ...(envelope.data.parentSessionId ? { parentSessionId: envelope.data.parentSessionId } : {}),
+        ownerUserId: envelope.data.ownerUserId,
+        caller: envelope.data.caller,
+        ...(envelope.data.metadata ? { metadata: envelope.data.metadata } : {}),
+      });
+      return {
+        sessionId: created.id,
+        projectId: created.projectId,
+        status: created.status,
+        createdAt: created.createdAt,
+      };
+    }, { editableFields: eventEditableFields["agent@1:SessionCreate"] });
+    if (emitted.cancelled) throw new Error("Session creation was rejected.");
+    if (!created) throw new Error("Session creation did not produce a session.");
+    return created;
   }
 
-  private listSessions(filter: ListSessionsFilter): Promise<{ sessions: Session[]; nextCursor?: string }> {
+  private listSessions(call: CallInfo, filter: ListSessionsFilter): Promise<{ sessions: Session[]; nextCursor?: string }> {
     const userId = this.verify(filter?.delegation);
     const limit = filter.limit ?? defaultPageSize;
     if (!Number.isInteger(limit) || limit < 1 || limit > maxPageSize) {
       throw new RangeError(`Session list limit must be between 1 and ${maxPageSize}.`);
     }
-    const page = this.store.listSessions({
-      ...(userId === "root" ? {} : { ownerUserId: userId }),
-      ...(filter.projectId ? { projectId: filter.projectId } : {}),
-      ...(filter.parentSessionId ? { parentSessionId: filter.parentSessionId } : {}),
-      ...(filter.status ? { status: filter.status } : {}),
-      limit,
-      ...(parseCursor(filter.cursor) ? { cursor: parseCursor(filter.cursor) } : {}),
+    const cursor = parseCursor(filter.cursor);
+    const clauses: string[] = [];
+    const values: string[] = [];
+    if (filter.projectId) { clauses.push("project_id = ?"); values.push(filter.projectId); }
+    if (filter.parentSessionId) { clauses.push("parent_session_id = ?"); values.push(filter.parentSessionId); }
+    if (filter.status) { clauses.push("status = ?"); values.push(filter.status); }
+    if (cursor) {
+      clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+      values.push(cursor.createdAt, cursor.createdAt, cursor.id);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const candidates = this.store.db.query(`SELECT id FROM sessions ${where} ORDER BY created_at DESC, id DESC`)
+      .all(...values) as Array<{ id: string }>;
+    const readable = candidates.flatMap(({ id }) => {
+      const session = this.store.getSession(id);
+      if (!session) return [];
+      if (userId === "root" || session.ownerUserId === userId) return [session];
+      const allowed = this.context.permissions.check({
+        permission: `agent.sessions.${id}.read`, delegation: filter.delegation, caller: call.caller,
+      }).allowed;
+      return allowed ? [session] : [];
     });
+    const hasNext = readable.length > limit;
+    const page = readable.slice(0, limit);
+    const last = page.at(-1);
     return Promise.resolve({
-      sessions: page.sessions,
-      ...(page.nextCursor ? { nextCursor: formatCursor(page.nextCursor) } : {}),
+      sessions: page,
+      ...(hasNext && last ? { nextCursor: formatCursor({ createdAt: last.createdAt, id: last.id }) } : {}),
     });
   }
 
@@ -474,7 +707,10 @@ export class WindlineAgent {
     const userId = this.verify(opts?.delegation);
     const session = this.store.getSession(sessionId);
     if (session && session.ownerUserId !== userId && userId !== "root") {
-      throw new Error("The verified user does not own this session.");
+      const permission = this.context.permissions.check({
+        permission: `agent.sessions.${sessionId}.read`, delegation: opts.delegation,
+      });
+      if (!permission.allowed) throw new Error(permission.reason ?? "The verified user does not have read access to this session.");
     }
     return Promise.resolve(session);
   }
@@ -498,13 +734,28 @@ export class WindlineAgent {
     return Promise.resolve(this.store.updateSession(sessionId, patch));
   }
 
-  private async deleteSession(sessionId: string, opts: AgentAuthOptions): Promise<void> {
-    this.sessionForUser(sessionId, opts?.delegation);
-    await this.interruptSessionInternal(sessionId);
-    this.store.deleteSession(sessionId);
+  private async deleteSession(call: CallInfo, sessionId: string, opts: AgentAuthOptions): Promise<void> {
+    const session = this.sessionForUser(sessionId, opts?.delegation);
+    const event: AgentSessionDeleteEvent = {
+      sessionId,
+      ownerUserId: session.ownerUserId,
+      caller: call.caller,
+    };
+    const emitted = await this.context.emit<AgentSessionDeleteEvent, { sessionId: string; deleted: true }>(
+      "agent@1",
+      "SessionDelete",
+      event,
+      async () => {
+        await this.interruptSessionInternal(sessionId);
+        this.store.deleteSession(sessionId);
+        return { sessionId, deleted: true };
+      },
+      { editableFields: eventEditableFields["agent@1:SessionDelete"] },
+    );
+    if (emitted.cancelled) throw new Error("Session deletion was rejected.");
   }
 
-  private forkSession(sessionId: string, opts: ForkSessionOptions): Promise<Session> {
+  private async forkSession(call: CallInfo, sessionId: string, opts: ForkSessionOptions): Promise<Session> {
     const source = this.sessionForUser(sessionId, opts?.delegation);
     const targetProjectId = opts.projectId ?? source.projectId;
     if (!this.store.getProject(targetProjectId)) throw new Error(`Project ${JSON.stringify(targetProjectId)} was not found.`);
@@ -517,48 +768,100 @@ export class WindlineAgent {
       ? sourceRows.at(-1)
       : sourceRows.find((message) => message.id === opts.upToMessageId);
     if (opts.upToMessageId !== undefined && !selected) throw new Error("upToMessageId was not found in the source transcript.");
-    const forkId = newId();
-    const fork = this.store.createSession({
-      id: forkId,
-      projectId: targetProjectId,
+    const event: AgentSessionForkEvent = {
+      sourceSessionId: sessionId,
+      upToMessageId: selected?.id ?? "",
+      targetProjectId,
       ...(opts.title ?? source.title ? { title: opts.title ?? source.title } : {}),
-      ...(source.model ? { model: source.model } : {}),
-      ownerUserId: source.ownerUserId,
-      caller: source.caller,
-      ...(selected ? { forkedFrom: { sessionId, upToMessageId: selected.id } } : {}),
       ...(source.metadata ? { metadata: source.metadata } : {}),
-    });
-    if (selected) {
-      for (const message of sourceRows) {
-        if (message.seq > selected.seq) break;
-        const parts = JSON.parse(message.parts_json) as MessagePart[];
-        const forkMessageId = newId();
-        this.store.insertMessage({
-          id: forkMessageId,
-          sessionId: forkId,
-          role: message.role,
-          kind: message.kind,
-          ...(message.untrusted ? { untrusted: true } : {}),
-          caller: message.caller,
-          ownerUserId: message.owner_user_id,
-          ...(message.trigger_owner_user_id ? { triggerOwnerUserId: message.trigger_owner_user_id } : {}),
-          ...(message.run_id ? { runId: message.run_id } : {}),
-          parts,
-          ...(message.aborted ? { aborted: true } : {}),
-          createdAt: message.created_at,
-        });
-        const headers = this.store.getMessageHeaders(message.id);
-        if (headers) this.store.setMessageHeaders(forkMessageId, headers);
+      ownerUserId: source.ownerUserId,
+      caller: call.caller,
+    };
+    let fork: Session | undefined;
+    const emitted = await this.context.emit<AgentSessionForkEvent, {
+      sessionId: string;
+      sourceSessionId: string;
+      targetProjectId: string;
+      createdAt: string;
+    }>("agent@1", "SessionFork", event, (envelope) => {
+      if (envelope.data.title !== undefined) validateString(envelope.data.title, "Session title");
+      if (envelope.data.metadata !== undefined && !isRecord(envelope.data.metadata)) {
+        throw new TypeError("Session metadata must be an object.");
       }
-    }
-    return Promise.resolve(fork);
+      const forkId = newId();
+      fork = this.store.createSession({
+        id: forkId,
+        projectId: envelope.data.targetProjectId,
+        ...(envelope.data.title ? { title: envelope.data.title } : {}),
+        ...(source.model ? { model: source.model } : {}),
+        ownerUserId: source.ownerUserId,
+        caller: envelope.data.caller,
+        ...(selected ? { forkedFrom: { sessionId, upToMessageId: selected.id } } : {}),
+        ...(envelope.data.metadata ? { metadata: envelope.data.metadata } : {}),
+      });
+      if (selected) {
+        for (const message of sourceRows) {
+          if (message.seq > selected.seq) break;
+          const parts = JSON.parse(message.parts_json) as MessagePart[];
+          const forkMessageId = newId();
+          const forkMessage = this.store.insertMessage({
+            id: forkMessageId,
+            sessionId: forkId,
+            role: message.role,
+            kind: message.kind,
+            ...(message.untrusted ? { untrusted: true } : {}),
+            caller: message.caller,
+            ownerUserId: message.owner_user_id,
+            ...(message.trigger_owner_user_id ? { triggerOwnerUserId: message.trigger_owner_user_id } : {}),
+            ...(message.run_id ? { runId: message.run_id } : {}),
+            parts,
+            ...(message.aborted ? { aborted: true } : {}),
+            createdAt: message.created_at,
+          });
+          this.scheduleMessageReindex(forkMessage);
+          const headers = this.store.getMessageHeaders(message.id);
+          if (headers) this.store.setMessageHeaders(forkMessageId, headers);
+        }
+      }
+      return {
+        sessionId: fork.id,
+        sourceSessionId: sessionId,
+        targetProjectId: fork.projectId,
+        createdAt: fork.createdAt,
+      };
+    }, { editableFields: eventEditableFields["agent@1:SessionFork"] });
+    if (emitted.cancelled) throw new Error("Session fork was rejected.");
+    if (!fork) throw new Error("Session fork did not produce a session.");
+    return fork;
   }
 
-  private rewindSession(sessionId: string, targetMessageId: string, opts: AgentAuthOptions): Promise<RewindSessionResult> {
-    this.sessionForUser(sessionId, opts?.delegation);
+  private async rewindSession(call: CallInfo, sessionId: string, targetMessageId: string, opts: AgentAuthOptions): Promise<RewindSessionResult> {
+    const session = this.sessionForUser(sessionId, opts?.delegation);
     const target = this.store.getMessageRow(targetMessageId, sessionId);
     if (!target || target.reverted) throw new Error("Target message was not found in the active transcript.");
-    return Promise.resolve({ sessionId, revertedMessageIds: this.store.setReverted(sessionId, target.seq) });
+    const revertedMessageIds = this.store.db.query(
+      "SELECT id FROM messages WHERE session_id = ? AND seq > ? AND reverted = 0 ORDER BY seq",
+    ).all(sessionId, target.seq) as Array<{ id: string }>;
+    const event: AgentSessionRewindEvent = {
+      sessionId,
+      targetMessageId,
+      revertedCount: revertedMessageIds.length,
+      ownerUserId: session.ownerUserId,
+      caller: call.caller,
+    };
+    let directResult: RewindSessionResult | undefined;
+    const emitted = await this.context.emit<AgentSessionRewindEvent, {
+      sessionId: string;
+      targetMessageId: string;
+      revertedCount: number;
+    }>("agent@1", "SessionRewind", event, () => {
+      const reverted = this.store.setReverted(sessionId, target.seq);
+      directResult = { sessionId, revertedMessageIds: reverted };
+      return { sessionId, targetMessageId, revertedCount: reverted.length };
+    }, { editableFields: eventEditableFields["agent@1:SessionRewind"] });
+    if (emitted.cancelled) throw new Error("Session rewind was rejected.");
+    if (!directResult) throw new Error("Session rewind did not complete.");
+    return directResult;
   }
 
   private getSessionMessages(sessionId: string, opts: GetSessionMessagesOptions): Promise<Message[]> {
@@ -609,7 +912,27 @@ export class WindlineAgent {
 
   private async sendMessage(call: CallInfo, input: SendMessageInput, opts?: SendMessageOptions): Promise<SendMessageResult> {
     if (this.closing) throw new Error("windline-agent is stopping.");
-    const session = this.sessionForUser(input.sessionId, input.delegation);
+    let session: Session;
+    let effectiveUserId: string;
+    if (input.triggerContext) {
+      session = this.store.getSession(input.sessionId)!;
+      if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
+      effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
+    } else if (input.delegation) {
+      this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
+      effectiveUserId = this.verify(input.delegation);
+      session = this.sessionForUser(input.sessionId, input.delegation);
+    } else if (input.parentRunId) {
+      this.requirePrincipalPermission(call, "agent.subagents.spawn");
+      const parentRun = getRunRow(this.store.db, input.parentRunId);
+      session = this.store.getSession(input.sessionId)!;
+      if (!parentRun || parentRun.status !== "running" || parentRun.session_id !== input.sessionId || !session) {
+        throw new Error("parentRunId must identify an active run on this session.");
+      }
+      effectiveUserId = session.ownerUserId;
+    } else {
+      throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
+    }
     if (!Array.isArray(input.parts) || input.parts.length === 0) throw new TypeError("Message parts must be a non-empty array.");
     const delivery = input.delivery ?? "queue";
     if (delivery !== "queue" && delivery !== "interrupt") throw new TypeError("Delivery must be queue or interrupt.");
@@ -637,7 +960,7 @@ export class WindlineAgent {
     }
     const runCreatedAt = nowIso();
     const triggerOwnerUserId = input.triggerContext?.triggerOwnerUserId;
-    this.store.insertMessage({
+    const inputMessage = this.store.insertMessage({
       id: messageId,
       sessionId: input.sessionId,
       role: "user",
@@ -649,6 +972,7 @@ export class WindlineAgent {
       runId,
       parts,
     });
+    this.scheduleMessageReindex(inputMessage);
     if (input.headers) this.store.setMessageHeaders(messageId, input.headers);
     this.store.db.query(`
       INSERT INTO runs (
@@ -680,7 +1004,12 @@ export class WindlineAgent {
       runId,
       input.sessionId,
       messageId,
-      JSON.stringify({ inputId, ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}) } satisfies TurnPayload),
+      JSON.stringify({
+        inputId,
+        ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
+        ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
+        effectiveUserId,
+      } satisfies TurnPayload),
       delivery,
       call.caller,
       runCreatedAt,
@@ -700,7 +1029,19 @@ export class WindlineAgent {
 
   private runToolInSession(call: CallInfo, input: RunToolInSessionInput): Promise<RunToolInSessionResult> {
     if (this.closing) throw new Error("windline-agent is stopping.");
-    const session = this.sessionForUser(input.sessionId, input.delegation);
+    let session: Session;
+    let effectiveUserId: string;
+    if (input.triggerContext) {
+      session = this.store.getSession(input.sessionId)!;
+      if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
+      effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
+    } else if (input.delegation) {
+      this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
+      effectiveUserId = this.verify(input.delegation);
+      session = this.sessionForUser(input.sessionId, input.delegation);
+    } else {
+      throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
+    }
     validateString(input.toolName, "Tool name");
     if (!isRecord(input.input)) throw new TypeError("Tool input must be an object.");
     validateOptionalTimeout(input.timeoutMs, "Tool timeout", maxToolTimeoutMs);
@@ -716,6 +1057,8 @@ export class WindlineAgent {
       input: input.input,
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       ...(input.untrusted ? { untrusted: true } : {}),
+      ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
+      effectiveUserId,
     };
     let payloadJson: string;
     try {
@@ -729,8 +1072,19 @@ export class WindlineAgent {
         id, session_id, kind, inference_provider, model_json, owner_user_id,
         trigger_owner_user_id, trigger_id, grant_id, caller, untrusted, message_id,
         call_id, status, outcome, created_at
-      ) VALUES (?, ?, 'tool', NULL, NULL, ?, NULL, NULL, NULL, ?, ?, NULL, ?, 'queued', NULL, ?)
-    `).run(runId, input.sessionId, session.ownerUserId, call.caller, input.untrusted ? 1 : 0, callId, createdAt);
+      ) VALUES (?, ?, 'tool', NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, 'queued', NULL, ?)
+    `).run(
+      runId,
+      input.sessionId,
+      session.ownerUserId,
+      input.triggerContext?.triggerOwnerUserId ?? null,
+      input.triggerContext?.triggerId ?? null,
+      input.triggerContext?.grantId ?? null,
+      call.caller,
+      input.untrusted ? 1 : 0,
+      callId,
+      createdAt,
+    );
 
     const existingCount = (this.store.db.query("SELECT COUNT(*) AS count FROM queue WHERE session_id = ?")
       .get(input.sessionId) as { count: number }).count;
@@ -766,6 +1120,7 @@ export class WindlineAgent {
 
     const session = this.store.getSession(input.sessionId);
     if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
+    this.requirePrincipalPermission(call, `agent.sessions.${session.id}.write`);
     if (input.runId) {
       const run = getRunRow(this.store.db, input.runId);
       if (!run || run.session_id !== session.id || run.status !== "running") {
@@ -1020,9 +1375,30 @@ export class WindlineAgent {
     if (!row) return Promise.resolve(null);
     if (opts?.delegation) {
       const userId = this.verify(opts.delegation);
-      if (userId !== row.owner_user_id && userId !== "root") throw new Error("The verified user does not own this run.");
+      if (userId !== row.owner_user_id && userId !== "root") {
+        const permission = this.context.permissions.check({
+          permission: `agent.sessions.${row.session_id}.read`, delegation: opts.delegation,
+        });
+        if (!permission.allowed) throw new Error(permission.reason ?? "The verified user does not have read access to this run.");
+      }
     }
     return Promise.resolve(decodeRunRow(row));
+  }
+
+  private getRunForCaller(call: CallInfo, runId: string, opts?: GetRunOptions): Promise<RunRecord | null> {
+    if (opts?.delegation) this.verify(opts.delegation);
+    else this.requirePrincipalPermission(call, "agent.triggers.execute");
+    const row = getRunRow(this.store.db, runId);
+    if (!row) return Promise.resolve(null);
+    if (opts?.delegation) {
+      this.requireSessionPermission(call, row.session_id, opts.delegation, "read");
+      return this.getRun(runId, opts);
+    }
+    if (row.caller === call.caller && row.trigger_id) {
+      this.requirePrincipalPermission(call, "agent.triggers.execute");
+      return Promise.resolve(decodeRunRow(row));
+    }
+    throw new PermissionDeniedError("A delegation proof is required to read this run.");
   }
 
   private async cancelRun(sessionId: string, runId: string, opts?: CancelRunOptions): Promise<{ cancelled: boolean; wasQueued: boolean }> {
@@ -1046,6 +1422,22 @@ export class WindlineAgent {
     active.controller.abort();
     this.cancelToolProvider(active, opts?.reason ?? "Run cancelled.");
     return { cancelled: true, wasQueued: false };
+  }
+
+  private cancelRunForCaller(
+    call: CallInfo,
+    sessionId: string,
+    runId: string,
+    opts?: CancelRunOptions,
+  ): Promise<{ cancelled: boolean; wasQueued: boolean }> {
+    const row = getRunRow(this.store.db, runId);
+    if (opts?.delegation) this.requireSessionPermission(call, sessionId, opts.delegation, "write");
+    else if (row && row.session_id === sessionId && row.caller === call.caller && row.trigger_id) {
+      this.requirePrincipalPermission(call, "agent.triggers.execute");
+    } else {
+      throw new PermissionDeniedError("A delegation proof is required to cancel this run.");
+    }
+    return this.cancelRun(sessionId, runId, opts);
   }
 
   private async interruptSession(sessionId: string, opts: { delegation: string }): Promise<{
@@ -1109,11 +1501,31 @@ export class WindlineAgent {
     return Promise.resolve(true);
   }
 
+  private async listModelsForCaller(call: CallInfo, filter?: ListModelsFilter): Promise<ModelInfo[]> {
+    if (filter?.delegation) {
+      try {
+        this.requireDelegatedPermission(call, filter.delegation, "inference.models.read");
+      } catch {
+        this.requireDelegatedPermission(call, filter.delegation, "agent.sessions.create");
+      }
+    } else {
+      const models = this.context.permissions.check({ permission: "inference.models.read", principal: call.caller });
+      const create = models.allowed ? models : this.context.permissions.check({ permission: "agent.sessions.create", principal: call.caller });
+      if (!create.allowed) throw new PermissionDeniedError(create.reason ?? "Inference model listing is not authorized.");
+    }
+    return this.listModels(filter);
+  }
+
   private listModels(filter?: ListModelsFilter): Promise<ModelInfo[]> {
     const providers = filter?.provider ? [filter.provider] : this.context.scopes.providers("inference@1");
     return Promise.all(providers.map(async (provider) => {
-      const models = await this.context.scopes.call("inference@1", provider, "listModels") as ModelInfo[];
-      return models.map((model) => ({ ...model, provider }));
+      if (!await this.providerAvailable("inference@1", provider)) return [];
+      try {
+        const models = await this.context.scopes.call("inference@1", provider, "listModels") as ModelInfo[];
+        return models.map((model) => ({ ...model, provider }));
+      } catch {
+        return [];
+      }
     })).then((models) => models.flat());
   }
 
@@ -1183,6 +1595,7 @@ export class WindlineAgent {
           model,
           trigger: "manual",
           caller,
+          effectiveUserId: this.verify(opts.delegation),
           ...(opts.instructions === undefined ? {} : { instructions: opts.instructions }),
           signal: controller.signal,
         });
@@ -1201,6 +1614,8 @@ export class WindlineAgent {
     project: Project | undefined,
     model: ModelRef,
     built: Awaited<ReturnType<WindlineAgent["buildTurnHandoff"]>>,
+    payload: TurnPayload,
+    caller: string,
     signal: AbortSignal,
   ): Promise<boolean> {
     try {
@@ -1248,8 +1663,10 @@ export class WindlineAgent {
           project,
           model,
           trigger: "auto",
-          caller: this.context.name,
+          caller,
           runId: queue.run_id,
+          effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
+          ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
           triggerMessageId: queue.message_id ?? undefined,
           ...(targetHistoryTokens === undefined ? {} : { targetHistoryTokens }),
           signal,
@@ -1270,6 +1687,8 @@ export class WindlineAgent {
     model: ModelRef;
     trigger: "auto" | "overflow" | "manual";
     caller: string;
+    effectiveUserId: string;
+    triggerContext?: TriggerExecutionContext;
     runId?: string;
     instructions?: string;
     triggerMessageId?: string;
@@ -1279,7 +1698,10 @@ export class WindlineAgent {
     const history = this.readCompactionHistory(input.session.id);
     let prompt = "Summarize the earlier conversation so a new model can continue it. Preserve decisions, constraints, unresolved questions, important facts, and tool outcomes. Do not invent details.";
     let preserveRecentTokens = 1_000;
-    const contextProvider = this.context.scopes.providers("context@1")[0];
+    let contextProvider: string | undefined;
+    for (const provider of this.context.scopes.providers("context@1")) {
+      if (await this.providerAvailable("context@1", provider)) { contextProvider = provider; break; }
+    }
     if (contextProvider) {
       const contextPrompt = await this.context.scopes.call("context@1", contextProvider, "getCompactionPrompt", {
         sessionId: input.session.id,
@@ -1317,6 +1739,13 @@ export class WindlineAgent {
       tokensBefore?: number;
       tokensAfter?: number;
     }>("agent@1", "Compact", event, async (envelope) => {
+      this.requireEffectivePermission(
+        input.session,
+        input.effectiveUserId,
+        input.caller,
+        input.triggerContext,
+        "inference.run",
+      );
       const selectedModel = envelope.data.model ?? input.model;
       validateModel(selectedModel);
       const summaryInput = selected.rows.map((row) => ({
@@ -1428,7 +1857,10 @@ export class WindlineAgent {
   }
 
   private async estimateTextTokens(text: string): Promise<number> {
-    const provider = this.context.scopes.providers("context@1")[0];
+    let provider: string | undefined;
+    for (const candidate of this.context.scopes.providers("context@1")) {
+      if (await this.providerAvailable("context@1", candidate)) { provider = candidate; break; }
+    }
     if (provider) {
       const estimate = await this.context.scopes.call("context@1", provider, "estimateTokens", text) as number;
       if (typeof estimate === "number" && Number.isFinite(estimate) && estimate >= 0) return estimate;
@@ -1561,6 +1993,132 @@ export class WindlineAgent {
     try { this.context.log(`Inference provider ${JSON.stringify(provider)} compacts without exposing boundaries; transcript continuity may be degraded.`); } catch {}
   }
 
+  handleProviderLifecycle(
+    eventName: "core:PluginKIA" | "core:PluginMIA" | "core:PluginUnloaded",
+    event: { plugin: string; scopes: readonly string[]; severity?: "fatal" | "minor"; reason: string },
+  ): void {
+    const affectsInference = event.scopes.includes("inference@1");
+    const affectsTools = event.scopes.includes("tools@1");
+    const affectsContext = event.scopes.includes("context@1");
+    const toolProviderError: ToolErrorCode = eventName === "core:PluginMIA"
+      ? "TOOL_PROVIDER_MIA"
+      : eventName === "core:PluginUnloaded"
+        ? "TOOL_PROVIDER_UNLOADED"
+        : "TOOL_PROVIDER_KIA";
+    if (eventName === "core:PluginUnloaded") this.quarantinedProviders.delete(event.plugin);
+    else if (affectsInference || affectsTools || affectsContext) this.quarantinedProviders.add(event.plugin);
+    if (affectsInference || affectsTools) {
+      for (const [sessionId, active] of this.activeRuns) {
+        if (affectsInference && active.provider === event.plugin) {
+          const lifecycle = eventName === "core:PluginMIA" ? "mia" : eventName === "core:PluginUnloaded" ? "unloaded" : "kia";
+          active.lifecycleError = {
+            code: `inference_provider_${lifecycle}`,
+            message: `Inference provider ${JSON.stringify(event.plugin)} ${lifecycle === "mia" ? "became unresponsive" : "stopped"}.`,
+          };
+          active.controller.abort();
+          this.cancelToolProvider(active, `Inference provider ${eventName === "core:PluginMIA" ? "became unresponsive" : "stopped"}.`);
+        }
+        if (affectsTools && active.tool?.provider === event.plugin) {
+          active.providerError = active.tool.idempotency === "non_idempotent" ? "TOOL_OUTCOME_UNKNOWN" : toolProviderError;
+          active.controller.abort();
+          this.cancelToolProvider(active, `Tool provider ${eventName === "core:PluginMIA" ? "became unresponsive" : "stopped"}.`);
+        }
+        for (const tool of active.toolCalls?.values() ?? []) {
+          if (affectsTools && tool.tool?.provider === event.plugin) {
+            tool.providerError = tool.tool.idempotency === "non_idempotent" ? "TOOL_OUTCOME_UNKNOWN" : toolProviderError;
+            tool.controller.abort();
+            this.cancelToolProvider(tool, `Tool provider ${eventName === "core:PluginMIA" ? "became unresponsive" : "stopped"}.`);
+          }
+        }
+        if (this.activeRuns.get(sessionId) === active && eventName === "core:PluginUnloaded" && active.provider === event.plugin) {
+          active.controller.abort();
+        }
+      }
+    }
+    if (affectsInference && event.severity === "fatal") {
+      const queued = this.store.db.query(`
+        SELECT q.id, q.run_id, q.session_id FROM queue AS q
+        JOIN runs AS r ON r.id = q.run_id
+        WHERE q.kind = 'turn' AND r.status = 'queued'
+      `).all() as Array<{ id: string; run_id: string; session_id: string }>;
+      for (const row of queued) {
+        const session = this.store.getSession(row.session_id);
+        const project = session ? this.store.getProject(session.projectId) : null;
+        if (!session || this.resolveSessionModel(session, project ?? undefined)?.provider !== event.plugin) continue;
+        this.store.db.query("DELETE FROM queue WHERE id = ?").run(row.id);
+        this.finishQueuedRun(row.run_id, "failed", `Inference provider ${JSON.stringify(event.plugin)} stopped and no provider remains.`, "provider_unavailable");
+      }
+    }
+    if (eventName === "core:PluginKIA" || eventName === "core:PluginMIA") {
+      try { this.context.log(`Provider ${JSON.stringify(event.plugin)} entered quarantine after ${eventName}.`); } catch {}
+    }
+  }
+
+  handleTransformRulesChanged(): Promise<void> {
+    this.transformSnapshot = undefined;
+    this.compiledTransforms.clear();
+    const task = this.transformReindex.then(() => this.reindexSearchView());
+    this.transformReindex = task.catch((error: unknown) => {
+      try { this.context.log(`Message search reindex failed: ${error instanceof Error ? error.message : String(error)}`); } catch {}
+    });
+    return task;
+  }
+
+  private scheduleMessageReindex(message: Message): void {
+    const task = this.transformReindex.then(async () => {
+      if (!this.transformSnapshot) return;
+      const transformed = await this.transformHandoffParts(message.role, message.parts, this.transformSnapshot);
+      this.store.reindexMessage(message.id, message.sessionId, transformed);
+    });
+    this.transformReindex = task.catch((error: unknown) => {
+      try { this.context.log(`Message search reindex failed: ${error instanceof Error ? error.message : String(error)}`); } catch {}
+    });
+  }
+
+  private async reindexSearchView(snapshot?: TransformRulesSnapshot): Promise<void> {
+    let selected = snapshot;
+    if (selected === undefined) {
+      for (const provider of this.context.scopes.providers("context@1")) {
+        if (!await this.providerAvailable("context@1", provider)) continue;
+        try {
+          const candidate = await this.context.scopes.call("context@1", provider, "listTransformRules") as TransformRulesSnapshot;
+          if (!candidate || !Number.isInteger(candidate.version) || !Array.isArray(candidate.rules)) continue;
+          selected = candidate;
+          break;
+        } catch {
+          // A missing or unavailable context provider means the searchable view has no transforms.
+        }
+      }
+    }
+    this.transformSnapshot = selected;
+    const rows = this.store.db.query(`
+      SELECT id, session_id, role, parts_json FROM messages WHERE reverted = 0 ORDER BY seq
+    `).all() as Array<{ id: string; session_id: string; role: Message["role"]; parts_json: string }>;
+    for (const row of rows) {
+      const stored = JSON.parse(row.parts_json) as MessagePart[];
+      const transformed = await this.transformHandoffParts(row.role, stored, selected);
+      this.store.reindexMessage(row.id, row.session_id, transformed);
+    }
+  }
+
+  private async providerAvailable(scope: "inference@1" | "tools@1" | "context@1", provider: string): Promise<boolean> {
+    if (!this.quarantinedProviders.has(provider)) return this.context.scopes.providers(scope).includes(provider);
+    if (!this.context.scopes.providers(scope).includes(provider)) return false;
+    try {
+      if (scope === "inference@1") {
+        await this.context.scopes.call(scope, provider, "getCapabilities");
+      } else if (scope === "tools@1") {
+        await this.context.scopes.call(scope, provider, "listTools");
+      } else {
+        await this.context.scopes.call(scope, provider, "listTransformRules");
+      }
+      this.quarantinedProviders.delete(provider);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private getSessionUsage(sessionId: string, opts: AgentAuthOptions): Promise<SessionUsage> {
     this.sessionForUser(sessionId, opts?.delegation);
     const rows = this.store.db.query(`
@@ -1584,37 +2142,84 @@ export class WindlineAgent {
     return Promise.resolve({ totals, byModel, runs });
   }
 
-  private searchMessages(query: SearchMessagesQuery): Promise<Array<{
+  private async searchMessages(call: CallInfo, query: SearchMessagesQuery): Promise<Array<{
     sessionId: string;
     messageId: string;
     seq: number;
     snippet: string;
   }>> {
     let permittedSessionIds: Set<string> | undefined;
+    let userId: string | undefined;
+    let triggerContext: TriggerExecutionContext | undefined;
+    let callerSession: Session | null = null;
     if (query.delegation) {
-      const userId = this.verify(query.delegation);
-      if (userId !== "root") {
-        const rows = this.store.db.query("SELECT id FROM sessions WHERE owner_user_id = ?").all(userId) as Array<{ id: string }>;
-        permittedSessionIds = new Set(rows.map(({ id }) => id));
-      }
+      userId = this.verify(query.delegation);
     } else if (query.callerSessionId && query.parentRunId) {
+      this.requirePrincipalPermission(call, "agent.messages.search");
       const run = getRunRow(this.store.db, query.parentRunId);
       if (!run || run.session_id !== query.callerSessionId || run.status !== "running") {
         throw new Error("callerSessionId and parentRunId must identify an active turn.");
       }
-      permittedSessionIds = new Set([query.callerSessionId]);
+      callerSession = this.store.getSession(query.callerSessionId);
+      if (!callerSession) throw new Error("The caller session no longer exists.");
+      triggerContext = this.activeRuns.get(query.callerSessionId)?.triggerContext;
     } else {
       throw new TypeError("A delegation proof or active parent run is required.");
     }
+    if (userId === "root") {
+      permittedSessionIds = undefined;
+    } else {
+      const rows = this.store.db.query("SELECT id FROM sessions").all() as Array<{ id: string }>;
+      permittedSessionIds = new Set();
+      for (const { id } of rows) {
+        const session = this.store.getSession(id);
+        if (!session) continue;
+        if (userId && session.ownerUserId === userId) {
+          permittedSessionIds.add(id);
+          continue;
+        }
+        if (userId) {
+          const permission = `agent.sessions.${id}.read`;
+          const result = this.context.permissions.check({ permission, delegation: query.delegation, caller: call.caller });
+          if (result.allowed) permittedSessionIds.add(id);
+          continue;
+        }
+        if (!callerSession) continue;
+        const permission = `agent.sessions.${id}.read`;
+        const triggerOwner = triggerContext?.triggerOwnerUserId ?? callerSession.ownerUserId;
+        if (!triggerContext || triggerOwner === callerSession.ownerUserId) {
+          const result = session.ownerUserId === triggerOwner
+            ? { allowed: true }
+            : this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller });
+          if (result.allowed) permittedSessionIds.add(id);
+          continue;
+        }
+        const firstOwns = session.ownerUserId === triggerOwner;
+        const secondOwns = session.ownerUserId === callerSession.ownerUserId;
+        const result = firstOwns && secondOwns
+          ? { allowed: true }
+          : firstOwns
+            ? this.context.permissions.check({ permission, userId: callerSession.ownerUserId, caller: call.caller })
+            : secondOwns
+              ? this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller })
+              : this.context.permissions.checkBoth({
+                permissions: [permission],
+                first: { userId: triggerOwner, caller: call.caller },
+                second: { userId: callerSession.ownerUserId, caller: call.caller },
+              });
+        if (result.allowed) permittedSessionIds.add(id);
+      }
+    }
     const limit = query.limit ?? defaultPageSize;
     if (!Number.isInteger(limit) || limit < 1 || limit > maxPageSize) throw new RangeError("Search limit is out of range.");
+    await this.transformReindex;
     const matches = this.store.findMessages(query.text, {
       ...(query.sessionId ? { sessionId: query.sessionId } : {}),
       ...(query.projectId ? { projectId: query.projectId } : {}),
       ...(permittedSessionIds ? { sessionIds: [...permittedSessionIds] } : {}),
       limit,
     });
-    return Promise.resolve(matches);
+    return matches;
   }
 
   private scheduleDrain(sessionId: string): void {
@@ -1670,7 +2275,12 @@ export class WindlineAgent {
     }
 
     const controller = new AbortController();
-    const active: ActiveRun = { runId: queue.run_id, controller };
+    const active: ActiveRun = {
+      runId: queue.run_id,
+      controller,
+      ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
+      ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
+    };
     this.activeRuns.set(session.id, active);
     const startedAt = nowIso();
     this.store.db.query("UPDATE runs SET status = 'running', started_at = ? WHERE id = ?")
@@ -1684,15 +2294,15 @@ export class WindlineAgent {
         result = failedToolResult("TOOL_NOT_FOUND", `Tool ${JSON.stringify(payload.toolName)} was not found.`);
         this.persistToolCall(session, queue, payload, payload.toolName);
       } else if (controller.signal.aborted) {
-        result = failedToolResult("TOOL_ABORTED", "Tool run was cancelled before dispatch.", true);
+        result = failedToolResult(active.providerError ?? "TOOL_ABORTED", "Tool run was cancelled before dispatch.", true);
         this.persistToolCall(session, queue, payload, resolved.spec.name, resolved.provider);
       } else {
-        active.tool = { provider: resolved.provider, callId: payload.callId };
+        active.tool = { provider: resolved.provider, callId: payload.callId, idempotency: resolved.spec.idempotency };
         result = await this.runToolThroughEvent(queue, runRow, session, project?.workspaceDir, payload, resolved, active);
       }
     } catch (error) {
       result = controller.signal.aborted
-        ? failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true)
+        ? failedToolResult(active.providerError ?? "TOOL_ABORTED", "Tool run was cancelled.", true)
         : error instanceof ToolResolutionError
           ? failedToolResult("TOOL_NOT_FOUND", error.message)
           : failedToolResult("TOOL_EXECUTION_ERROR", error instanceof Error ? error.message : String(error));
@@ -1727,7 +2337,13 @@ export class WindlineAgent {
   private async resolveTool(toolName: string): Promise<ResolvedTool | undefined> {
     const providers = this.context.scopes.providers("tools@1");
     const tools = (await Promise.all(providers.map(async (provider) => {
-      const specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
+      if (!await this.providerAvailable("tools@1", provider)) return [];
+      let specs: ToolSpec[];
+      try {
+        specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
+      } catch {
+        return [];
+      }
       if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
       return specs.map((spec) => {
         if (!spec || typeof spec !== "object" || typeof spec.name !== "string") {
@@ -1760,6 +2376,9 @@ export class WindlineAgent {
     resolved: ResolvedTool,
     active: ActiveRun,
   ): Promise<ToolResult> {
+    if (!await this.providerAvailable("tools@1", resolved.provider)) {
+      return failedToolResult("TOOL_PROVIDER_MIA", `Tool provider ${JSON.stringify(resolved.provider)} is unavailable.`);
+    }
     let toolResult: ToolResult | undefined;
     let toolCallPersisted = false;
     let abandoned = false;
@@ -1777,6 +2396,23 @@ export class WindlineAgent {
       ownerUserId: session.ownerUserId,
       caller: runRow.caller,
     };
+    if (resolved.spec.permission) {
+      try {
+        const parent = this.activeRuns.get(session.id);
+        this.requireEffectivePermission(
+          session,
+          parent?.effectiveUserId ?? session.ownerUserId,
+          runRow.caller,
+          parent?.triggerContext,
+          resolved.spec.permission,
+        );
+      } catch (error) {
+        return failedToolResult(
+          "TOOL_PERMISSION_DENIED",
+          error instanceof Error ? error.message : "Tool permission was denied.",
+        );
+      }
+    }
 
     const persistIntent = () => {
       if (toolCallPersisted) return;
@@ -1833,6 +2469,7 @@ export class WindlineAgent {
       if (emitted === null) {
         abandoned = true;
         persistIntent();
+        if (active.providerError) return failedToolResult(active.providerError, `Tool provider ${resolved.provider} became unavailable.`, true);
         return active.timedOut
           ? failedToolResult("TOOL_TIMEOUT", "Tool run timed out.", true)
           : failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true);
@@ -1845,9 +2482,11 @@ export class WindlineAgent {
       persistIntent();
       if (!toolResult) {
         toolResult = active.controller.signal.aborted
-          ? active.timedOut
-            ? failedToolResult("TOOL_TIMEOUT", "Tool run timed out.", true)
-            : failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true)
+          ? active.providerError
+            ? failedToolResult(active.providerError, `Tool provider ${resolved.provider} became unavailable.`, true)
+            : active.timedOut
+              ? failedToolResult("TOOL_TIMEOUT", "Tool run timed out.", true)
+              : failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true)
           : failedToolResult("TOOL_RUN_CANCELLED", error instanceof Error ? error.message : "PreToolRun failed closed.", true);
       }
     }
@@ -1881,21 +2520,21 @@ export class WindlineAgent {
     let abortListener: (() => void) | undefined;
     const invocation = Promise.resolve().then(() => {
       if (active.controller.signal.aborted) {
-        return failedToolResult("TOOL_ABORTED", "Tool run was cancelled before dispatch.", true);
+        return failedToolResult(active.providerError ?? "TOOL_ABORTED", "Tool run was cancelled before dispatch.", true);
       }
       return this.context.scopes.call("tools@1", resolved.provider, "invokeTool", request) as Promise<ToolResult>;
     }).then((value) => {
       if (!value || !Array.isArray(value.content)) return failedToolResult("TOOL_EXECUTION_ERROR", "Tool provider returned an invalid result.");
       return value;
     }).catch((error: unknown) => failedToolResult(
-      active.controller.signal.aborted ? (timedOut ? "TOOL_TIMEOUT" : "TOOL_ABORTED") : "TOOL_EXECUTION_ERROR",
+      active.controller.signal.aborted ? active.providerError ?? (timedOut ? "TOOL_TIMEOUT" : "TOOL_ABORTED") : "TOOL_EXECUTION_ERROR",
       error instanceof Error ? error.message : String(error),
       active.controller.signal.aborted,
     ));
 
     const aborted = new Promise<ToolResult>((resolve) => {
       abortListener = () => resolve(failedToolResult(
-        timedOut ? "TOOL_TIMEOUT" : "TOOL_ABORTED",
+        active.providerError ?? (timedOut ? "TOOL_TIMEOUT" : "TOOL_ABORTED"),
         timedOut ? "Tool run timed out." : "Tool run was cancelled.",
         true,
       ));
@@ -1973,7 +2612,7 @@ export class WindlineAgent {
     result: ToolResult,
     name: string,
   ): void {
-    this.store.insertMessage({
+    const resultMessage = this.store.insertMessage({
       sessionId: session.id,
       role: "tool",
       kind: "internal",
@@ -1992,6 +2631,7 @@ export class WindlineAgent {
       }],
       aborted: result.cancelled === true,
     });
+    this.scheduleMessageReindex(resultMessage);
   }
 
   private async emitRunEnded(
@@ -2000,18 +2640,22 @@ export class WindlineAgent {
     outcome: "completed" | "cancelled" | "failed",
     errorCode: string | undefined,
     endedAt: string,
+    kind: "turn" | "tool" = runRow.kind,
   ): Promise<void> {
+    const currentRun = getRunRow(this.store.db, runRow.id) ?? runRow;
     const event: AgentRunEndedEvent = {
       sessionId: session.id,
       runId: runRow.id,
-      kind: "tool",
+      kind,
       outcome,
-      ...(runRow.untrusted ? { untrusted: true } : {}),
+      ...(currentRun.untrusted ? { untrusted: true } : {}),
+      ...(currentRun.usage_json ? { usage: JSON.parse(currentRun.usage_json) as TokenUsage } : {}),
+      ...(currentRun.effort_used ? { effortUsed: currentRun.effort_used } : {}),
       ...(errorCode ? { errorCode } : {}),
       endedAt,
       ownerUserId: session.ownerUserId,
-      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
-      caller: runRow.caller,
+      ...(currentRun.trigger_owner_user_id ? { triggerOwnerUserId: currentRun.trigger_owner_user_id } : {}),
+      caller: currentRun.caller,
     };
     try {
       await this.context.emit<AgentRunEndedEvent>("agent@1", "RunEnded", event, undefined, {
@@ -2045,7 +2689,13 @@ export class WindlineAgent {
   private async discoverTurnTools(): Promise<TurnToolCatalog> {
     const providers = [...this.context.scopes.providers("tools@1")].sort();
     const available = (await Promise.all(providers.map(async (provider) => {
-      const specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
+      if (!await this.providerAvailable("tools@1", provider)) return [];
+      let specs: ToolSpec[];
+      try {
+        specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
+      } catch {
+        return [];
+      }
       if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
       return specs.map((spec) => {
         if (!spec || typeof spec !== "object" || typeof spec.name !== "string" || !spec.name ||
@@ -2127,7 +2777,10 @@ export class WindlineAgent {
     }
 
     const toolCatalog = await this.discoverTurnTools();
-    const contextProvider = this.context.scopes.providers("context@1")[0];
+    let contextProvider: string | undefined;
+    for (const provider of this.context.scopes.providers("context@1")) {
+      if (await this.providerAvailable("context@1", provider)) { contextProvider = provider; break; }
+    }
     let transformSnapshot: TransformRulesSnapshot | undefined;
     if (contextProvider) {
       const snapshot = await this.context.scopes.call("context@1", contextProvider, "listTransformRules") as TransformRulesSnapshot;
@@ -2135,7 +2788,15 @@ export class WindlineAgent {
         throw new TypeError("context@1 returned an invalid transform rule snapshot.");
       }
       transformSnapshot = snapshot;
-      if (this.transformSnapshot?.version !== snapshot.version) this.compiledTransforms.clear();
+      if (this.transformSnapshot?.version !== snapshot.version) {
+        this.compiledTransforms.clear();
+        this.transformSnapshot = snapshot;
+        const task = this.transformReindex.then(() => this.reindexSearchView(snapshot));
+        this.transformReindex = task.catch((error: unknown) => {
+          try { this.context.log(`Message search reindex failed: ${error instanceof Error ? error.message : String(error)}`); } catch {}
+        });
+        await task;
+      }
       this.transformSnapshot = snapshot;
     }
 
@@ -2415,7 +3076,7 @@ export class WindlineAgent {
     const toolActive: ActiveRun = {
       runId: queue.run_id,
       controller: new AbortController(),
-      tool: { provider: resolved.provider, callId },
+      tool: { provider: resolved.provider, callId, idempotency: resolved.spec.idempotency },
     };
     toolCalls.set(callId, toolActive);
     const abortTool = () => {
@@ -2460,20 +3121,69 @@ export class WindlineAgent {
       this.finishQueuedRun(queue.run_id, "failed", "No model is configured for this session, project, or plugin.", "model_not_configured");
       return;
     }
-    const providers = this.context.scopes.providers("inference@1");
-    if (!providers.includes(model.provider)) {
-      this.finishQueuedRun(queue.run_id, "failed", `Inference provider ${JSON.stringify(model.provider)} is unavailable.`, "provider_unavailable");
+    const payload = JSON.parse(queue.payload_json) as TurnPayload;
+    const event: AgentTurnStartEvent = {
+      sessionId: session.id,
+      runId: queue.run_id,
+      messageId: message.id,
+      kind: message.kind === "internal" ? "internal" : "user",
+      model,
+      ...(runRow.untrusted ? { untrusted: true } : {}),
+      ownerUserId: session.ownerUserId,
+      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+      caller: runRow.caller,
+    };
+    let admitted = false;
+    let finalResult: AgentTurnStartEndResult | undefined;
+    const emitted = await this.context.emit<AgentTurnStartEvent, AgentTurnStartEndResult>(
+      "agent@1",
+      "TurnStart",
+      event,
+      async () => {
+        admitted = true;
+        finalResult = await this.runTurnAdmitted(queue, runRow, session, message, project ?? undefined, model, payload);
+        return finalResult;
+      },
+      { editableFields: eventEditableFields["agent@1:TurnStart"] },
+    );
+    if (!admitted) {
+      this.finishQueuedRun(queue.run_id, "cancelled", "Turn was rejected by a TurnStart check.", "turn_start_cancelled");
       return;
     }
+    if (!finalResult) {
+      const reason = emitted.errors[0]?.message ?? "Turn execution failed before producing a result.";
+      this.failRun(queue.run_id, reason, "turn_start_failed");
+    }
+  }
 
+  private async runTurnAdmitted(
+    queue: QueueRow,
+    runRow: NonNullable<ReturnType<typeof getRunRow>>,
+    session: Session,
+    message: NonNullable<ReturnType<AgentStore["getMessageRow"]>>,
+    project: Project | undefined,
+    model: ModelRef,
+    payload: TurnPayload,
+  ): Promise<AgentTurnStartEndResult> {
+    if (!await this.providerAvailable("inference@1", model.provider)) {
+      const error = `Inference provider ${JSON.stringify(model.provider)} is unavailable.`;
+      this.finishQueuedRun(queue.run_id, "failed", error, "provider_unavailable");
+      return { runId: queue.run_id, outcome: "failed", errorCode: "provider_unavailable" };
+    }
     const controller = new AbortController();
-    const active: ActiveRun = { runId: queue.run_id, controller, toolCalls: new Map() };
+    const active: ActiveRun = {
+      runId: queue.run_id,
+      controller,
+      provider: model.provider,
+      toolCalls: new Map(),
+      ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
+      ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
+    };
     this.activeRuns.set(session.id, active);
     const startedAt = nowIso();
     this.store.db.query(`
       UPDATE runs SET status = 'running', started_at = ?, inference_provider = ?, model_json = ? WHERE id = ?
     `).run(startedAt, model.provider, JSON.stringify(model), queue.run_id);
-    const payload = JSON.parse(queue.payload_json) as TurnPayload;
     let streamedText = "";
     let streamedReasoning = "";
     let streamedUsage = false;
@@ -2481,10 +3191,19 @@ export class WindlineAgent {
     let errorMessage: string | undefined;
     let errorCode: string | undefined;
     try {
+      this.requireEffectivePermission(
+        session,
+        payload.effectiveUserId ?? session.ownerUserId,
+        runRow.caller,
+        payload.triggerContext,
+        "inference.run",
+      );
       let retriedOverflow = false;
       while (true) {
         let built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
-        if (!retriedOverflow && await this.maybeAutoCompact(queue, session, project ?? undefined, model, built, controller.signal)) {
+        if (!retriedOverflow && await this.maybeAutoCompact(
+          queue, session, project ?? undefined, model, built, payload, runRow.caller, controller.signal,
+        )) {
           built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
         }
         const reports: CompactionReport[] = [];
@@ -2507,7 +3226,7 @@ export class WindlineAgent {
           onEvent: (event) => {
             if (event.type === "usage") streamedUsage = true;
             if (event.type === "compaction") reports.push(event.report);
-            this.onInferenceEvent(queue, event, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
+        this.onInferenceEvent(queue, event, session, runRow.caller, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
           },
         });
         result = inferenceResult;
@@ -2533,7 +3252,9 @@ export class WindlineAgent {
             project: project ?? undefined,
             model,
             trigger: "overflow",
-            caller: this.context.name,
+            caller: runRow.caller,
+            effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
+            ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
             runId: queue.run_id,
             triggerMessageId: message.id,
             signal: controller.signal,
@@ -2551,7 +3272,13 @@ export class WindlineAgent {
       }
     } catch (error) {
       errorMessage = error instanceof Error ? error.message : String(error);
-      errorCode = controller.signal.aborted ? "cancelled" : error instanceof CompactionUnavailableError ? "context_overflow" : "provider_error";
+      errorCode = controller.signal.aborted
+        ? "cancelled"
+        : error instanceof PermissionDeniedError
+          ? "permission_denied"
+          : error instanceof CompactionUnavailableError
+            ? "context_overflow"
+            : "provider_error";
     }
 
     const text = streamedText || result?.text || "";
@@ -2561,8 +3288,15 @@ export class WindlineAgent {
       safeCallback(this.callbacks.get(queue.run_id), { type: "reasoning_delta", text: result.reasoning });
     }
     if (!streamedUsage && result?.usage) safeCallback(this.callbacks.get(queue.run_id), { type: "usage", usage: result.usage });
-    const outcome = controller.signal.aborted || result?.reason === "cancelled"
-      ? "cancelled"
+    const lifecycleError = active.lifecycleError;
+    if (lifecycleError) {
+      errorCode = lifecycleError.code;
+      errorMessage = lifecycleError.message;
+    }
+    const outcome = lifecycleError
+      ? "failed"
+      : controller.signal.aborted || result?.reason === "cancelled"
+        ? "cancelled"
       : result?.reason === "error" || errorMessage
         ? "failed"
         : "completed";
@@ -2595,6 +3329,7 @@ export class WindlineAgent {
       endedAt,
       queue.run_id,
     );
+    await this.emitRunEnded(runRow, session, outcome, errorCode ?? (result?.error ? result.error.code : undefined), endedAt, "turn");
     safeCallback(this.callbacks.get(queue.run_id), {
       type: "finish",
       outcome,
@@ -2606,6 +3341,13 @@ export class WindlineAgent {
     });
     this.callbacks.delete(queue.run_id);
     if (this.activeRuns.get(session.id)?.runId === queue.run_id) this.activeRuns.delete(session.id);
+    return {
+      runId: queue.run_id,
+      outcome,
+      ...(result?.usage ? { usage: result.usage } : {}),
+      ...(result?.effortUsed ? { effortUsed: result.effortUsed } : {}),
+      ...(errorCode ?? result?.error?.code ? { errorCode: errorCode ?? result?.error?.code } : {}),
+    };
   }
 
   private async callInference(provider: string, request: InferenceRunRequest, options: {
@@ -2620,19 +3362,30 @@ export class WindlineAgent {
   private onInferenceEvent(
     queue: QueueRow,
     event: InferenceStreamEvent,
+    session: Session,
+    caller: string,
     addText: (text: string) => void,
     addReasoning: (text: string) => void,
   ): void {
     const callback = this.callbacks.get(queue.run_id);
     if (event.type === "text_delta") {
       addText(event.text);
+      this.emitTurnDelta(queue, session, caller, { type: "text_progress", charCount: event.text.length });
       safeCallback(callback, event);
     } else if (event.type === "reasoning_delta") {
       addReasoning(event.text);
+      this.emitTurnDelta(queue, session, caller, { type: "reasoning_progress", charCount: event.text.length });
       safeCallback(callback, event);
     } else if (event.type === "usage") {
+      this.emitTurnDelta(queue, session, caller, { type: "usage", usage: event.usage });
       safeCallback(callback, event);
     } else if (event.type === "tool_call_start") {
+      this.emitTurnDelta(queue, session, caller, {
+        type: "tool_call_started",
+        callId: event.callId,
+        toolName: event.name,
+        mediation: event.mediation ?? "windline",
+      });
       safeCallback(callback, {
         type: "tool_call_start",
         callId: event.callId,
@@ -2641,6 +3394,15 @@ export class WindlineAgent {
         input: event.input,
       });
     } else if (event.type === "tool_call_end") {
+      this.emitTurnDelta(queue, session, caller, {
+        type: "tool_call_finished",
+        callId: event.callId,
+        toolName: event.name,
+        mediation: event.mediation ?? "windline",
+        isError: event.result.isError === true,
+        ...(event.result.errorCode ? { errorCode: event.result.errorCode } : {}),
+        ...(event.result.cancelled ? { cancelled: true } : {}),
+      });
       safeCallback(callback, {
         type: "tool_call_end",
         callId: event.callId,
@@ -2651,12 +3413,28 @@ export class WindlineAgent {
     }
   }
 
+  private emitTurnDelta(queue: QueueRow, session: Session, caller: string, delta: TurnDeltaMeta): void {
+    const event: AgentTurnDeltaEvent = {
+      sessionId: session.id,
+      runId: queue.run_id,
+      delta,
+      ownerUserId: session.ownerUserId,
+      caller,
+    };
+    void this.context.emit<AgentTurnDeltaEvent>("agent@1", "TurnDelta", event, undefined, {
+      editableFields: eventEditableFields["agent@1:TurnDelta"],
+    }).catch(() => {});
+  }
+
   private finishQueuedRun(runId: string, outcome: "cancelled" | "failed", error: string, errorCode: string = outcome): void {
     const endedAt = nowIso();
     this.store.db.query(`
       UPDATE runs SET status = ?, outcome = ?, error_code = ?, error = ?, ended_at = ?
       WHERE id = ? AND status = 'queued'
     `).run(outcome, outcome, errorCode, error, endedAt, runId);
+    const run = getRunRow(this.store.db, runId);
+    const session = run ? this.store.getSession(run.session_id) : null;
+    if (run && session) void this.emitRunEnded(run, session, outcome, errorCode, endedAt).catch(() => {});
     safeCallback(this.callbacks.get(runId), {
       type: "finish",
       outcome,
@@ -2672,6 +3450,9 @@ export class WindlineAgent {
       UPDATE runs SET status = 'failed', outcome = 'failed', error_code = ?, error = ?, ended_at = ?
       WHERE id = ? AND status IN ('queued', 'running')
     `).run(errorCode, error, endedAt, runId);
+    const run = getRunRow(this.store.db, runId);
+    const session = run ? this.store.getSession(run.session_id) : null;
+    if (run && session) void this.emitRunEnded(run, session, "failed", errorCode, endedAt).catch(() => {});
     for (const [sessionId, active] of this.activeRuns) {
       if (active.runId === runId) this.activeRuns.delete(sessionId);
     }

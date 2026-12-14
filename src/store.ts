@@ -510,6 +510,13 @@ export class AgentStore {
     this.indexMessage(id, sessionId, session.projectId, parts);
   }
 
+  reindexMessage(id: string, sessionId: string, parts: MessagePart[]): void {
+    const session = this.getSession(sessionId);
+    if (!session) return;
+    this.db.query("DELETE FROM messages_fts WHERE message_id = ?").run(id);
+    this.indexMessage(id, sessionId, session.projectId, parts);
+  }
+
   setReverted(sessionId: string, targetSeq: number): string[] {
     const rows = this.db.query(`
       SELECT id FROM messages WHERE session_id = ? AND seq > ? AND reverted = 0 ORDER BY seq

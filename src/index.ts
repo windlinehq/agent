@@ -1,5 +1,177 @@
-import type { AgentScopeProvider, PluginContext } from "@windline/sdk";
+import type {
+  AgentScopeProvider,
+  ContextTransformRulesChangedEvent,
+  EventEnd,
+  PluginContext,
+  PluginLifecycleEvent,
+} from "@windline/sdk";
 import { WindlineAgent } from "./agent.js";
+
+const editableFields = {
+  "agent@1:SessionCreate": ["/title", "/model", "/metadata"],
+  "agent@1:SessionDelete": [],
+  "agent@1:SessionFork": ["/title", "/metadata"],
+  "agent@1:SessionRewind": [],
+  "agent@1:TurnStart": ["/metadata"],
+  "agent@1:TurnDelta": [],
+  "agent@1:RunEnded": [],
+  "agent@1:ToolRun": ["/timeoutMs", "/metadata"],
+  "agent@1:PreAgentInteraction": ["/prompt", "/options", "/timeoutMs", "/metadata"],
+  "agent@1:AgentInteraction": [],
+  "agent@1:ModelSwitch": ["/toModel"],
+  "agent@1:Compact": ["/model"],
+} as const;
+
+const modelRefSchema = {
+  type: "object",
+  properties: {
+    provider: { type: "string", minLength: 1 },
+    model: { type: "string", minLength: 1 },
+    effort: { enum: ["low", "medium", "high", "xhigh", "max"] },
+    fast: { type: "boolean" },
+  },
+  required: ["provider", "model"],
+  additionalProperties: false,
+};
+
+const eventSchemas = {
+  "agent@1:SessionCreate": {
+    type: "object",
+    properties: {
+      projectId: { type: "string" }, title: { type: "string" }, parentSessionId: { type: "string" },
+      model: modelRefSchema, metadata: { type: "object" }, ownerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["projectId", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:SessionDelete": {
+    type: "object",
+    properties: { sessionId: { type: "string" }, ownerUserId: { type: "string" }, caller: { type: "string" } },
+    required: ["sessionId", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:SessionFork": {
+    type: "object",
+    properties: {
+      sourceSessionId: { type: "string" }, upToMessageId: { type: "string" }, targetProjectId: { type: "string" },
+      title: { type: "string" }, metadata: { type: "object" }, ownerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sourceSessionId", "upToMessageId", "targetProjectId", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:SessionRewind": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, targetMessageId: { type: "string" }, revertedCount: { type: "integer", minimum: 0 },
+      ownerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "targetMessageId", "revertedCount", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:TurnStart": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, runId: { type: "string" }, messageId: { type: "string" },
+      kind: { enum: ["user", "internal"] }, model: modelRefSchema, untrusted: { type: "boolean" },
+      metadata: { type: "object" }, ownerUserId: { type: "string" }, triggerOwnerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "runId", "messageId", "kind", "model", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:TurnDelta": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, runId: { type: "string" }, ownerUserId: { type: "string" }, caller: { type: "string" },
+      delta: {
+        oneOf: [
+          { type: "object", properties: { type: { const: "text_progress" }, charCount: { type: "integer", minimum: 0 } }, required: ["type", "charCount"], additionalProperties: false },
+          { type: "object", properties: { type: { const: "reasoning_progress" }, charCount: { type: "integer", minimum: 0 } }, required: ["type", "charCount"], additionalProperties: false },
+          { type: "object", properties: { type: { const: "tool_call_started" }, callId: { type: "string" }, toolProvider: { type: "string" }, toolName: { type: "string" }, mediation: { enum: ["windline", "native"] } }, required: ["type", "callId", "toolName", "mediation"], additionalProperties: false },
+          { type: "object", properties: { type: { const: "tool_call_finished" }, callId: { type: "string" }, toolProvider: { type: "string" }, toolName: { type: "string" }, mediation: { enum: ["windline", "native"] }, isError: { type: "boolean" }, errorCode: { type: "string" }, cancelled: { type: "boolean" } }, required: ["type", "callId", "toolName", "mediation", "isError"], additionalProperties: false },
+          { type: "object", properties: { type: { const: "usage" }, usage: { $ref: "#/$defs/usage" } }, required: ["type", "usage"], additionalProperties: false },
+        ],
+      },
+    },
+    required: ["sessionId", "runId", "delta", "ownerUserId", "caller"],
+    additionalProperties: false,
+    $defs: { usage: { type: "object", properties: { inputTokens: { type: "number" }, outputTokens: { type: "number" }, reasoningTokens: { type: "number" }, cacheReadTokens: { type: "number" }, cacheWriteTokens: { type: "number" }, contextTokens: { type: "number" } }, required: ["inputTokens", "outputTokens"], additionalProperties: false } },
+  },
+  "agent@1:ToolRun": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, projectId: { type: "string" }, runId: { type: "string" },
+      callId: { type: "string" }, toolProvider: { type: "string" }, toolName: { type: "string" },
+      untrusted: { type: "boolean" }, timeoutMs: { type: "number" }, metadata: { type: "object" },
+      ownerUserId: { type: "string" }, triggerOwnerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "projectId", "runId", "callId", "toolProvider", "toolName", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:PreAgentInteraction": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, runId: { type: "string" }, interactionId: { type: "string" },
+      operationRef: { type: "object", properties: { kind: { enum: ["tool_call", "turn", "custom"] }, id: { type: "string" } }, required: ["kind", "id"], additionalProperties: false },
+      kind: { type: "string" }, prompt: { type: "string" },
+      options: { type: "array", items: { type: "object", properties: { id: { type: "string" }, label: { type: "string" }, description: { type: "string" } }, required: ["id", "label"], additionalProperties: false } },
+      timeoutMs: { type: "number" }, metadata: { type: "object" }, ownerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "interactionId", "kind", "prompt", "timeoutMs", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:AgentInteraction": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, runId: { type: "string" }, interactionId: { type: "string" },
+      operationRef: { type: "object", properties: { kind: { enum: ["tool_call", "turn", "custom"] }, id: { type: "string" } }, required: ["kind", "id"], additionalProperties: false },
+      kind: { type: "string" }, prompt: { type: "string" },
+      options: { type: "array", items: { type: "object", properties: { id: { type: "string" }, label: { type: "string" }, description: { type: "string" } }, required: ["id", "label"], additionalProperties: false } },
+      timeoutMs: { type: "number" }, expiresAt: { type: "string", format: "date-time" }, metadata: { type: "object" },
+      ownerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "interactionId", "kind", "prompt", "timeoutMs", "expiresAt", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:ModelSwitch": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, fromModel: modelRefSchema,
+      toModel: { anyOf: [modelRefSchema, { type: "null" }] }, ownerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "toModel", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:Compact": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, compactionId: { type: "string" },
+      trigger: { enum: ["auto", "overflow", "manual", "provider"] }, messageCount: { type: "integer", minimum: 0 },
+      model: modelRefSchema, ownerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "compactionId", "trigger", "messageCount", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:RunEnded": {
+    type: "object",
+    properties: {
+      sessionId: { type: "string" }, runId: { type: "string" }, kind: { enum: ["turn", "tool"] },
+      outcome: { enum: ["completed", "cancelled", "failed"] }, untrusted: { type: "boolean" },
+      usage: { type: "object" }, effortUsed: { enum: ["low", "medium", "high", "xhigh", "max"] },
+      errorCode: { type: "string" }, endedAt: { type: "string", format: "date-time" },
+      ownerUserId: { type: "string" }, triggerOwnerUserId: { type: "string" }, caller: { type: "string" },
+    },
+    required: ["sessionId", "runId", "kind", "outcome", "endedAt", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+} as const;
+
+function lifecycleHook(eventName: "core:PluginKIA" | "core:PluginMIA" | "core:PluginUnloaded") {
+  return {
+    end(end: EventEnd) {
+      agent?.handleProviderLifecycle(eventName, end.envelope.data as PluginLifecycleEvent);
+    },
+  };
+}
 
 const methodNames = [
   "createProject",
@@ -54,6 +226,20 @@ const agentScope = new Proxy(Object.create(null) as AgentScopeProvider, {
 
 export default {
   scopes: { "agent@1": agentScope },
+  editableFields,
+  eventSchemas,
+  hooks: {
+    "core:PluginKIA": lifecycleHook("core:PluginKIA"),
+    "core:PluginMIA": lifecycleHook("core:PluginMIA"),
+    "core:PluginUnloaded": lifecycleHook("core:PluginUnloaded"),
+    "context@1:TransformRulesChanged": {
+      async end(end: EventEnd) {
+        const event = end.envelope.data as ContextTransformRulesChangedEvent;
+        if (!Number.isInteger(event.version)) return;
+        await agent?.handleTransformRulesChanged().catch(() => {});
+      },
+    },
+  },
   async init(context: PluginContext): Promise<void> {
     agent = await WindlineAgent.open(context);
   },

@@ -3,6 +3,12 @@
   "entry": "src/index.ts",
   "provides": ["agent@1"],
   "want": ["inference@1", "tools@1", "context@1"],
+  "hooks": [
+    "core:PluginKIA",
+    "core:PluginMIA",
+    "core:PluginUnloaded",
+    "context@1:TransformRulesChanged"
+  ],
   "config": {
     "type": "object",
     "properties": {
