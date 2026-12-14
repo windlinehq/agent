@@ -1981,7 +1981,6 @@ export class WindlineAgent {
     const selected = await this.selectCompactionPrefix(history.rows, input.triggerMessageId, preserveRecentTokens, targetHistoryTokens);
     if (selected.rows.length === 0) throw new CompactionUnavailableError("There is not enough older conversation history to compact.");
     if (input.signal.aborted) throw new Error("Compaction was cancelled.");
-    const compactionId = newId();
     const lastSelected = selected.rows.at(-1)!;
     let coversThroughMessageId = lastSelected.id;
     let coversThroughSeq = lastSelected.seq;
@@ -1995,6 +1994,14 @@ export class WindlineAgent {
           coversThroughSeq = covered.seq;
         }
       }
+    }
+    let compactionId = newId();
+    if (input.trigger === "overflow" && input.runId) {
+      const automatic = this.store.db.query(`
+        SELECT id FROM compactions
+        WHERE session_id = ? AND run_id = ? AND covers_through_message_id = ? AND trigger = 'auto'
+      `).get(input.session.id, input.runId, coversThroughMessageId) as { id: string } | null;
+      if (automatic) compactionId = automatic.id;
     }
     const event: AgentCompactEvent = {
       sessionId: input.session.id,
@@ -2189,6 +2196,24 @@ export class WindlineAgent {
   }): { summary: string; inserted: boolean } {
     const dedupeRunId = input.runId ?? input.id;
     const transaction = this.store.db.transaction(() => {
+      const existing = this.store.db.query(`
+        SELECT id, trigger FROM compactions
+        WHERE session_id = ? AND run_id = ? AND covers_through_message_id = ?
+      `).get(input.session.id, dedupeRunId, input.coversThroughMessageId) as { id: string; trigger: string } | null;
+      if (input.trigger === "overflow" && existing?.trigger === "auto") {
+        this.store.db.query(`
+          UPDATE compactions SET trigger = 'overflow', summary = ?, tokens_before = ?, tokens_after = ?
+          WHERE id = ?
+        `).run(input.summary, input.tokensBefore ?? null, input.tokensAfter ?? null, existing.id);
+        const message = this.store.getMessageRow(existing.id, input.session.id);
+        if (message) {
+          const parts = (JSON.parse(message.parts_json) as MessagePart[]).map((part) => part.type === "compaction"
+            ? { ...part, summary: input.summary }
+            : part);
+          this.store.updateMessageParts(existing.id, input.session.id, parts, false);
+        }
+        return false;
+      }
       const inserted = this.store.db.query(`
         INSERT OR IGNORE INTO compactions (
           id, session_id, run_id, covers_through_seq, covers_through_message_id,
