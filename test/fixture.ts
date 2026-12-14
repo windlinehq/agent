@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type {
   AgentScopeProvider,
   CallInfo,
+  ContextScopeProvider,
   EmitOptions,
   EventEnd,
   EventEnvelope,
@@ -33,6 +34,8 @@ function unexpected(): never {
 
 interface FixtureOptions {
   tools?: Readonly<Record<string, ToolsScopeProvider>>;
+  contextProvider?: Pick<ContextScopeProvider, "buildSystemPrompt" | "decorateMessage" | "listTransformRules" | "estimateTokens">
+    & Partial<Pick<ContextScopeProvider, "computeBudget">>;
   beforeEvent?: (envelope: EventEnvelope, options?: EmitOptions) => boolean | void | Promise<boolean | void>;
   afterEvent?: (end: EventEnd) => void;
 }
@@ -40,17 +43,32 @@ interface FixtureOptions {
 function context(
   dataDir: string,
   providers: Readonly<Record<string, InferenceScopeProvider>>,
-  { tools = {}, beforeEvent, afterEvent }: FixtureOptions,
+  { tools = {}, contextProvider, beforeEvent, afterEvent }: FixtureOptions,
 ): PluginContext {
   const proofs = new Map([[ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
   const scopes: PluginContext["scopes"] = {
     providers: (ref) => {
       if (ref === "inference@1") return Object.keys(providers);
       if (ref === "tools@1") return Object.keys(tools);
+      if (ref === "context@1" && contextProvider) return ["test-context"];
       return [];
     },
     async call(ref, providerName, method, ...args) {
       const caller = { caller: `plugin:${pluginName}` };
+      if (ref === "context@1" && providerName === "test-context" && contextProvider) {
+        if (method === "buildSystemPrompt") {
+          return contextProvider.buildSystemPrompt(caller, args[0] as Parameters<ContextScopeProvider["buildSystemPrompt"]>[1]);
+        }
+        if (method === "decorateMessage") {
+          return contextProvider.decorateMessage(caller, args[0] as Parameters<ContextScopeProvider["decorateMessage"]>[1]);
+        }
+        if (method === "listTransformRules") return contextProvider.listTransformRules(caller);
+        if (method === "estimateTokens") return contextProvider.estimateTokens(caller, args[0] as string);
+        if (method === "computeBudget" && contextProvider.computeBudget) {
+          return contextProvider.computeBudget(caller, args[0] as Parameters<ContextScopeProvider["computeBudget"]>[1]);
+        }
+        return unexpected();
+      }
       if (ref === "tools@1") {
         const provider = tools[providerName];
         if (!provider) return unexpected();
