@@ -525,13 +525,16 @@ export class WindlineAgent {
     }));
   }
 
-  private async validateWorkspaceDir(workspaceDir: string): Promise<string> {
+  private async validateWorkspaceDir(workspaceDir: string, defaultRoot?: string): Promise<string> {
     validateString(workspaceDir, "Workspace directory");
     if (!isAbsolute(workspaceDir)) throw new TypeError("Workspace directory must be an absolute path.");
     const canonical = await this.canonicalWorkspacePath(workspaceDir);
     const roots = await this.configuredWorkspaceRoots();
-    if (roots && !roots.some((root) => pathIsWithin(root, canonical))) {
-      throw new PermissionDeniedError("Workspace directory is outside the configured allowedWorkspaceRoots.");
+    const boundaries = roots ?? (defaultRoot === undefined ? undefined : [resolve(defaultRoot)]);
+    if (boundaries && !boundaries.some((root) => pathIsWithin(root, canonical))) {
+      throw new PermissionDeniedError(roots
+        ? "Workspace directory is outside the configured allowedWorkspaceRoots."
+        : "Workspace directory is outside the project workspace boundary.");
     }
     return canonical;
   }
@@ -1786,7 +1789,7 @@ export class WindlineAgent {
       if (this.closing) throw new Error("windline-agent is stopping.");
       const storedProject = this.store.getProject(session.projectId);
       const project = storedProject
-        ? { ...storedProject, workspaceDir: await this.validateWorkspaceDir(storedProject.workspaceDir) }
+        ? { ...storedProject, workspaceDir: await this.validateWorkspaceDir(storedProject.workspaceDir, storedProject.workspaceDir) }
         : undefined;
       const model = opts.model ?? this.configuredSummarizerModel() ?? this.resolveSessionModel(session, project ?? undefined);
       if (!model) throw new Error("No model is configured for this session, project, or plugin.");
@@ -2776,7 +2779,7 @@ export class WindlineAgent {
           }
           persistIntent();
           const checkedWorkspaceDir = workspaceDir
-            ? await this.validateWorkspaceDir(workspaceDir)
+            ? await this.validateWorkspaceDir(workspaceDir, workspaceDir)
             : undefined;
           toolResult = await this.invokeToolProvider(
             resolved,
@@ -3082,7 +3085,7 @@ export class WindlineAgent {
     toolSchemaTokens: number;
     attachmentTokens: number;
   }> {
-    if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir) };
+    if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir, project.workspaceDir) };
     const allRows = this.store.db.query(`
       SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
         r.status AS run_status, r.rowid AS run_order,
@@ -3514,7 +3517,7 @@ export class WindlineAgent {
     const storedProject = this.store.getProject(session.projectId);
     let project = storedProject ?? undefined;
     try {
-      if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir) };
+      if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir, project.workspaceDir) };
     } catch (error) {
       this.finishQueuedRun(
         queue.run_id,
@@ -3673,7 +3676,9 @@ export class WindlineAgent {
             "inference.native_tools.use",
           );
         }
-        const workspaceDir = project ? await this.validateWorkspaceDir(project.workspaceDir) : undefined;
+        const workspaceDir = project
+          ? await this.validateWorkspaceDir(project.workspaceDir, project.workspaceDir)
+          : undefined;
         const reports: CompactionReport[] = [];
         const request: InferenceRunRequest = {
           runId: queue.run_id,
