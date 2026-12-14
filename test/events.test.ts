@@ -145,3 +145,19 @@ test("cancelRun prevents dispatch while a TurnStart check is pending", async () 
   });
   expect(ended.map(end => end.envelope.data)).toMatchObject([{ outcome: "cancelled" }]);
 });
+
+for (const operation of ["cancelRun", "interruptSession"] as const) {
+  test(`${operation} reaches a turn immediately after sendMessage returns`, async () => {
+    const provider = inference(async () => ({ reason: "stop", text: "answer" }));
+    await withAgent(async ({ scope }) => {
+      const { session } = await createSession(scope);
+      const turn = await send(scope, session.id, [{ type: "text", text: "cancel immediately" }]);
+      if (operation === "cancelRun") {
+        await scope.cancelRun(surface, session.id, turn.runId, ownerProof);
+      } else {
+        await scope.interruptSession(surface, session.id, ownerProof);
+      }
+      expect(await turn.done).toMatchObject({ outcome: "cancelled" });
+    }, { [model.provider]: provider });
+  });
+}
