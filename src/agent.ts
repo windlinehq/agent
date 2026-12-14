@@ -1810,7 +1810,7 @@ export class WindlineAgent {
         attachmentTokens: built.attachmentTokens,
         ...(built.modelInfo?.maxOutputTokens === undefined ? {} : { completionReserveTokens: built.modelInfo.maxOutputTokens }),
       }) as { shouldCompact: boolean; targetHistoryTokens: number; reservedOutputTokens: number };
-      if (budget && typeof budget.shouldCompact === "boolean") shouldCompact ||= budget.shouldCompact;
+      if (budget && typeof budget.shouldCompact === "boolean") shouldCompact = budget.shouldCompact;
       if (budget && Number.isFinite(budget.targetHistoryTokens) && budget.targetHistoryTokens >= 0) {
         targetHistoryTokens = budget.targetHistoryTokens;
       }
