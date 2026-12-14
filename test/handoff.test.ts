@@ -394,3 +394,25 @@ test("routes qualified bridge tools and applies output transforms before returni
     },
   });
 });
+
+test("a fork reports its own previous turn after a model switch", async () => {
+  const requests: InferenceRunRequest[] = [];
+  const provider = inference(async (_call, request) => {
+    requests.push(request);
+    return { reason: "stop", text: "answer" };
+  });
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const source = await send(scope, session.id, [{ type: "text", text: "source input" }]);
+    await source.done;
+    const fork = await scope.forkSession(surface, session.id, ownerProof);
+    const first = await send(scope, fork.id, [{ type: "text", text: "first input" }]);
+    expect(await first.done).toMatchObject({ outcome: "completed" });
+    await scope.setSessionModel(surface, fork.id, { ...model, model: "next-model" }, ownerProof);
+    const next = await send(scope, fork.id, [{ type: "text", text: "next input" }]);
+    await next.done;
+    expect(handoffOf(requests[2]!).previous).toMatchObject({
+      runId: first.runId, model: model.model, modelChanged: true, providerChanged: false,
+    });
+  }, { [model.provider]: provider });
+});
