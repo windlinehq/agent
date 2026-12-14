@@ -2,5 +2,22 @@
   "name": "windline-agent",
   "entry": "src/index.ts",
   "provides": ["agent@1"],
-  "want": ["inference@1", "tools@1", "context@1"]
+  "want": ["inference@1", "tools@1", "context@1"],
+  "config": {
+    "type": "object",
+    "properties": {
+      "defaultModel": {
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string", "minLength": 1 },
+          "model": { "type": "string", "minLength": 1 },
+          "effort": { "enum": ["low", "medium", "high", "xhigh", "max"] },
+          "fast": { "type": "boolean" }
+        },
+        "required": ["provider", "model"],
+        "additionalProperties": false
+      }
+    },
+    "additionalProperties": false
+  }
 }

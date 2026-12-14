@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  AgentModelSwitchEvent,
   AgentInteractionEvent,
   AgentPreInteractionEvent,
   AgentRunEndedEvent,
@@ -11,14 +12,20 @@ import type {
   CancelRunOptions,
   CompactSessionOptions,
   CompactSessionResult,
+  ContextHandoff,
+  ContextPullRequest,
   CreateProjectInput,
   CreateSessionInput,
   ForkSessionOptions,
   GetRunOptions,
   GetSessionMessagesOptions,
+  HandoffEntry,
+  HandoffEntryPart,
+  InferenceToolSpec,
   InferenceRunRequest,
   InferenceRunResult,
   InferenceStreamEvent,
+  InferenceToolBridge,
   InteractionRequest,
   InteractionOption,
   InteractionOperationRef,
@@ -27,6 +34,7 @@ import type {
   ListModelsFilter,
   ListSessionsFilter,
   Message,
+  MessageDecoratorMetadata,
   MessagePart,
   ModelInfo,
   ModelRef,
@@ -47,6 +55,7 @@ import type {
   SessionState,
   SessionUsage,
   TokenUsage,
+  TransformRulesSnapshot,
   ToolErrorCode,
   ToolInvocationRequest,
   ToolResult,
@@ -79,10 +88,35 @@ type ToolPayload = {
 };
 type ResolvedTool = { provider: string; spec: ToolSpec };
 class ToolResolutionError extends Error {}
+type HandoffMessageRow = {
+  id: string;
+  session_id: string;
+  seq: number;
+  role: Message["role"];
+  kind: Message["kind"];
+  untrusted: number;
+  caller: string;
+  owner_user_id: string;
+  run_id: string | null;
+  parts_json: string;
+  aborted: number;
+  reverted: number;
+  created_at: string;
+  run_kind: "turn" | "tool" | null;
+  run_outcome: "completed" | "cancelled" | "failed" | null;
+  origin_provider: string | null;
+  origin_model_json: string | null;
+};
+type TurnToolCatalog = {
+  specs: InferenceToolSpec[];
+  routes: Map<string, ResolvedTool>;
+};
 type ActiveRun = {
   runId: string;
   controller: AbortController;
   tool?: { provider: string; callId: string };
+  timedOut?: boolean;
+  toolCalls?: Map<string, ActiveRun>;
 };
 type PendingInteraction = {
   sessionId: string;
@@ -109,6 +143,7 @@ const eventEditableFields = {
   "agent@1:ToolRun": ["/timeoutMs", "/metadata"],
   "agent@1:PreAgentInteraction": ["/prompt", "/options", "/timeoutMs", "/metadata"],
   "agent@1:AgentInteraction": [],
+  "agent@1:ModelSwitch": ["/toModel"],
   "agent@1:RunEnded": [],
 } as const;
 
@@ -181,6 +216,44 @@ function sameOperationRef(left: InteractionOperationRef | undefined, right: Inte
     : right !== undefined && left.kind === right.kind && left.id === right.id;
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("Canonical JSON cannot contain non-finite numbers.");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (isRecord(value)) {
+    const entries = Object.keys(value).sort().flatMap((key) => {
+      const item = value[key];
+      return item === undefined ? [] : [`${JSON.stringify(key)}:${canonicalJson(item)}`];
+    });
+    return `{${entries.join(",")}}`;
+  }
+  throw new TypeError("Canonical JSON supports only JSON values.");
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function resolveConfiguredModel(value: unknown): ModelRef | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) throw new TypeError("defaultModel config must be an object.");
+  const { provider, model, effort, fast } = value;
+  validateModel({ provider: provider as string, model: model as string });
+  if (effort !== undefined && !["low", "medium", "high", "xhigh", "max"].includes(effort as string)) {
+    throw new TypeError("defaultModel.effort is invalid.");
+  }
+  if (fast !== undefined && typeof fast !== "boolean") throw new TypeError("defaultModel.fast must be a boolean.");
+  return {
+    provider: provider as string,
+    model: model as string,
+    ...(effort === undefined ? {} : { effort: effort as ModelRef["effort"] }),
+    ...(fast === undefined ? {} : { fast }),
+  };
+}
+
 export class WindlineAgent {
   readonly store: AgentStore;
   private readonly context: PluginContext;
@@ -190,6 +263,8 @@ export class WindlineAgent {
   private readonly pendingInteractions = new Map<string, PendingInteraction>();
   private readonly interactionGates = new Map<string, InteractionGate>();
   private readonly settledInteractions = new Map<string, "expired" | "duplicate" | "not_found">();
+  private transformSnapshot: TransformRulesSnapshot | undefined;
+  private readonly compiledTransforms = new Map<string, import("re2-wasm").RE2>();
   private closing = false;
   private closePromise: Promise<void> | undefined;
 
@@ -219,7 +294,10 @@ export class WindlineAgent {
       if (row.kind === "tool") this.finishQueuedToolRun(row.run_id, JSON.parse(row.payload_json) as ToolPayload, "Plugin stopped before the run started.");
       else this.finishQueuedRun(row.run_id, "cancelled", "Plugin stopped before the run started.");
     }
-    for (const active of this.activeRuns.values()) active.controller.abort();
+    for (const active of this.activeRuns.values()) {
+      active.controller.abort();
+      this.cancelToolProvider(active, "Plugin stopped.");
+    }
     this.closePromise = (async () => {
       await Promise.allSettled([...this.workers.values()]);
       this.callbacks.clear();
@@ -252,7 +330,7 @@ export class WindlineAgent {
       interruptSession: (_call, sessionId, opts) => this.interruptSession(sessionId, opts),
       cancelQueuedInput: (_call, sessionId, inputId, opts) => this.cancelQueuedInput(sessionId, inputId, opts),
       listModels: (_call, filter) => this.listModels(filter),
-      setSessionModel: (_call, sessionId, model, opts) => this.setSessionModel(sessionId, model, opts),
+      setSessionModel: (call, sessionId, model, opts) => this.setSessionModel(call, sessionId, model, opts),
       compactSession: () => this.notAvailable("compactSession"),
       requestInteraction: (call, input) => this.requestInteraction(call, input),
       respondToInteraction: (call, interactionId, response) => this.respondToInteraction(call, interactionId, response),
@@ -489,12 +567,13 @@ export class WindlineAgent {
       WHERE session_id = ? ORDER BY CASE delivery WHEN 'interrupt' THEN 0 ELSE 1 END, created_at, id
     `).all(sessionId) as Array<{ run_id: string; delivery: "queue" | "interrupt"; caller: string; created_at: string; payload_json: string }>;
     const project = this.store.getProject(session.projectId);
+    const effectiveModel = this.resolveSessionModel(session, project ?? undefined);
     const last = this.store.db.query(`
       SELECT usage_json FROM runs WHERE session_id = ? AND usage_json IS NOT NULL ORDER BY ended_at DESC LIMIT 1
     `).get(sessionId) as { usage_json: string } | null;
     return Promise.resolve({
       session,
-      ...((session.model ?? project?.defaultModel) ? { effectiveModel: session.model ?? project?.defaultModel } : {}),
+      ...(effectiveModel ? { effectiveModel } : {}),
       ...(running ? { activeRunId: running.id } : {}),
       compacting: false,
       queuedInputs: queue.map((row) => ({
@@ -632,7 +711,7 @@ export class WindlineAgent {
     if (delivery === "interrupt") {
       const current = this.activeRuns.get(input.sessionId);
       current?.controller.abort();
-      if (current?.tool) this.cancelToolProvider(current, "Session interrupted by a new tool run.");
+      if (current) this.cancelToolProvider(current, "Session interrupted by a new tool run.");
     }
     this.scheduleDrain(input.sessionId);
     return Promise.resolve({ runId, callId, queued });
@@ -935,7 +1014,7 @@ export class WindlineAgent {
     const active = this.activeRuns.get(sessionId);
     if (active?.runId !== runId) return { cancelled: false, wasQueued: false };
     active.controller.abort();
-    if (active.tool) this.cancelToolProvider(active, opts?.reason ?? "Run cancelled.");
+    this.cancelToolProvider(active, opts?.reason ?? "Run cancelled.");
     return { cancelled: true, wasQueued: false };
   }
 
@@ -955,7 +1034,7 @@ export class WindlineAgent {
   }> {
     const active = this.activeRuns.get(sessionId);
     active?.controller.abort();
-    if (active?.tool) this.cancelToolProvider(active, "Session interrupted.");
+    if (active) this.cancelToolProvider(active, "Session interrupted.");
     this.cancelInteractions((pending) => pending.sessionId === sessionId);
     const queued = this.store.db.query("SELECT run_id, kind, payload_json FROM queue WHERE session_id = ? ORDER BY created_at, id")
       .all(sessionId) as Array<{ run_id: string; kind: "turn" | "tool"; payload_json: string }>;
@@ -1007,11 +1086,33 @@ export class WindlineAgent {
     })).then((models) => models.flat());
   }
 
-  private setSessionModel(sessionId: string, model: ModelRef | null, opts: AgentAuthOptions): Promise<Session> {
-    this.sessionForUser(sessionId, opts?.delegation);
+  private async setSessionModel(call: CallInfo, sessionId: string, model: ModelRef | null, opts: AgentAuthOptions): Promise<Session> {
+    const session = this.sessionForUser(sessionId, opts?.delegation);
     validateModel(model ?? undefined);
-    const updated = this.store.updateSession(sessionId, { model });
-    return Promise.resolve(updated);
+    const event: AgentModelSwitchEvent = {
+      sessionId,
+      ...(session.model ? { fromModel: session.model } : {}),
+      toModel: model,
+      ownerUserId: session.ownerUserId,
+      caller: call.caller,
+    };
+    const emitted = await this.context.emit<AgentModelSwitchEvent, { sessionId: string; model: ModelRef | null }>(
+      "agent@1",
+      "ModelSwitch",
+      event,
+      (envelope) => {
+        validateModel(envelope.data.toModel ?? undefined);
+        this.store.updateSession(sessionId, { model: envelope.data.toModel });
+        return { sessionId, model: envelope.data.toModel };
+      },
+      { editableFields: eventEditableFields["agent@1:ModelSwitch"] },
+    );
+    if (emitted.cancelled) throw new Error("Model switch was rejected.");
+    return this.store.getSession(sessionId)!;
+  }
+
+  private resolveSessionModel(session: Session, project?: Project): ModelRef | undefined {
+    return session.model ?? project?.defaultModel ?? resolveConfiguredModel(this.context.config.defaultModel);
   }
 
   private getSessionUsage(sessionId: string, opts: AgentAuthOptions): Promise<SessionUsage> {
@@ -1482,6 +1583,357 @@ export class WindlineAgent {
     this.finishQueuedRun(runId, "cancelled", message, errorCode);
   }
 
+  private async discoverTurnTools(): Promise<TurnToolCatalog> {
+    const providers = [...this.context.scopes.providers("tools@1")].sort();
+    const available = (await Promise.all(providers.map(async (provider) => {
+      const specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
+      if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
+      return specs.map((spec) => {
+        if (!spec || typeof spec !== "object" || typeof spec.name !== "string" || !spec.name ||
+            typeof spec.description !== "string" || !isRecord(spec.inputSchema)) {
+          throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool specification.`);
+        }
+        return { provider, spec: { ...spec, provider } as ToolSpec };
+      });
+    }))).flat().sort((left, right) => {
+      if (left.provider !== right.provider) return left.provider < right.provider ? -1 : 1;
+      return left.spec.name < right.spec.name ? -1 : left.spec.name > right.spec.name ? 1 : 0;
+    });
+    const counts = new Map<string, number>();
+    for (const { spec } of available) counts.set(spec.name, (counts.get(spec.name) ?? 0) + 1);
+    const routes = new Map<string, ResolvedTool>();
+    const specs: InferenceToolSpec[] = [];
+    for (const resolved of available) {
+      const name = counts.get(resolved.spec.name) === 1
+        ? resolved.spec.name
+        : `${resolved.provider}_${resolved.spec.name}`;
+      if (routes.has(name)) throw new TypeError(`Tool name ${JSON.stringify(name)} is ambiguous after provider qualification.`);
+      routes.set(name, resolved);
+      specs.push({ name, description: resolved.spec.description, inputSchema: resolved.spec.inputSchema });
+    }
+    return { specs, routes };
+  }
+
+  private async buildTurnHandoff(
+    queue: QueueRow,
+    runRow: NonNullable<ReturnType<typeof getRunRow>>,
+    session: Session,
+    project: Project | undefined,
+    model: ModelRef,
+    triggerMessageId: string,
+  ): Promise<{
+    handoff: ContextHandoff;
+    systemPrompt?: string;
+    readAttachment: (attachmentId: string, signal: AbortSignal) => Promise<{ data: string; mimeType: string }>;
+    toolBridge?: InferenceToolBridge;
+  }> {
+    const allRows = this.store.db.query(`
+      SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
+        r.inference_provider AS origin_provider, r.model_json AS origin_model_json
+      FROM messages AS m
+      LEFT JOIN runs AS r ON r.id = m.run_id
+      WHERE m.session_id = ? AND m.reverted = 0
+      ORDER BY m.seq
+    `).all(session.id) as HandoffMessageRow[];
+    let latestCompaction = -1;
+    for (let index = 0; index < allRows.length; index += 1) {
+      if (allRows[index]!.kind === "compaction") latestCompaction = index;
+    }
+    const rows = latestCompaction < 0 ? allRows : allRows.slice(latestCompaction);
+    const fromEntryId = runRow.message_id ?? queue.message_id ?? triggerMessageId;
+    if (!rows.some((row) => row.id === fromEntryId)) {
+      throw new Error("The handoff input message is missing from the active transcript.");
+    }
+
+    const toolCatalog = await this.discoverTurnTools();
+    const contextProvider = this.context.scopes.providers("context@1")[0];
+    let transformSnapshot: TransformRulesSnapshot | undefined;
+    if (contextProvider) {
+      const snapshot = await this.context.scopes.call("context@1", contextProvider, "listTransformRules") as TransformRulesSnapshot;
+      if (!snapshot || !Number.isInteger(snapshot.version) || !Array.isArray(snapshot.rules)) {
+        throw new TypeError("context@1 returned an invalid transform rule snapshot.");
+      }
+      transformSnapshot = snapshot;
+      if (this.transformSnapshot?.version !== snapshot.version) this.compiledTransforms.clear();
+      this.transformSnapshot = snapshot;
+    }
+
+    const attachments = new Map<string, string>();
+    const entries: HandoffEntry[] = [];
+    for (const row of rows) {
+      const storedParts = JSON.parse(row.parts_json) as MessagePart[];
+      const transformedParts = await this.transformHandoffParts(row.role, storedParts, transformSnapshot);
+      const metadata: MessageDecoratorMetadata = {
+        caller: row.caller,
+        ownerUserId: row.owner_user_id,
+        timestamp: row.created_at,
+        role: row.role,
+        ...(row.untrusted ? { untrusted: true } : {}),
+      };
+      let decorations: string[] = [];
+      if (contextProvider) {
+        decorations = await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[];
+        if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
+          throw new TypeError("context@1 returned invalid message decorations.");
+        }
+      }
+      const entryParts: HandoffEntryPart[] = decorations.map((text) => ({ type: "text", text }));
+      for (const part of transformedParts) {
+        if (part.type === "file") {
+          if (!attachments.has(part.blobId)) attachments.set(part.blobId, part.mimeType);
+          entryParts.push({
+            type: "attachment_ref",
+            attachmentId: part.blobId,
+            kind: part.mimeType.toLowerCase().startsWith("image/") ? "image" : "file",
+            mimeType: part.mimeType,
+            ...(part.name ? { name: part.name } : {}),
+            sizeBytes: part.sizeBytes,
+          });
+        } else if (part.type === "tool_call") {
+          entryParts.push({
+            type: "tool_call",
+            callId: part.callId,
+            name: part.name,
+            input: part.input,
+            ...(part.mediation ? { mediation: part.mediation } : {}),
+          });
+        } else if (part.type === "compaction") {
+          entryParts.push({ type: "compaction", summary: part.summary, coversThroughMessageId: part.coversThroughMessageId });
+        } else if (part.type === "notice") {
+          entryParts.push({ type: "text", text: part.text });
+        } else {
+          entryParts.push(part);
+        }
+      }
+      const kind = row.kind === "compaction" ? "compaction" : "message";
+      const status = row.aborted
+        ? "interrupted"
+        : row.run_outcome === "cancelled"
+          ? "cancelled"
+          : "completed";
+      const hashValue = {
+        role: row.role,
+        kind,
+        status,
+        untrusted: row.untrusted !== 0,
+        parts: entryParts,
+      };
+      const originModel = row.origin_model_json ? JSON.parse(row.origin_model_json) as ModelRef : undefined;
+      const originProvider = row.origin_provider ?? originModel?.provider;
+      const origin = row.role !== "user" && originProvider && originModel?.model
+        ? { provider: originProvider, model: originModel.model, ...(row.run_id ? { runId: row.run_id } : {}) }
+        : undefined;
+      entries.push({
+        id: row.id,
+        seq: row.seq,
+        role: row.role,
+        kind,
+        status,
+        parts: entryParts,
+        ...(row.untrusted ? { untrusted: true } : {}),
+        hash: sha256(canonicalJson(hashValue)),
+        ...(origin ? { origin } : {}),
+        createdAt: Date.parse(row.created_at),
+      });
+    }
+
+    const previous = this.findPreviousTurn(allRows, model);
+    const handoff: ContextHandoff = {
+      version: 1,
+      sessionId: session.id,
+      runId: queue.run_id,
+      target: model,
+      ...(previous ? { previous } : {}),
+      entries,
+      input: { fromEntryId },
+      tools: toolCatalog.specs,
+    };
+
+    let systemPrompt: string | undefined;
+    let toolBridge: InferenceToolBridge | undefined;
+    if (toolCatalog.specs.length > 0) {
+      toolBridge = {
+        list: () => toolCatalog.specs.map((spec) => ({ ...spec })),
+        call: (callId, name, input, signal) => this.callTurnTool(
+          queue,
+          runRow,
+          session,
+          project?.workspaceDir,
+          toolCatalog.routes,
+          callId,
+          name,
+          input,
+          signal,
+        ),
+      };
+    }
+
+    if (contextProvider) {
+      const estimateTokens = async (text: string): Promise<number> => {
+        const value = await this.context.scopes.call("context@1", contextProvider, "estimateTokens", text) as number;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+          throw new TypeError("context@1 returned an invalid token estimate.");
+        }
+        return value;
+      };
+      const toolSchemaTokens = await estimateTokens(JSON.stringify(toolCatalog.specs));
+      const attachmentRefs = entries.flatMap((entry) => entry.parts.filter((part) => part.type === "attachment_ref"));
+      const attachmentTokens = await estimateTokens(JSON.stringify(attachmentRefs));
+      let modelInfo: ModelInfo | undefined;
+      try {
+        const models = await this.context.scopes.call("inference@1", model.provider, "listModels") as ModelInfo[];
+        if (Array.isArray(models)) modelInfo = models.find((item) => item.id === model.model);
+      } catch {
+        modelInfo = undefined;
+      }
+      const promptRequest: ContextPullRequest = {
+        sessionId: session.id,
+        projectId: session.projectId,
+        workspaceDir: project?.workspaceDir ?? "",
+        ownerUserId: session.ownerUserId,
+        model: {
+          id: model.model,
+          ...(modelInfo?.contextWindow === undefined ? {} : { contextWindow: modelInfo.contextWindow }),
+          ...(modelInfo?.maxOutputTokens === undefined ? {} : { maxOutputTokens: modelInfo.maxOutputTokens }),
+        },
+        toolSchemaTokens,
+        attachmentTokens,
+        ...(modelInfo?.maxOutputTokens === undefined ? {} : { completionReserveTokens: modelInfo.maxOutputTokens }),
+      };
+      const prompt = await this.context.scopes.call("context@1", contextProvider, "buildSystemPrompt", promptRequest) as { rendered: string };
+      if (!prompt || typeof prompt.rendered !== "string") throw new TypeError("context@1 returned an invalid system prompt.");
+      systemPrompt = prompt.rendered;
+      handoff.systemPromptHash = sha256(systemPrompt);
+      handoff.estimates = {
+        systemPromptTokens: await estimateTokens(systemPrompt),
+        toolSchemaTokens,
+        inputTokens: await estimateTokens(canonicalJson(entries)),
+      };
+    }
+
+    return {
+      handoff,
+      ...(systemPrompt === undefined ? {} : { systemPrompt }),
+      readAttachment: async (attachmentId, signal) => {
+        if (signal.aborted) throw new Error("Attachment read was cancelled.");
+        const value = await readAttachment(this.store.blobsDir, attachmentId, attachments.get(attachmentId));
+        if (signal.aborted) throw new Error("Attachment read was cancelled.");
+        return value;
+      },
+      ...(toolBridge ? { toolBridge } : {}),
+    };
+  }
+
+  private findPreviousTurn(rows: HandoffMessageRow[], target: ModelRef): ContextHandoff["previous"] {
+    const previousRows = rows.filter((row) => row.run_kind === "turn" && row.run_id && row.role !== "user");
+    const last = previousRows.at(-1);
+    if (!last?.run_id) return undefined;
+    const model = last.origin_model_json ? JSON.parse(last.origin_model_json) as ModelRef : undefined;
+    const provider = last.origin_provider ?? model?.provider;
+    if (!provider || !model?.model) return undefined;
+    const providerChanged = provider !== target.provider;
+    return {
+      provider,
+      model: model.model,
+      runId: last.run_id,
+      lastEntryId: last.id,
+      providerChanged,
+      modelChanged: providerChanged || model.model !== target.model,
+    };
+  }
+
+  private async transformHandoffParts(
+    role: Message["role"],
+    parts: MessagePart[],
+    snapshot: TransformRulesSnapshot | undefined,
+  ): Promise<MessagePart[]> {
+    if (!snapshot?.rules.length) return parts;
+    const applyRules = async (text: string, target: "user" | "toolResult"): Promise<string> => {
+      let output = text;
+      for (const rule of snapshot.rules) {
+        if (rule.targets && !rule.targets.includes(target)) continue;
+        const maxInputBytes = rule.maxInputBytes ?? 65_536;
+        if (Buffer.byteLength(output, "utf8") > maxInputBytes) {
+          if ((rule.onLimit ?? "skip") === "fail") throw new Error(`Message transform ${JSON.stringify(rule.id)} exceeded its input size limit.`);
+          this.context.log(`Skipped context transform ${JSON.stringify(rule.id)} because its input exceeded ${maxInputBytes} bytes.`);
+          continue;
+        }
+        const key = `${snapshot.version}:${rule.id}`;
+        let pattern = this.compiledTransforms.get(key);
+        if (!pattern) {
+          const { RE2 } = await import("re2-wasm");
+          pattern = new RE2(rule.pattern, "gu");
+          this.compiledTransforms.set(key, pattern);
+        }
+        output = pattern.replace(output, rule.replace);
+      }
+      return output;
+    };
+
+    const transformed: MessagePart[] = [];
+    for (const part of parts) {
+      if (part.type === "text" && role === "user") {
+        transformed.push({ ...part, text: await applyRules(part.text, "user") });
+      } else if (part.type === "tool_result") {
+        transformed.push({
+          ...part,
+          content: await Promise.all(part.content.map(async (contentPart) => contentPart.type === "text"
+            ? { ...contentPart, text: await applyRules(contentPart.text, "toolResult") }
+            : contentPart)),
+        });
+      } else {
+        transformed.push(part);
+      }
+    }
+    return transformed;
+  }
+
+  private async callTurnTool(
+    queue: QueueRow,
+    runRow: NonNullable<ReturnType<typeof getRunRow>>,
+    session: Session,
+    workspaceDir: string | undefined,
+    routes: Map<string, ResolvedTool>,
+    callId: string,
+    name: string,
+    input: unknown,
+    signal: AbortSignal,
+  ): Promise<ToolResult> {
+    if (signal.aborted) return failedToolResult("TOOL_ABORTED", "Tool call was cancelled.", true);
+    if (!isRecord(input)) return failedToolResult("TOOL_INVALID_INPUT", "Tool input must be an object.");
+    const resolved = routes.get(name);
+    if (!resolved) return failedToolResult("TOOL_NOT_FOUND", `Tool ${JSON.stringify(name)} was not found.`);
+    const active = this.activeRuns.get(session.id);
+    if (!active || active.runId !== queue.run_id || active.controller.signal.aborted) {
+      return failedToolResult("TOOL_ABORTED", "The parent turn is no longer active.", true);
+    }
+    const toolCalls = active.toolCalls ?? (active.toolCalls = new Map());
+    if (toolCalls.has(callId)) return failedToolResult("TOOL_INVALID_INPUT", "Tool call id is already active.");
+    const toolActive: ActiveRun = {
+      runId: queue.run_id,
+      controller: new AbortController(),
+      tool: { provider: resolved.provider, callId },
+    };
+    toolCalls.set(callId, toolActive);
+    const abortTool = () => {
+      toolActive.controller.abort();
+      this.cancelToolProvider(toolActive, "Parent turn cancelled the tool call.");
+    };
+    active.controller.signal.addEventListener("abort", abortTool, { once: true });
+    signal.addEventListener("abort", abortTool, { once: true });
+    if (active.controller.signal.aborted || signal.aborted) abortTool();
+    const payload: ToolPayload = { callId, toolName: resolved.spec.name, input };
+    try {
+      const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive);
+      this.persistToolResult(session, queue, payload, result, resolved.spec.name);
+      return result;
+    } finally {
+      active.controller.signal.removeEventListener("abort", abortTool);
+      signal.removeEventListener("abort", abortTool);
+      toolCalls.delete(callId);
+    }
+  }
+
   private async runTurn(queue: QueueRow, runRow: NonNullable<ReturnType<typeof getRunRow>>): Promise<void> {
     const session = this.store.getSession(queue.session_id);
     const message = queue.message_id ? this.store.getMessageRow(queue.message_id, queue.session_id) : null;
@@ -1490,9 +1942,9 @@ export class WindlineAgent {
       return;
     }
     const project = this.store.getProject(session.projectId);
-    const model = session.model ?? project?.defaultModel;
+    const model = this.resolveSessionModel(session, project ?? undefined);
     if (!model) {
-      this.finishQueuedRun(queue.run_id, "failed", "No model is configured for this session or project.", "model_not_configured");
+      this.finishQueuedRun(queue.run_id, "failed", "No model is configured for this session, project, or plugin.", "model_not_configured");
       return;
     }
     const providers = this.context.scopes.providers("inference@1");
@@ -1502,64 +1954,13 @@ export class WindlineAgent {
     }
 
     const controller = new AbortController();
-    this.activeRuns.set(session.id, { runId: queue.run_id, controller });
+    const active: ActiveRun = { runId: queue.run_id, controller, toolCalls: new Map() };
+    this.activeRuns.set(session.id, active);
     const startedAt = nowIso();
     this.store.db.query(`
       UPDATE runs SET status = 'running', started_at = ?, inference_provider = ?, model_json = ? WHERE id = ?
     `).run(startedAt, model.provider, JSON.stringify(model), queue.run_id);
     const payload = JSON.parse(queue.payload_json) as TurnPayload;
-    const contentParts = JSON.parse(message.parts_json) as MessagePart[];
-    const attachments = new Map<string, string>();
-    const inferenceParts = contentParts.map((part) => {
-      if (part.type === "file") {
-        attachments.set(part.blobId, part.mimeType);
-        return {
-          type: "attachment_ref" as const,
-          attachmentId: part.blobId,
-          kind: "file" as const,
-          mimeType: part.mimeType,
-          ...(part.name ? { name: part.name } : {}),
-          sizeBytes: part.sizeBytes,
-        };
-      }
-      if (part.type === "text" || part.type === "reasoning") return part;
-      if (part.type === "tool_call" || part.type === "tool_result") return part;
-      if (part.type === "compaction") return { type: "compaction" as const, summary: part.summary, coversThroughMessageId: part.coversThroughMessageId };
-      return { type: "text" as const, text: part.text };
-    });
-    const entryValue = {
-      role: "user" as const,
-      kind: "message" as const,
-      status: "completed" as const,
-      untrusted: message.untrusted === 1,
-      parts: inferenceParts,
-    };
-    const entry = {
-      id: message.id,
-      seq: message.seq,
-      ...entryValue,
-      hash: createHash("sha256").update(JSON.stringify(entryValue)).digest("hex"),
-      createdAt: Date.parse(message.created_at),
-    };
-    const request: InferenceRunRequest = {
-      runId: queue.run_id,
-      ownerUserId: session.ownerUserId,
-      workspaceDir: project?.workspaceDir,
-      model: model.model,
-      ...(model.effort ? { effort: model.effort } : {}),
-      ...(model.fast === undefined ? {} : { fast: model.fast }),
-      allowNativeTools: false,
-      ...(payload.outputSchema ? { outputSchema: payload.outputSchema } : {}),
-      handoff: {
-        version: 1,
-        sessionId: session.id,
-        runId: queue.run_id,
-        target: model,
-        entries: [entry],
-        input: { fromEntryId: message.id },
-        tools: [],
-      },
-    };
     let streamedText = "";
     let streamedReasoning = "";
     let streamedUsage = false;
@@ -1567,11 +1968,23 @@ export class WindlineAgent {
     let errorMessage: string | undefined;
     let errorCode: string | undefined;
     try {
+      const built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
+      const request: InferenceRunRequest = {
+        runId: queue.run_id,
+        ownerUserId: session.ownerUserId,
+        workspaceDir: project?.workspaceDir,
+        model: model.model,
+        ...(model.effort ? { effort: model.effort } : {}),
+        ...(model.fast === undefined ? {} : { fast: model.fast }),
+        allowNativeTools: false,
+        ...(payload.outputSchema ? { outputSchema: payload.outputSchema } : {}),
+        ...(built.systemPrompt === undefined ? {} : { systemPrompt: built.systemPrompt }),
+        handoff: built.handoff,
+      };
       const inferenceResult = await this.callInference(model.provider, request, {
         signal: controller.signal,
-        attachments: {
-          read: async (attachmentId) => readAttachment(this.store.blobsDir, attachmentId, attachments.get(attachmentId)),
-        },
+        attachments: { read: built.readAttachment },
+        ...(built.toolBridge ? { tools: built.toolBridge } : {}),
         onEvent: (event) => {
           if (event.type === "usage") streamedUsage = true;
           this.onInferenceEvent(queue, event, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
@@ -1647,6 +2060,7 @@ export class WindlineAgent {
   private async callInference(provider: string, request: InferenceRunRequest, options: {
     signal: AbortSignal;
     attachments: { read: (attachmentId: string, signal: AbortSignal) => Promise<{ data: string; mimeType: string }> };
+    tools?: InferenceToolBridge;
     onEvent: (event: InferenceStreamEvent) => void;
   }): Promise<InferenceRunResult> {
     return this.context.scopes.call("inference@1", provider, "run", request, options) as Promise<InferenceRunResult>;
