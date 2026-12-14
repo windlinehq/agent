@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import type {
+  AgentInteractionEvent,
+  AgentPreInteractionEvent,
+  AgentRunEndedEvent,
+  AgentToolRunEndResult,
+  AgentToolRunEvent,
   AgentAuthOptions,
   AgentScopeProvider,
   CallInfo,
@@ -15,6 +20,8 @@ import type {
   InferenceRunResult,
   InferenceStreamEvent,
   InteractionRequest,
+  InteractionOption,
+  InteractionOperationRef,
   InteractionResponse,
   JsonSchema,
   ListModelsFilter,
@@ -27,6 +34,10 @@ import type {
   RewindSessionResult,
   RunId,
   RunRecord,
+  RunToolInSessionInput,
+  RunToolInSessionResult,
+  RespondToInteractionInput,
+  RespondToInteractionResult,
   SearchMessagesQuery,
   SendMessageInput,
   SendMessageOptions,
@@ -36,6 +47,10 @@ import type {
   SessionState,
   SessionUsage,
   TokenUsage,
+  ToolErrorCode,
+  ToolInvocationRequest,
+  ToolResult,
+  ToolSpec,
   UpdateProjectPatch,
   UpdateSessionPatch,
 } from "@windline/sdk";
@@ -55,7 +70,47 @@ type QueueRow = {
 };
 
 type TurnPayload = { inputId: string; outputSchema?: JsonSchema };
-type ActiveRun = { runId: string; controller: AbortController };
+type ToolPayload = {
+  callId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  timeoutMs?: number;
+  untrusted?: boolean;
+};
+type ResolvedTool = { provider: string; spec: ToolSpec };
+class ToolResolutionError extends Error {}
+type ActiveRun = {
+  runId: string;
+  controller: AbortController;
+  tool?: { provider: string; callId: string };
+};
+type PendingInteraction = {
+  sessionId: string;
+  runId?: string;
+  operationRef?: InteractionOperationRef;
+  ownerUserId: string;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (response: InteractionResponse) => void;
+};
+type InteractionGate = {
+  sessionId: string;
+  runId?: string;
+  cancelled: boolean;
+  cancellation: Promise<void>;
+  cancel: () => void;
+};
+
+const defaultInteractionTimeoutMs = 5 * 60 * 1_000;
+const maxInteractionTimeoutMs = 10 * 60 * 1_000;
+const maxToolTimeoutMs = 10 * 60 * 1_000;
+const maxInteractionTombstones = 1_000;
+const eventEditableFields = {
+  "agent@1:ToolRun": ["/timeoutMs", "/metadata"],
+  "agent@1:PreAgentInteraction": ["/prompt", "/options", "/timeoutMs", "/metadata"],
+  "agent@1:AgentInteraction": [],
+  "agent@1:RunEnded": [],
+} as const;
 
 const defaultPageSize = 50;
 const maxPageSize = 500;
@@ -100,12 +155,41 @@ function safeCallback(callback: SendMessageOptions["onDelta"], delta: Parameters
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateOptionalTimeout(value: unknown, label: string, max: number): asserts value is number | undefined {
+  if (value === undefined) return;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > max) {
+    throw new RangeError(`${label} must be between 1 and ${max} milliseconds.`);
+  }
+}
+
+function failedToolResult(errorCode: ToolErrorCode, message: string, cancelled = false): ToolResult {
+  return {
+    content: [{ type: "text", text: message }],
+    isError: true,
+    errorCode,
+    ...(cancelled ? { cancelled: true } : {}),
+  };
+}
+
+function sameOperationRef(left: InteractionOperationRef | undefined, right: InteractionOperationRef | undefined): boolean {
+  return left === undefined
+    ? right === undefined
+    : right !== undefined && left.kind === right.kind && left.id === right.id;
+}
+
 export class WindlineAgent {
   readonly store: AgentStore;
   private readonly context: PluginContext;
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
   private readonly workers = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly pendingInteractions = new Map<string, PendingInteraction>();
+  private readonly interactionGates = new Map<string, InteractionGate>();
+  private readonly settledInteractions = new Map<string, "expired" | "duplicate" | "not_found">();
   private closing = false;
   private closePromise: Promise<void> | undefined;
 
@@ -124,9 +208,17 @@ export class WindlineAgent {
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
-    const queued = this.store.db.query("SELECT run_id FROM queue").all() as Array<{ run_id: string }>;
+    this.cancelInteractions(() => true);
+    const queued = this.store.db.query("SELECT run_id, kind, payload_json FROM queue").all() as Array<{
+      run_id: string;
+      kind: "turn" | "tool";
+      payload_json: string;
+    }>;
     this.store.db.query("DELETE FROM queue").run();
-    for (const { run_id: runId } of queued) this.finishQueuedRun(runId, "cancelled", "Plugin stopped before the run started.");
+    for (const row of queued) {
+      if (row.kind === "tool") this.finishQueuedToolRun(row.run_id, JSON.parse(row.payload_json) as ToolPayload, "Plugin stopped before the run started.");
+      else this.finishQueuedRun(row.run_id, "cancelled", "Plugin stopped before the run started.");
+    }
     for (const active of this.activeRuns.values()) active.controller.abort();
     this.closePromise = (async () => {
       await Promise.allSettled([...this.workers.values()]);
@@ -154,7 +246,7 @@ export class WindlineAgent {
       getSessionMessages: (_call, sessionId, opts) => this.getSessionMessages(sessionId, opts),
       getSessionState: (_call, sessionId, opts) => this.getSessionState(sessionId, opts),
       sendMessage: (call, input, opts) => this.sendMessage(call, input, opts),
-      runToolInSession: () => this.notAvailable("runToolInSession"),
+      runToolInSession: (call, input) => this.runToolInSession(call, input),
       getRun: (_call, runId, opts) => this.getRun(runId, opts),
       cancelRun: (_call, sessionId, runId, opts) => this.cancelRun(sessionId, runId, opts),
       interruptSession: (_call, sessionId, opts) => this.interruptSession(sessionId, opts),
@@ -162,8 +254,8 @@ export class WindlineAgent {
       listModels: (_call, filter) => this.listModels(filter),
       setSessionModel: (_call, sessionId, model, opts) => this.setSessionModel(sessionId, model, opts),
       compactSession: () => this.notAvailable("compactSession"),
-      requestInteraction: () => this.notAvailable("requestInteraction"),
-      respondToInteraction: () => this.notAvailable("respondToInteraction"),
+      requestInteraction: (call, input) => this.requestInteraction(call, input),
+      respondToInteraction: (call, interactionId, response) => this.respondToInteraction(call, interactionId, response),
       getSessionUsage: (_call, sessionId, opts) => this.getSessionUsage(sessionId, opts),
       searchMessages: (_call, query) => this.searchMessages(query),
     };
@@ -495,6 +587,324 @@ export class WindlineAgent {
     return { messageId, inputId, runId, queued };
   }
 
+  private runToolInSession(call: CallInfo, input: RunToolInSessionInput): Promise<RunToolInSessionResult> {
+    if (this.closing) throw new Error("windline-agent is stopping.");
+    const session = this.sessionForUser(input.sessionId, input.delegation);
+    validateString(input.toolName, "Tool name");
+    if (!isRecord(input.input)) throw new TypeError("Tool input must be an object.");
+    validateOptionalTimeout(input.timeoutMs, "Tool timeout", maxToolTimeoutMs);
+    const delivery = input.delivery ?? "queue";
+    if (delivery !== "queue" && delivery !== "interrupt") throw new TypeError("Delivery must be queue or interrupt.");
+
+    const runId = newId();
+    const callId = newId();
+    const createdAt = nowIso();
+    const payload: ToolPayload = {
+      callId,
+      toolName: input.toolName.trim(),
+      input: input.input,
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+      ...(input.untrusted ? { untrusted: true } : {}),
+    };
+    let payloadJson: string;
+    try {
+      payloadJson = JSON.stringify(payload);
+    } catch {
+      throw new TypeError("Tool input must be JSON serializable.");
+    }
+
+    this.store.db.query(`
+      INSERT INTO runs (
+        id, session_id, kind, inference_provider, model_json, owner_user_id,
+        trigger_owner_user_id, trigger_id, grant_id, caller, untrusted, message_id,
+        call_id, status, outcome, created_at
+      ) VALUES (?, ?, 'tool', NULL, NULL, ?, NULL, NULL, NULL, ?, ?, NULL, ?, 'queued', NULL, ?)
+    `).run(runId, input.sessionId, session.ownerUserId, call.caller, input.untrusted ? 1 : 0, callId, createdAt);
+
+    const existingCount = (this.store.db.query("SELECT COUNT(*) AS count FROM queue WHERE session_id = ?")
+      .get(input.sessionId) as { count: number }).count;
+    const active = this.activeRuns.get(input.sessionId);
+    const queued = existingCount > 0 || active !== undefined;
+    this.store.db.query(`
+      INSERT INTO queue (id, run_id, session_id, kind, message_id, payload_json, delivery, caller, created_at)
+      VALUES (?, ?, ?, 'tool', NULL, ?, ?, ?, ?)
+    `).run(runId, runId, input.sessionId, payloadJson, delivery, call.caller, createdAt);
+    if (delivery === "interrupt") {
+      const current = this.activeRuns.get(input.sessionId);
+      current?.controller.abort();
+      if (current?.tool) this.cancelToolProvider(current, "Session interrupted by a new tool run.");
+    }
+    this.scheduleDrain(input.sessionId);
+    return Promise.resolve({ runId, callId, queued });
+  }
+
+  private async requestInteraction(call: CallInfo, input: InteractionRequest): Promise<InteractionResponse> {
+    if (this.closing) throw new Error("windline-agent is stopping.");
+    validateString(input.sessionId, "Session id");
+    validateString(input.kind, "Interaction kind");
+    validateString(input.prompt, "Interaction prompt");
+    if (input.runId !== undefined) validateString(input.runId, "Run id");
+    if (input.operationRef !== undefined) {
+      if (!isRecord(input.operationRef) || !["tool_call", "turn", "custom"].includes(input.operationRef.kind as string)) {
+        throw new TypeError("Interaction operationRef is invalid.");
+      }
+      validateString(input.operationRef.id, "Interaction operation id");
+    }
+    const options = this.validateInteractionOptions(input.options);
+    if (input.metadata !== undefined && !isRecord(input.metadata)) throw new TypeError("Interaction metadata must be an object.");
+
+    const session = this.store.getSession(input.sessionId);
+    if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
+    if (input.runId) {
+      const run = getRunRow(this.store.db, input.runId);
+      if (!run || run.session_id !== session.id || run.status !== "running") {
+        throw new Error("runId must identify an active run on the interaction session.");
+      }
+      const active = this.activeRuns.get(session.id);
+      if (active?.runId !== input.runId || active.controller.signal.aborted) {
+        throw new Error("runId must identify an active run on the interaction session.");
+      }
+    }
+    const defaultTimeout = defaultInteractionTimeoutMs;
+    const requestedTimeout = input.timeoutMs ?? defaultTimeout;
+    validateOptionalTimeout(requestedTimeout, "Interaction timeout", maxInteractionTimeoutMs);
+
+    const interactionId = newId();
+    let cancelGate!: () => void;
+    const cancellation = new Promise<void>((resolve) => { cancelGate = resolve; });
+    const gate: InteractionGate = {
+      sessionId: session.id,
+      ...(input.runId ? { runId: input.runId } : {}),
+      cancelled: false,
+      cancellation,
+      cancel: cancelGate,
+    };
+    this.interactionGates.set(interactionId, gate);
+    const preEvent: AgentPreInteractionEvent = {
+      sessionId: session.id,
+      ...(input.runId ? { runId: input.runId } : {}),
+      interactionId,
+      ...(input.operationRef ? { operationRef: input.operationRef } : {}),
+      kind: input.kind,
+      prompt: input.prompt,
+      ...(options ? { options } : {}),
+      timeoutMs: requestedTimeout,
+      ...(input.metadata ? { metadata: input.metadata } : {}),
+      ownerUserId: session.ownerUserId,
+      caller: call.caller,
+    };
+
+    let admitted: AgentPreInteractionEvent | undefined;
+    let preAdmitted = false;
+    try {
+      const preEventPromise = this.context.emit<AgentPreInteractionEvent, { interactionId: string; admitted: true }>(
+        "agent@1",
+        "PreAgentInteraction",
+        preEvent,
+        (envelope) => {
+          validateString(envelope.data.prompt, "Interaction prompt");
+          validateOptionalTimeout(envelope.data.timeoutMs, "Interaction timeout", maxInteractionTimeoutMs);
+          if (envelope.data.metadata !== undefined && !isRecord(envelope.data.metadata)) {
+            throw new TypeError("Interaction metadata must be an object.");
+          }
+          const editedOptions = this.validateInteractionOptions(envelope.data.options);
+          admitted = { ...envelope.data, ...(editedOptions ? { options: editedOptions } : { options: undefined }) };
+          return { interactionId, admitted: true };
+        },
+        { editableFields: eventEditableFields["agent@1:PreAgentInteraction"] },
+      );
+      const result = await Promise.race([preEventPromise, cancellation.then(() => null)]);
+      if (result === null) {
+        this.interactionGates.delete(interactionId);
+        return { interactionId, status: "cancelled", approved: false };
+      }
+      preAdmitted = !result.cancelled && Boolean(result.result && admitted);
+    } catch {
+      preAdmitted = false;
+    }
+
+    const activeRun = input.runId ? this.activeRuns.get(session.id) : undefined;
+    if (!preAdmitted || gate.cancelled || this.closing || !admitted ||
+      (input.runId && (activeRun?.runId !== input.runId || activeRun.controller.signal.aborted))) {
+      this.interactionGates.delete(interactionId);
+      return { interactionId, status: "cancelled", approved: false };
+    }
+
+    const effectiveTimeout = admitted.timeoutMs ?? defaultTimeout;
+    validateOptionalTimeout(effectiveTimeout, "Interaction timeout", maxInteractionTimeoutMs);
+    const expiresAt = Date.now() + effectiveTimeout;
+    const displayEvent: AgentInteractionEvent = {
+      sessionId: session.id,
+      ...(admitted.runId ? { runId: admitted.runId } : {}),
+      interactionId,
+      ...(admitted.operationRef ? { operationRef: admitted.operationRef } : {}),
+      kind: admitted.kind,
+      prompt: admitted.prompt,
+      ...(admitted.options ? { options: admitted.options } : {}),
+      timeoutMs: effectiveTimeout,
+      expiresAt: new Date(expiresAt).toISOString(),
+      ...(admitted.metadata ? { metadata: admitted.metadata } : {}),
+      ownerUserId: admitted.ownerUserId,
+      caller: admitted.caller,
+    };
+
+    let resolveInteraction!: (response: InteractionResponse) => void;
+    const responsePromise = new Promise<InteractionResponse>((resolve) => { resolveInteraction = resolve; });
+    const timer = setTimeout(() => {
+      this.settleInteraction(interactionId, {
+        interactionId,
+        status: "timed_out",
+        approved: false,
+      }, "expired");
+    }, effectiveTimeout);
+    this.interactionGates.delete(interactionId);
+    this.pendingInteractions.set(interactionId, {
+      sessionId: session.id,
+      ...(admitted.runId ? { runId: admitted.runId } : {}),
+      ...(admitted.operationRef ? { operationRef: admitted.operationRef } : {}),
+      ownerUserId: session.ownerUserId,
+      expiresAt,
+      timer,
+      resolve: resolveInteraction,
+    });
+
+    try {
+      const broadcast = this.context.emit<AgentInteractionEvent>(
+        "agent@1",
+        "AgentInteraction",
+        displayEvent,
+        undefined,
+        { editableFields: eventEditableFields["agent@1:AgentInteraction"] },
+      );
+      void broadcast.then((result) => {
+        if (result.cancelled) this.cancelInteraction(interactionId);
+      }).catch(() => this.cancelInteraction(interactionId));
+    } catch {
+      this.cancelInteraction(interactionId);
+    }
+    return responsePromise;
+  }
+
+  private async respondToInteraction(
+    call: CallInfo,
+    interactionId: string,
+    response: RespondToInteractionInput,
+  ): Promise<RespondToInteractionResult> {
+    let responderUserId: string;
+    try {
+      responderUserId = this.verify(response?.delegation);
+    } catch {
+      return { accepted: false, reason: "unauthorized" };
+    }
+
+    const pending = this.pendingInteractions.get(interactionId);
+    if (!pending) return { accepted: false, reason: this.settledInteractions.get(interactionId) ?? "not_found" };
+    if (Date.now() >= pending.expiresAt) {
+      this.settleInteraction(interactionId, { interactionId, status: "timed_out", approved: false }, "expired");
+      return { accepted: false, reason: "expired" };
+    }
+    const session = this.store.getSession(pending.sessionId);
+    if (!session) {
+      this.cancelInteraction(interactionId);
+      return { accepted: false, reason: "not_found" };
+    }
+    let authorized = responderUserId === pending.ownerUserId;
+    if (!authorized) {
+      try {
+        authorized = this.context.permissions.check({
+          userId: responderUserId,
+          permission: `agent.sessions.${pending.sessionId}.write`,
+        }).allowed;
+      } catch {
+        authorized = false;
+      }
+    }
+    if (!authorized) return { accepted: false, reason: "unauthorized" };
+    if (response.sessionId !== pending.sessionId || response.runId !== pending.runId ||
+      !sameOperationRef(response.operationRef, pending.operationRef)) {
+      return { accepted: false, reason: "mismatch" };
+    }
+    if (response.approved !== undefined && typeof response.approved !== "boolean") {
+      throw new TypeError("Interaction approval must be a boolean.");
+    }
+    if (response.selectedOptionId !== undefined) validateString(response.selectedOptionId, "Selected option id");
+    if (response.text !== undefined && typeof response.text !== "string") throw new TypeError("Interaction text must be a string.");
+    if (response.metadata !== undefined && !isRecord(response.metadata)) throw new TypeError("Interaction metadata must be an object.");
+
+    const accepted = this.settleInteraction(interactionId, {
+      interactionId,
+      status: "responded",
+      ...(response.approved === undefined ? {} : { approved: response.approved }),
+      ...(response.selectedOptionId === undefined ? {} : { selectedOptionId: response.selectedOptionId }),
+      ...(response.text === undefined ? {} : { text: response.text }),
+      responderUserId,
+      caller: call.caller,
+      ...(response.metadata ? { metadata: response.metadata } : {}),
+    }, "duplicate");
+    return accepted ? { accepted: true } : { accepted: false, reason: "duplicate" };
+  }
+
+  private validateInteractionOptions(options: InteractionOption[] | undefined): InteractionOption[] | undefined {
+    if (options === undefined) return undefined;
+    if (!Array.isArray(options)) throw new TypeError("Interaction options must be an array.");
+    const ids = new Set<string>();
+    return options.map((option) => {
+      if (!isRecord(option)) throw new TypeError("Each interaction option must be an object.");
+      validateString(option.id, "Interaction option id");
+      validateString(option.label, "Interaction option label");
+      if (option.description !== undefined && typeof option.description !== "string") {
+        throw new TypeError("Interaction option description must be a string.");
+      }
+      if (ids.has(option.id)) throw new TypeError("Interaction option ids must be unique.");
+      ids.add(option.id);
+      return {
+        id: option.id,
+        label: option.label,
+        ...(option.description === undefined ? {} : { description: option.description }),
+      };
+    });
+  }
+
+  private settleInteraction(
+    interactionId: string,
+    response: InteractionResponse,
+    settledReason: "expired" | "duplicate" | "not_found",
+  ): boolean {
+    const pending = this.pendingInteractions.get(interactionId);
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.pendingInteractions.delete(interactionId);
+    this.settledInteractions.set(interactionId, settledReason);
+    while (this.settledInteractions.size > maxInteractionTombstones) {
+      const oldest = this.settledInteractions.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.settledInteractions.delete(oldest);
+    }
+    pending.resolve(response);
+    return true;
+  }
+
+  private cancelInteraction(interactionId: string): void {
+    this.settleInteraction(interactionId, {
+      interactionId,
+      status: "cancelled",
+      approved: false,
+    }, "not_found");
+  }
+
+  private cancelInteractions(matches: (pending: Pick<PendingInteraction, "sessionId" | "runId">) => boolean): void {
+    for (const [interactionId, pending] of this.pendingInteractions) {
+      if (matches(pending)) this.cancelInteraction(interactionId);
+    }
+    for (const gate of this.interactionGates.values()) {
+      if (matches(gate) && !gate.cancelled) {
+        gate.cancelled = true;
+        gate.cancel();
+      }
+    }
+  }
+
+
   private getRun(runId: string, opts?: GetRunOptions): Promise<RunRecord | null> {
     if (opts?.delegation) this.verify(opts.delegation);
     const row = getRunRow(this.store.db, runId);
@@ -512,16 +922,20 @@ export class WindlineAgent {
     if (!row || row.session_id !== sessionId || row.status === "completed" || row.status === "failed" || row.status === "cancelled") {
       return { cancelled: false, wasQueued: false };
     }
-    const queued = this.store.db.query("SELECT id FROM queue WHERE run_id = ? AND session_id = ?")
-      .get(runId, sessionId) as { id: string } | null;
+    this.cancelInteractions((pending) => pending.runId === runId);
+    const queued = this.store.db.query("SELECT id, kind, payload_json FROM queue WHERE run_id = ? AND session_id = ?")
+      .get(runId, sessionId) as { id: string; kind: "turn" | "tool"; payload_json: string } | null;
     if (queued) {
       this.store.db.query("DELETE FROM queue WHERE id = ?").run(queued.id);
-      this.finishQueuedRun(runId, "cancelled", opts?.reason ?? "Run cancelled.");
+      const reason = opts?.reason ?? "Run cancelled.";
+      if (queued.kind === "tool") this.finishQueuedToolRun(runId, JSON.parse(queued.payload_json) as ToolPayload, reason);
+      else this.finishQueuedRun(runId, "cancelled", reason);
       return { cancelled: true, wasQueued: true };
     }
     const active = this.activeRuns.get(sessionId);
     if (active?.runId !== runId) return { cancelled: false, wasQueued: false };
     active.controller.abort();
+    if (active.tool) this.cancelToolProvider(active, opts?.reason ?? "Run cancelled.");
     return { cancelled: true, wasQueued: false };
   }
 
@@ -541,11 +955,16 @@ export class WindlineAgent {
   }> {
     const active = this.activeRuns.get(sessionId);
     active?.controller.abort();
-    const queued = this.store.db.query("SELECT run_id FROM queue WHERE session_id = ? ORDER BY created_at, id")
-      .all(sessionId) as Array<{ run_id: string }>;
+    if (active?.tool) this.cancelToolProvider(active, "Session interrupted.");
+    this.cancelInteractions((pending) => pending.sessionId === sessionId);
+    const queued = this.store.db.query("SELECT run_id, kind, payload_json FROM queue WHERE session_id = ? ORDER BY created_at, id")
+      .all(sessionId) as Array<{ run_id: string; kind: "turn" | "tool"; payload_json: string }>;
     this.store.db.query("DELETE FROM queue WHERE session_id = ?").run(sessionId);
     const droppedRunIds = queued.map(({ run_id }) => run_id);
-    for (const runId of droppedRunIds) this.finishQueuedRun(runId, "cancelled", "Session interrupted.");
+    for (const row of queued) {
+      if (row.kind === "tool") this.finishQueuedToolRun(row.run_id, JSON.parse(row.payload_json) as ToolPayload, "Session interrupted.");
+      else this.finishQueuedRun(row.run_id, "cancelled", "Session interrupted.");
+    }
 
     const children = this.store.db.query(`
       SELECT DISTINCT s.id FROM sessions AS s
@@ -571,9 +990,9 @@ export class WindlineAgent {
 
   private cancelQueuedInput(sessionId: string, inputId: string, opts: AgentAuthOptions): Promise<boolean> {
     this.sessionForUser(sessionId, opts?.delegation);
-    const rows = this.store.db.query("SELECT id, run_id, payload_json FROM queue WHERE session_id = ?")
-      .all(sessionId) as Array<{ id: string; run_id: string; payload_json: string }>;
-    const row = rows.find((item) => (JSON.parse(item.payload_json) as TurnPayload).inputId === inputId);
+    const rows = this.store.db.query("SELECT id, run_id, kind, payload_json FROM queue WHERE session_id = ?")
+      .all(sessionId) as Array<{ id: string; run_id: string; kind: "turn" | "tool"; payload_json: string }>;
+    const row = rows.find((item) => item.kind === "turn" && (JSON.parse(item.payload_json) as TurnPayload).inputId === inputId);
     if (!row) return Promise.resolve(false);
     this.store.db.query("DELETE FROM queue WHERE id = ?").run(row.id);
     this.finishQueuedRun(row.run_id, "cancelled", "Queued input cancelled.");
@@ -685,12 +1104,382 @@ export class WindlineAgent {
       if (!run || run.status !== "queued") continue;
       try {
         if (row.kind === "turn") await this.runTurn(row, run);
-        else this.finishQueuedRun(row.run_id, "failed", "Unsupported queued run kind.");
+        else await this.runQueuedTool(row, run);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.failRun(row.run_id, message, "agent_error");
       }
     }
+  }
+
+  private async runQueuedTool(queue: QueueRow, runRow: NonNullable<ReturnType<typeof getRunRow>>): Promise<void> {
+    const payload = JSON.parse(queue.payload_json) as ToolPayload;
+    const session = this.store.getSession(queue.session_id);
+    const project = session ? this.store.getProject(session.projectId) : null;
+    if (!session) {
+      this.finishQueuedToolRun(queue.run_id, payload, "The tool session no longer exists.", "TOOL_NOT_FOUND");
+      return;
+    }
+
+    const controller = new AbortController();
+    const active: ActiveRun = { runId: queue.run_id, controller };
+    this.activeRuns.set(session.id, active);
+    const startedAt = nowIso();
+    this.store.db.query("UPDATE runs SET status = 'running', started_at = ? WHERE id = ?")
+      .run(startedAt, queue.run_id);
+
+    let result: ToolResult;
+    let resolved: ResolvedTool | undefined;
+    try {
+      resolved = await this.resolveTool(payload.toolName);
+      if (!resolved) {
+        result = failedToolResult("TOOL_NOT_FOUND", `Tool ${JSON.stringify(payload.toolName)} was not found.`);
+        this.persistToolCall(session, queue, payload, payload.toolName);
+      } else if (controller.signal.aborted) {
+        result = failedToolResult("TOOL_ABORTED", "Tool run was cancelled before dispatch.", true);
+        this.persistToolCall(session, queue, payload, resolved.spec.name, resolved.provider);
+      } else {
+        active.tool = { provider: resolved.provider, callId: payload.callId };
+        result = await this.runToolThroughEvent(queue, runRow, session, project?.workspaceDir, payload, resolved, active);
+      }
+    } catch (error) {
+      result = controller.signal.aborted
+        ? failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true)
+        : error instanceof ToolResolutionError
+          ? failedToolResult("TOOL_NOT_FOUND", error.message)
+          : failedToolResult("TOOL_EXECUTION_ERROR", error instanceof Error ? error.message : String(error));
+      this.persistToolCall(session, queue, payload, resolved?.spec.name ?? payload.toolName, resolved?.provider);
+    }
+
+    this.persistToolResult(session, queue, payload, result, resolved?.spec.name ?? payload.toolName);
+    const outcome = result.errorCode === "TOOL_TIMEOUT"
+      ? "failed"
+      : controller.signal.aborted
+        ? "cancelled"
+        : result.isError
+          ? "failed"
+          : "completed";
+    const endedAt = nowIso();
+    this.store.db.query(`
+      UPDATE runs SET status = ?, outcome = ?, tool_result_json = ?,
+        error_code = ?, error = ?, ended_at = ? WHERE id = ?
+    `).run(
+      outcome,
+      outcome,
+      JSON.stringify(result),
+      result.errorCode ?? null,
+      result.isError ? result.content.map((part) => part.type === "text" ? part.text : "").filter(Boolean).join("\n") : null,
+      endedAt,
+      queue.run_id,
+    );
+    await this.emitRunEnded(runRow, session, outcome, result.errorCode, endedAt);
+    if (this.activeRuns.get(session.id)?.runId === queue.run_id) this.activeRuns.delete(session.id);
+  }
+
+  private async resolveTool(toolName: string): Promise<ResolvedTool | undefined> {
+    const providers = this.context.scopes.providers("tools@1");
+    const tools = (await Promise.all(providers.map(async (provider) => {
+      const specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
+      if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
+      return specs.map((spec) => {
+        if (!spec || typeof spec !== "object" || typeof spec.name !== "string") {
+          throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool specification.`);
+        }
+        return { provider, spec };
+      });
+    }))).flat();
+
+    const bare = tools.filter(({ spec }) => spec.name === toolName);
+    if (bare.length === 1) return bare[0];
+    if (bare.length > 1) {
+      const qualified = tools.filter(({ provider, spec }) => `${provider}_${spec.name}` === toolName);
+      if (qualified.length === 1) return qualified[0];
+      throw new ToolResolutionError(`Tool name ${JSON.stringify(toolName)} is ambiguous; use a provider-qualified name.`);
+    }
+    const qualified = tools.filter(({ provider, spec }) => `${provider}_${spec.name}` === toolName);
+    if (qualified.length === 1) return qualified[0];
+    if (qualified.length > 1) throw new ToolResolutionError(`Tool name ${JSON.stringify(toolName)} is ambiguous after qualification.`);
+    return undefined;
+  }
+
+  private async runToolThroughEvent(
+    queue: QueueRow,
+    runRow: NonNullable<ReturnType<typeof getRunRow>>,
+    session: Session,
+    workspaceDir: string | undefined,
+    payload: ToolPayload,
+    resolved: ResolvedTool,
+    active: ActiveRun,
+  ): Promise<ToolResult> {
+    let toolResult: ToolResult | undefined;
+    let toolCallPersisted = false;
+    let abandoned = false;
+    const startedAtMs = Date.now();
+    const defaultTimeout = payload.timeoutMs ?? resolved.spec.timeoutMs;
+    const event: AgentToolRunEvent = {
+      sessionId: session.id,
+      projectId: session.projectId,
+      runId: queue.run_id,
+      callId: payload.callId,
+      toolProvider: resolved.provider,
+      toolName: resolved.spec.name,
+      ...(payload.untrusted ? { untrusted: true } : {}),
+      ...(defaultTimeout === undefined ? {} : { timeoutMs: defaultTimeout }),
+      ownerUserId: session.ownerUserId,
+      caller: runRow.caller,
+    };
+
+    const persistIntent = () => {
+      if (toolCallPersisted) return;
+      this.persistToolCall(session, queue, payload, resolved.spec.name, resolved.provider);
+      toolCallPersisted = true;
+    };
+    try {
+      const eventPromise = this.context.emit<AgentToolRunEvent, AgentToolRunEndResult>(
+        "agent@1",
+        "ToolRun",
+        event,
+        async (envelope) => {
+          if (abandoned || active.controller.signal.aborted) {
+            return {
+              callId: payload.callId,
+              toolProvider: resolved.provider,
+              toolName: resolved.spec.name,
+              isError: true,
+              errorCode: "TOOL_ABORTED",
+              cancelled: true,
+              durationMs: Math.max(0, Date.now() - startedAtMs),
+            };
+          }
+          const timeoutMs = envelope.data.timeoutMs;
+          validateOptionalTimeout(timeoutMs, "Tool timeout", maxToolTimeoutMs);
+          persistIntent();
+          toolResult = await this.invokeToolProvider(
+            resolved,
+            session,
+            runRow,
+            payload,
+            timeoutMs,
+            workspaceDir,
+            active,
+          );
+          return {
+            callId: payload.callId,
+            toolProvider: resolved.provider,
+            toolName: resolved.spec.name,
+            isError: toolResult.isError === true,
+            ...(toolResult.errorCode ? { errorCode: toolResult.errorCode } : {}),
+            ...(toolResult.cancelled ? { cancelled: true } : {}),
+            durationMs: Math.max(0, Date.now() - startedAtMs),
+          };
+        },
+        { editableFields: eventEditableFields["agent@1:ToolRun"] },
+      );
+      void eventPromise.catch(() => {});
+      const aborted = new Promise<null>((resolve) => {
+        if (active.controller.signal.aborted) resolve(null);
+        else active.controller.signal.addEventListener("abort", () => resolve(null), { once: true });
+      });
+      const emitted = await Promise.race([eventPromise, aborted]);
+      if (emitted === null) {
+        abandoned = true;
+        persistIntent();
+        return failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true);
+      }
+      if (emitted.cancelled) {
+        persistIntent();
+        return failedToolResult("TOOL_RUN_CANCELLED", "Tool run was denied by a PreToolRun check.", true);
+      }
+    } catch (error) {
+      persistIntent();
+      if (!toolResult) {
+        toolResult = active.controller.signal.aborted
+          ? failedToolResult("TOOL_ABORTED", "Tool run was cancelled.", true)
+          : failedToolResult("TOOL_RUN_CANCELLED", error instanceof Error ? error.message : "PreToolRun failed closed.", true);
+      }
+    }
+    return toolResult ?? failedToolResult("TOOL_EXECUTION_ERROR", "Tool provider did not return a result.");
+  }
+
+  private async invokeToolProvider(
+    resolved: ResolvedTool,
+    session: Session,
+    runRow: NonNullable<ReturnType<typeof getRunRow>>,
+    payload: ToolPayload,
+    timeoutMs: number | undefined,
+    workspaceDir: string | undefined,
+    active: ActiveRun,
+  ): Promise<ToolResult> {
+    const request: ToolInvocationRequest = {
+      callId: payload.callId,
+      name: resolved.spec.name,
+      input: payload.input,
+      ownerUserId: session.ownerUserId,
+      sessionId: session.id,
+      projectId: session.projectId,
+      runId: runRow.id,
+      ...(payload.untrusted ? { untrusted: true } : {}),
+      ...(workspaceDir ? { workspaceDir } : {}),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      signal: active.controller.signal,
+    };
+    let timedOut = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let abortListener: (() => void) | undefined;
+    const invocation = Promise.resolve().then(() => {
+      if (active.controller.signal.aborted) {
+        return failedToolResult("TOOL_ABORTED", "Tool run was cancelled before dispatch.", true);
+      }
+      return this.context.scopes.call("tools@1", resolved.provider, "invokeTool", request) as Promise<ToolResult>;
+    }).then((value) => {
+      if (!value || !Array.isArray(value.content)) return failedToolResult("TOOL_EXECUTION_ERROR", "Tool provider returned an invalid result.");
+      return value;
+    }).catch((error: unknown) => failedToolResult(
+      active.controller.signal.aborted ? (timedOut ? "TOOL_TIMEOUT" : "TOOL_ABORTED") : "TOOL_EXECUTION_ERROR",
+      error instanceof Error ? error.message : String(error),
+      active.controller.signal.aborted,
+    ));
+
+    const aborted = new Promise<ToolResult>((resolve) => {
+      abortListener = () => resolve(failedToolResult(
+        timedOut ? "TOOL_TIMEOUT" : "TOOL_ABORTED",
+        timedOut ? "Tool run timed out." : "Tool run was cancelled.",
+        true,
+      ));
+      if (active.controller.signal.aborted) abortListener();
+      else active.controller.signal.addEventListener("abort", abortListener, { once: true });
+    });
+    if (timeoutMs !== undefined) {
+      timeout = setTimeout(() => {
+        timedOut = true;
+        active.controller.abort();
+        this.cancelToolProvider(active, "Tool run timed out.");
+      }, timeoutMs);
+    }
+    try {
+      return await Promise.race([invocation, aborted]);
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+      if (abortListener) active.controller.signal.removeEventListener("abort", abortListener);
+    }
+  }
+
+  private cancelToolProvider(active: ActiveRun, reason: string): void {
+    const tool = active.tool;
+    if (!tool) return;
+    try {
+      void Promise.resolve(this.context.scopes.call(
+        "tools@1",
+        tool.provider,
+        "cancelToolRun",
+        tool.callId,
+        reason,
+      ) as Promise<boolean>).catch(() => {});
+    } catch {
+      // Provider shutdown or an unavailable tool provider cannot prevent local cancellation.
+    }
+  }
+
+  private persistToolCall(
+    session: Session,
+    queue: Pick<QueueRow, "run_id" | "caller">,
+    payload: ToolPayload,
+    name: string,
+    provider?: string,
+  ): void {
+    this.store.insertMessage({
+      sessionId: session.id,
+      role: "assistant",
+      kind: "internal",
+      ...(payload.untrusted ? { untrusted: true } : {}),
+      caller: queue.caller,
+      ownerUserId: session.ownerUserId,
+      runId: queue.run_id,
+      parts: [{
+        type: "tool_call",
+        callId: payload.callId,
+        name,
+        ...(provider ? { provider } : {}),
+        mediation: "windline",
+        input: payload.input,
+      }],
+    });
+  }
+
+  private persistToolResult(
+    session: Session,
+    queue: Pick<QueueRow, "run_id" | "caller">,
+    payload: ToolPayload,
+    result: ToolResult,
+    name: string,
+  ): void {
+    this.store.insertMessage({
+      sessionId: session.id,
+      role: "tool",
+      kind: "internal",
+      ...(payload.untrusted ? { untrusted: true } : {}),
+      caller: queue.caller,
+      ownerUserId: session.ownerUserId,
+      runId: queue.run_id,
+      parts: [{
+        type: "tool_result",
+        callId: payload.callId,
+        name,
+        content: result.content,
+        ...(result.isError ? { isError: true } : {}),
+        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+        ...(result.cancelled ? { cancelled: true } : {}),
+      }],
+      aborted: result.cancelled === true,
+    });
+  }
+
+  private async emitRunEnded(
+    runRow: NonNullable<ReturnType<typeof getRunRow>>,
+    session: Session,
+    outcome: "completed" | "cancelled" | "failed",
+    errorCode: string | undefined,
+    endedAt: string,
+  ): Promise<void> {
+    const event: AgentRunEndedEvent = {
+      sessionId: session.id,
+      runId: runRow.id,
+      kind: "tool",
+      outcome,
+      ...(runRow.untrusted ? { untrusted: true } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      endedAt,
+      ownerUserId: session.ownerUserId,
+      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+      caller: runRow.caller,
+    };
+    try {
+      await this.context.emit<AgentRunEndedEvent>("agent@1", "RunEnded", event, undefined, {
+        editableFields: eventEditableFields["agent@1:RunEnded"],
+      });
+    } catch {
+      // Observable end hooks must not change the stored run result.
+    }
+  }
+
+  private finishQueuedToolRun(
+    runId: string,
+    payload: ToolPayload,
+    message: string,
+    errorCode: ToolErrorCode = "TOOL_ABORTED",
+  ): void {
+    const run = getRunRow(this.store.db, runId);
+    const session = run ? this.store.getSession(run.session_id) : null;
+    if (!run || !session) {
+      this.finishQueuedRun(runId, "cancelled", message, errorCode);
+      return;
+    }
+    const queue = { run_id: runId, caller: run.caller };
+    this.persistToolCall(session, queue, payload, payload.toolName);
+    const result = failedToolResult(errorCode, message, true);
+    this.persistToolResult(session, queue, payload, result, payload.toolName);
+    this.store.db.query("UPDATE runs SET tool_result_json = ? WHERE id = ?").run(JSON.stringify(result), runId);
+    this.finishQueuedRun(runId, "cancelled", message, errorCode);
   }
 
   private async runTurn(queue: QueueRow, runRow: NonNullable<ReturnType<typeof getRunRow>>): Promise<void> {
@@ -926,13 +1715,19 @@ export class WindlineAgent {
   }
 
   private clearStaleQueue(): void {
-    const rows = this.store.db.query("SELECT run_id FROM queue").all() as Array<{ run_id: string }>;
+    const rows = this.store.db.query("SELECT run_id, kind, payload_json FROM queue").all() as Array<{
+      run_id: string;
+      kind: "turn" | "tool";
+      payload_json: string;
+    }>;
+    for (const row of rows) {
+      if (row.kind === "tool") {
+        this.finishQueuedToolRun(row.run_id, JSON.parse(row.payload_json) as ToolPayload, "Queued tool run cancelled during startup.");
+      } else {
+        this.finishQueuedRun(row.run_id, "cancelled", "Queued run cancelled during startup.");
+      }
+    }
     const transaction = this.store.db.transaction(() => {
-      this.store.db.query(`
-        UPDATE runs SET status = 'cancelled', outcome = 'cancelled', error_code = 'cancelled',
-          error = 'Queued run cancelled during startup.', ended_at = ?
-        WHERE status = 'queued' AND id IN (SELECT run_id FROM queue)
-      `).run(nowIso());
       this.store.db.query("DELETE FROM queue").run();
     });
     transaction();
