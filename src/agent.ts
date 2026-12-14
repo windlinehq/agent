@@ -446,7 +446,6 @@ export class WindlineAgent {
       },
       requestInteraction: (call, input) => this.requestInteraction(call, input),
       respondToInteraction: (call, interactionId, response) => {
-        this.requireSessionPermission(call, response.sessionId, response.delegation, "write");
         return this.respondToInteraction(call, interactionId, response);
       },
       getSessionUsage: (call, sessionId, opts) => {
@@ -2256,13 +2255,17 @@ export class WindlineAgent {
           this.cancelToolProvider(active, `Inference provider ${eventName === "core:PluginMIA" ? "became unresponsive" : "stopped"}.`);
         }
         if (affectsTools && active.tool?.provider === event.plugin) {
-          active.providerError = active.tool.idempotency === "non_idempotent" ? "TOOL_OUTCOME_UNKNOWN" : toolProviderError;
+          active.providerError = active.tool.idempotency === "read_only" || active.tool.idempotency === "idempotent"
+            ? toolProviderError
+            : "TOOL_OUTCOME_UNKNOWN";
           active.controller.abort();
           this.cancelToolProvider(active, `Tool provider ${eventName === "core:PluginMIA" ? "became unresponsive" : "stopped"}.`);
         }
         for (const tool of active.toolCalls?.values() ?? []) {
           if (affectsTools && tool.tool?.provider === event.plugin) {
-            tool.providerError = tool.tool.idempotency === "non_idempotent" ? "TOOL_OUTCOME_UNKNOWN" : toolProviderError;
+            tool.providerError = tool.tool.idempotency === "read_only" || tool.tool.idempotency === "idempotent"
+              ? toolProviderError
+              : "TOOL_OUTCOME_UNKNOWN";
             tool.controller.abort();
             this.cancelToolProvider(tool, `Tool provider ${eventName === "core:PluginMIA" ? "became unresponsive" : "stopped"}.`);
           }
@@ -2631,6 +2634,7 @@ export class WindlineAgent {
       ...(payload.untrusted ? { untrusted: true } : {}),
       ...(defaultTimeout === undefined ? {} : { timeoutMs: defaultTimeout }),
       ownerUserId: session.ownerUserId,
+      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
       caller: runRow.caller,
     };
     if (resolved.spec.permission) {
@@ -3646,7 +3650,7 @@ export class WindlineAgent {
         ownerUserId: session.ownerUserId,
         runId: queue.run_id,
         parts: outputParts,
-        aborted: outcome === "cancelled",
+        aborted: outcome === "cancelled" || lifecycleError !== undefined,
       });
     }
     const endedAt = nowIso();
