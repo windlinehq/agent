@@ -581,3 +581,32 @@ test("compacting the summary alone cannot discard the preserved conversation tai
     expect(ids.slice(1)).toEqual([answer.id, next.messageId]);
   }, { [model.provider]: withCapabilities(provider) }, { contextProvider });
 });
+
+test("overflow after auto compaction retries with the replacement summary at the same boundary", async () => {
+  let turns = 0;
+  let summaries = 0;
+  let retry: unknown;
+  const provider = inference(async (_call, request) => {
+    if (request.messages) return { reason: "stop", text: ++summaries === 1 ? "automatic summary" : "short summary" };
+    turns++;
+    if (turns === 2) return overflow;
+    if (turns === 3) retry = request.handoff?.entries[0]?.parts;
+    return { reason: "stop", text: "answer" };
+  });
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const first = await send(scope, session.id, [{ type: "text", text: "old input" }]);
+    await first.done;
+    const next = await send(scope, session.id, [{ type: "text", text: "new input" }]);
+    expect(await next.done).toMatchObject({ outcome: "completed" });
+    expect(summaries).toBe(2);
+    expect(retry).toMatchObject([{ type: "compaction", summary: "short summary" }]);
+  }, { [model.provider]: withCapabilities(provider) }, {
+    contextProvider: {
+      ...contextProvider,
+      async computeBudget() {
+        return { shouldCompact: turns > 0, targetHistoryTokens: 10, reservedOutputTokens: 100 };
+      },
+    },
+  });
+});
