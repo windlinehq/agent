@@ -1985,6 +1985,9 @@ export class WindlineAgent {
         attachments: { read: async () => { throw new Error("Compaction summaries do not request transcript attachments."); } },
         onEvent: () => {},
       });
+      if (input.signal.aborted || summaryResult.reason === "cancelled") {
+        throw new Error("Compaction was cancelled.");
+      }
       if (summaryResult.error || summaryResult.reason === "error" || !summaryResult.text.trim()) {
         throw new Error(summaryResult.error?.message ?? "The compaction provider returned no summary.");
       }
