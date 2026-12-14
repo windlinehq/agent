@@ -3898,10 +3898,11 @@ export class WindlineAgent {
 
   private finishQueuedRun(runId: string, outcome: "cancelled" | "failed", error: string, errorCode: string = outcome): void {
     const endedAt = nowIso();
-    this.store.db.query(`
+    const result = this.store.db.query(`
       UPDATE runs SET status = ?, outcome = ?, error_code = ?, error = ?, ended_at = ?
       WHERE id = ? AND status = 'queued'
     `).run(outcome, outcome, errorCode, error, endedAt, runId);
+    if (result.changes === 0) return;
     const run = getRunRow(this.store.db, runId);
     const session = run ? this.store.getSession(run.session_id) : null;
     if (run && session) void this.emitRunEnded(run, session, outcome, errorCode, endedAt).catch(() => {});
