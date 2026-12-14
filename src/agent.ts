@@ -468,7 +468,7 @@ export class WindlineAgent {
 
   private requireDelegatedPermission(call: CallInfo, delegation: string | undefined, permission: string): string {
     this.verify(delegation);
-    const result = this.context.permissions.check({ permission, delegation, caller: call.caller });
+    const result = this.context.permissions.check({ permission, delegation });
     if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
     return result.userId ?? this.verify(delegation);
   }
@@ -599,7 +599,7 @@ export class WindlineAgent {
     const session = this.store.getSession(sessionId);
     if (!session || userId === "root" || session.ownerUserId === userId) return;
     const permission = `agent.sessions.${sessionId}.${mode}`;
-    const result = this.context.permissions.check({ permission, delegation, caller: call.caller });
+    const result = this.context.permissions.check({ permission, delegation });
     if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
   }
 
@@ -1048,8 +1048,9 @@ export class WindlineAgent {
       effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
     } else if (input.delegation) {
       this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
-      effectiveUserId = this.verify(input.delegation);
+      this.verify(input.delegation);
       session = this.sessionForUser(input.sessionId, input.delegation);
+      effectiveUserId = session.ownerUserId;
     } else if (input.parentRunId) {
       this.requirePrincipalPermission(call, "agent.subagents.spawn");
       const parentRun = getRunRow(this.store.db, input.parentRunId);
@@ -1165,8 +1166,9 @@ export class WindlineAgent {
       effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
     } else if (input.delegation) {
       this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
-      effectiveUserId = this.verify(input.delegation);
+      this.verify(input.delegation);
       session = this.sessionForUser(input.sessionId, input.delegation);
+      effectiveUserId = session.ownerUserId;
     } else {
       throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
     }
