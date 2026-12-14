@@ -1628,6 +1628,13 @@ export class WindlineAgent {
       if (row.kind === "tool") this.finishQueuedToolRun(row.run_id, JSON.parse(row.payload_json) as ToolPayload, "Session interrupted.");
       else this.finishQueuedRun(row.run_id, "cancelled", "Session interrupted.");
     }
+    for (const runId of this.pendingTurnStarts) {
+      const run = getRunRow(this.store.db, runId);
+      if (run?.session_id !== sessionId || run.status !== "queued") continue;
+      this.cancelledPendingTurnStarts.add(runId);
+      droppedRunIds.push(runId);
+      this.finishQueuedRun(runId, "cancelled", "Session interrupted.");
+    }
 
     const children = this.store.db.query(`
       SELECT DISTINCT s.id FROM sessions AS s
@@ -3488,6 +3495,16 @@ export class WindlineAgent {
   }
 
   private async runTurn(queue: QueueRow, runRow: NonNullable<ReturnType<typeof getRunRow>>): Promise<void> {
+    this.pendingTurnStarts.add(queue.run_id);
+    try {
+      await this.runTurnPending(queue, runRow);
+    } finally {
+      this.pendingTurnStarts.delete(queue.run_id);
+      this.cancelledPendingTurnStarts.delete(queue.run_id);
+    }
+  }
+
+  private async runTurnPending(queue: QueueRow, runRow: NonNullable<ReturnType<typeof getRunRow>>): Promise<void> {
     const session = this.store.getSession(queue.session_id);
     const message = queue.message_id ? this.store.getMessageRow(queue.message_id, queue.session_id) : null;
     if (!session || !message) {
@@ -3507,6 +3524,7 @@ export class WindlineAgent {
       );
       return;
     }
+    if (this.cancelledPendingTurnStarts.has(queue.run_id) || getRunRow(this.store.db, queue.run_id)?.status !== "queued") return;
     const model = this.resolveSessionModel(session, project ?? undefined);
     if (!model) {
       this.finishQueuedRun(queue.run_id, "failed", "No model is configured for this session, project, or plugin.", "model_not_configured");
