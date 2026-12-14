@@ -533,3 +533,26 @@ test("turn and compaction token estimates keep transcript bodies out of context"
     },
   });
 });
+
+test("a fork keeps messages covered by the source summary out of the handoff", async () => {
+  const provider = inference(async (_call, request) => {
+    if (request.handoff) entries = request.handoff.entries.map(entry => entry.parts);
+    return { reason: "stop", text: request.messages ? summary : "old answer" };
+  });
+  let entries: unknown[] = [];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const first = await send(scope, session.id, [{ type: "text", text: "covered input" }]);
+    await first.done;
+    const compact = await scope.compactSession(surface, session.id, ownerProof);
+    expect(compact.coversThroughMessageId).toBe(first.messageId);
+    const fork = await scope.forkSession(surface, session.id, ownerProof);
+    const next = await send(scope, fork.id, [{ type: "text", text: "fork input" }]);
+    await next.done;
+    expect(entries).toMatchObject([
+      [{ type: "compaction", summary }],
+      [{ type: "text", text: "old answer" }],
+      [{ type: "text", text: "fork input" }],
+    ]);
+  }, { [model.provider]: withCapabilities(provider) }, { contextProvider });
+});
