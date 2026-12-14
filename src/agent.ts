@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
   AgentModelSwitchEvent,
   AgentCompactEvent,
@@ -49,6 +50,7 @@ import type {
   ModelInfo,
   ModelRef,
   Project,
+  ProviderCapabilities,
   RewindSessionResult,
   RunId,
   RunRecord,
@@ -106,6 +108,14 @@ type ToolPayload = {
   effectiveUserId?: string;
 };
 type ResolvedTool = { provider: string; spec: ToolSpec };
+type ModelCatalogOverride = {
+  provider: string;
+  id: string;
+  show?: boolean;
+  contextWindow?: number;
+  efforts?: NonNullable<ModelInfo["efforts"]>;
+};
+type ModelCatalogConfig = { overrides: ModelCatalogOverride[]; custom: ModelInfo[] };
 class ToolResolutionError extends Error {}
 class CompactionUnavailableError extends Error {}
 class PermissionDeniedError extends Error {}
@@ -270,6 +280,11 @@ function canonicalJson(value: unknown): string {
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function pathIsWithin(root: string, candidate: string): boolean {
+  const relativePath = relative(root, candidate);
+  return relativePath === "" || (relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath));
 }
 
 function resolveConfiguredModel(value: unknown): ModelRef | undefined {
@@ -463,6 +478,117 @@ export class WindlineAgent {
     if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
   }
 
+  private configuredQueueMode(): "queue" | "interrupt" {
+    return this.context.config.queueMode === "interrupt" ? "interrupt" : "queue";
+  }
+
+  private configuredInteractionTimeoutMs(): number {
+    const value = this.context.config.interactionTimeoutMs;
+    return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= maxInteractionTimeoutMs
+      ? value
+      : defaultInteractionTimeoutMs;
+  }
+
+  private configuredSummarizerModel(): ModelRef | undefined {
+    return resolveConfiguredModel(this.context.config.summarizerModel);
+  }
+
+  private configuredWorkspaceRoots(): string[] | undefined {
+    const value = this.context.config.allowedWorkspaceRoots;
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value)) throw new TypeError("allowedWorkspaceRoots config must be an array.");
+    return value.map((root) => {
+      if (typeof root !== "string" || !isAbsolute(root)) {
+        throw new TypeError("allowedWorkspaceRoots entries must be absolute paths.");
+      }
+      return resolve(root);
+    });
+  }
+
+  private validateWorkspaceDir(workspaceDir: string): string {
+    validateString(workspaceDir, "Workspace directory");
+    if (!isAbsolute(workspaceDir)) throw new TypeError("Workspace directory must be an absolute path.");
+    const canonical = resolve(workspaceDir);
+    const roots = this.configuredWorkspaceRoots();
+    if (roots && !roots.some((root) => pathIsWithin(root, canonical))) {
+      throw new PermissionDeniedError("Workspace directory is outside the configured allowedWorkspaceRoots.");
+    }
+    return canonical;
+  }
+
+  private modelCatalogConfig(): ModelCatalogConfig {
+    const value = this.context.config.modelCatalog;
+    if (value === undefined) return { overrides: [], custom: [] };
+    if (!isRecord(value)) throw new TypeError("modelCatalog config must be an object.");
+    const rawOverrides = value.overrides ?? [];
+    const rawCustom = value.custom ?? [];
+    if (!Array.isArray(rawOverrides) || !Array.isArray(rawCustom)) {
+      throw new TypeError("modelCatalog overrides and custom entries must be arrays.");
+    }
+    const overrideKeys = new Set<string>();
+    const overrides: ModelCatalogOverride[] = rawOverrides.map((entry) => {
+      if (!isRecord(entry)) throw new TypeError("modelCatalog override must be an object.");
+      validateString(entry.provider, "Model override provider");
+      validateString(entry.id, "Model override id");
+      if (entry.show !== undefined && typeof entry.show !== "boolean") throw new TypeError("Model override show must be boolean.");
+      if (entry.contextWindow !== undefined && (typeof entry.contextWindow !== "number" || !Number.isFinite(entry.contextWindow) || entry.contextWindow < 1)) {
+        throw new TypeError("Model override contextWindow must be a positive number.");
+      }
+      if (entry.efforts !== undefined && (!Array.isArray(entry.efforts) || entry.efforts.some((effort) => !["low", "medium", "high", "xhigh", "max"].includes(effort as string)))) {
+        throw new TypeError("Model override efforts are invalid.");
+      }
+      const key = `${entry.provider}/${entry.id}`;
+      if (overrideKeys.has(key)) throw new TypeError(`Duplicate modelCatalog override for ${JSON.stringify(key)}.`);
+      overrideKeys.add(key);
+      return {
+        provider: entry.provider,
+        id: entry.id,
+        ...(entry.show === undefined ? {} : { show: entry.show }),
+        ...(entry.contextWindow === undefined ? {} : { contextWindow: entry.contextWindow }),
+        ...(entry.efforts === undefined ? {} : { efforts: entry.efforts as ModelCatalogOverride["efforts"] }),
+      };
+    });
+    const customKeys = new Set<string>();
+    const custom: ModelInfo[] = rawCustom.map((entry) => {
+      if (!isRecord(entry)) throw new TypeError("modelCatalog custom entry must be an object.");
+      validateString(entry.provider, "Custom model provider");
+      validateString(entry.id, "Custom model id");
+      validateString(entry.label, "Custom model label");
+      if (typeof entry.supportsTools !== "boolean") throw new TypeError("Custom model supportsTools must be boolean.");
+      if (entry.contextWindow !== undefined && (typeof entry.contextWindow !== "number" || !Number.isFinite(entry.contextWindow) || entry.contextWindow < 1)) {
+        throw new TypeError("Custom model contextWindow must be a positive number.");
+      }
+      if (entry.maxOutputTokens !== undefined && (typeof entry.maxOutputTokens !== "number" || !Number.isFinite(entry.maxOutputTokens) || entry.maxOutputTokens < 1)) {
+        throw new TypeError("Custom model maxOutputTokens must be a positive number.");
+      }
+      for (const property of ["supportsStreaming", "supportsStructuredOutput", "supportsImages", "supportsFast"] as const) {
+        if (entry[property] !== undefined && typeof entry[property] !== "boolean") {
+          throw new TypeError(`Custom model ${property} must be boolean.`);
+        }
+      }
+      if (entry.efforts !== undefined && (!Array.isArray(entry.efforts) || entry.efforts.some((effort) => !["low", "medium", "high", "xhigh", "max"].includes(effort as string)))) {
+        throw new TypeError("Custom model efforts are invalid.");
+      }
+      if (entry.metadata !== undefined && !isRecord(entry.metadata)) throw new TypeError("Custom model metadata must be an object.");
+      const key = `${entry.provider}/${entry.id}`;
+      if (customKeys.has(key)) throw new TypeError(`Duplicate custom model ${JSON.stringify(key)}.`);
+      customKeys.add(key);
+      return { ...entry } as unknown as ModelInfo;
+    });
+    return { overrides, custom };
+  }
+
+  private isToolExposed(provider: string, toolName: string): boolean {
+    const configured = this.context.config.exposedTools;
+    if (configured === undefined) return true;
+    if (!Array.isArray(configured) || configured.some((name) => typeof name !== "string")) {
+      throw new TypeError("exposedTools config must be an array of tool names.");
+    }
+    return configured.includes(toolName)
+      || configured.includes(`${provider}/${toolName}`)
+      || configured.includes(`${provider}_${toolName}`);
+  }
+
   private requireSessionPermission(
     call: CallInfo,
     sessionId: string,
@@ -559,12 +685,12 @@ export class WindlineAgent {
   private createProject(input: CreateProjectInput): Promise<Project> {
     this.verify(input.delegation);
     validateString(input.name, "Project name");
-    validateString(input.workspaceDir, "Workspace directory");
+    const workspaceDir = this.validateWorkspaceDir(input.workspaceDir);
     validateModel(input.defaultModel);
     return Promise.resolve(this.store.createProject({
       id: newId(),
       name: input.name.trim(),
-      workspaceDir: input.workspaceDir,
+      workspaceDir,
       ...(input.defaultModel ? { defaultModel: input.defaultModel } : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
     }));
@@ -583,9 +709,11 @@ export class WindlineAgent {
   private updateProject(projectId: string, patch: UpdateProjectPatch, opts: AgentAuthOptions): Promise<Project> {
     this.verify(opts?.delegation);
     if (patch.name !== undefined) validateString(patch.name, "Project name");
-    if (patch.workspaceDir !== undefined) validateString(patch.workspaceDir, "Workspace directory");
+    const normalizedPatch = patch.workspaceDir === undefined
+      ? patch
+      : { ...patch, workspaceDir: this.validateWorkspaceDir(patch.workspaceDir) };
     validateModel(patch.defaultModel);
-    return Promise.resolve(this.store.updateProject(projectId, patch));
+    return Promise.resolve(this.store.updateProject(projectId, normalizedPatch));
   }
 
   private async deleteProject(projectId: string, opts: AgentAuthOptions): Promise<void> {
@@ -934,7 +1062,7 @@ export class WindlineAgent {
       throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
     }
     if (!Array.isArray(input.parts) || input.parts.length === 0) throw new TypeError("Message parts must be a non-empty array.");
-    const delivery = input.delivery ?? "queue";
+    const delivery = input.delivery ?? this.configuredQueueMode();
     if (delivery !== "queue" && delivery !== "interrupt") throw new TypeError("Delivery must be queue or interrupt.");
     const kind = input.kind ?? "user";
     if (kind !== "user" && kind !== "internal") throw new TypeError("Message kind must be user or internal.");
@@ -1045,7 +1173,7 @@ export class WindlineAgent {
     validateString(input.toolName, "Tool name");
     if (!isRecord(input.input)) throw new TypeError("Tool input must be an object.");
     validateOptionalTimeout(input.timeoutMs, "Tool timeout", maxToolTimeoutMs);
-    const delivery = input.delivery ?? "queue";
+    const delivery = input.delivery ?? this.configuredQueueMode();
     if (delivery !== "queue" && delivery !== "interrupt") throw new TypeError("Delivery must be queue or interrupt.");
 
     const runId = newId();
@@ -1131,7 +1259,7 @@ export class WindlineAgent {
         throw new Error("runId must identify an active run on the interaction session.");
       }
     }
-    const defaultTimeout = defaultInteractionTimeoutMs;
+    const defaultTimeout = this.configuredInteractionTimeoutMs();
     const requestedTimeout = input.timeoutMs ?? defaultTimeout;
     validateOptionalTimeout(requestedTimeout, "Interaction timeout", maxInteractionTimeoutMs);
 
@@ -1526,7 +1654,40 @@ export class WindlineAgent {
       } catch {
         return [];
       }
-    })).then((models) => models.flat());
+    })).then((models) => this.applyModelCatalog(models.flat(), filter?.provider));
+  }
+
+  private applyModelCatalog(models: ModelInfo[], providerFilter?: string): ModelInfo[] {
+    const configured = this.modelCatalogConfig();
+    const byKey = new Map<string, ModelInfo>();
+    for (const model of models) {
+      if (providerFilter && model.provider !== providerFilter) continue;
+      byKey.set(`${model.provider}/${model.id}`, model);
+    }
+    for (const model of configured.custom) {
+      if (providerFilter && model.provider !== providerFilter) continue;
+      byKey.set(`${model.provider}/${model.id}`, model);
+    }
+    for (const override of configured.overrides) {
+      if (providerFilter && override.provider !== providerFilter) continue;
+      const key = `${override.provider}/${override.id}`;
+      const current = byKey.get(key);
+      if (!current) continue;
+      if (override.show === false) {
+        byKey.delete(key);
+        continue;
+      }
+      byKey.set(key, {
+        ...current,
+        ...(override.contextWindow === undefined ? {} : { contextWindow: override.contextWindow }),
+        ...(override.efforts === undefined ? {} : { efforts: [...override.efforts] }),
+      });
+    }
+    return [...byKey.values()].sort((left, right) => {
+      const leftKey = `${left.provider}/${left.id}`;
+      const rightKey = `${right.provider}/${right.id}`;
+      return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+    });
   }
 
   private async setSessionModel(call: CallInfo, sessionId: string, model: ModelRef | null, opts: AgentAuthOptions): Promise<Session> {
@@ -1584,7 +1745,7 @@ export class WindlineAgent {
       if (worker) await worker;
       if (this.closing) throw new Error("windline-agent is stopping.");
       const project = this.store.getProject(session.projectId);
-      const model = opts.model ?? this.resolveSessionModel(session, project ?? undefined);
+      const model = opts.model ?? this.configuredSummarizerModel() ?? this.resolveSessionModel(session, project ?? undefined);
       if (!model) throw new Error("No model is configured for this session, project, or plugin.");
       const controller = new AbortController();
       this.compactionControllers.set(session.id, controller);
@@ -1661,7 +1822,7 @@ export class WindlineAgent {
         await this.performCompaction({
           session,
           project,
-          model,
+          model: this.configuredSummarizerModel() ?? model,
           trigger: "auto",
           caller,
           runId: queue.run_id,
@@ -2345,11 +2506,11 @@ export class WindlineAgent {
         return [];
       }
       if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
-      return specs.map((spec) => {
+      return specs.flatMap((spec) => {
         if (!spec || typeof spec !== "object" || typeof spec.name !== "string") {
           throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool specification.`);
         }
-        return { provider, spec };
+        return this.isToolExposed(provider, spec.name) ? [{ provider, spec }] : [];
       });
     }))).flat();
 
@@ -2708,11 +2869,12 @@ export class WindlineAgent {
       if (left.provider !== right.provider) return left.provider < right.provider ? -1 : 1;
       return left.spec.name < right.spec.name ? -1 : left.spec.name > right.spec.name ? 1 : 0;
     });
+    const exposed = available.filter(({ provider, spec }) => this.isToolExposed(provider, spec.name));
     const counts = new Map<string, number>();
-    for (const { spec } of available) counts.set(spec.name, (counts.get(spec.name) ?? 0) + 1);
+    for (const { spec } of exposed) counts.set(spec.name, (counts.get(spec.name) ?? 0) + 1);
     const routes = new Map<string, ResolvedTool>();
     const specs: InferenceToolSpec[] = [];
-    for (const resolved of available) {
+    for (const resolved of exposed) {
       const name = counts.get(resolved.spec.name) === 1
         ? resolved.spec.name
         : `${resolved.provider}_${resolved.spec.name}`;
@@ -3108,6 +3270,55 @@ export class WindlineAgent {
     }
   }
 
+  private persistNativeToolDelta(
+    session: Session,
+    runRow: NonNullable<ReturnType<typeof getRunRow>>,
+    event: InferenceStreamEvent,
+  ): void {
+    if (event.type === "tool_call_start" && event.mediation === "native") {
+      this.store.insertMessage({
+        sessionId: session.id,
+        role: "assistant",
+        kind: "internal",
+        ...(runRow.untrusted ? { untrusted: true } : {}),
+        caller: runRow.caller,
+        ownerUserId: session.ownerUserId,
+        ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+        runId: runRow.id,
+        parts: [{
+          type: "tool_call",
+          callId: event.callId,
+          name: event.name,
+          mediation: "native",
+          input: event.input,
+        }],
+      });
+      return;
+    }
+    if (event.type !== "tool_call_end" || event.mediation !== "native") return;
+    const resultMessage = this.store.insertMessage({
+      sessionId: session.id,
+      role: "tool",
+      kind: "internal",
+      ...(runRow.untrusted ? { untrusted: true } : {}),
+      caller: runRow.caller,
+      ownerUserId: session.ownerUserId,
+      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+      runId: runRow.id,
+      parts: [{
+        type: "tool_result",
+        callId: event.callId,
+        name: event.name,
+        content: event.result.content,
+        ...(event.result.isError === undefined ? {} : { isError: event.result.isError }),
+        ...(event.result.errorCode === undefined ? {} : { errorCode: event.result.errorCode }),
+        ...(event.result.cancelled === undefined ? {} : { cancelled: event.result.cancelled }),
+      }],
+      aborted: event.result.cancelled === true,
+    });
+    this.scheduleMessageReindex(resultMessage);
+  }
+
   private async runTurn(queue: QueueRow, runRow: NonNullable<ReturnType<typeof getRunRow>>): Promise<void> {
     const session = this.store.getSession(queue.session_id);
     const message = queue.message_id ? this.store.getMessageRow(queue.message_id, queue.session_id) : null;
@@ -3190,6 +3401,7 @@ export class WindlineAgent {
     let result: InferenceRunResult | undefined;
     let errorMessage: string | undefined;
     let errorCode: string | undefined;
+    let allowNativeTools = false;
     try {
       this.requireEffectivePermission(
         session,
@@ -3198,6 +3410,30 @@ export class WindlineAgent {
         payload.triggerContext,
         "inference.run",
       );
+      const capabilities = await this.context.scopes.call(
+        "inference@1",
+        model.provider,
+        "getCapabilities",
+      ) as ProviderCapabilities;
+      if (!capabilities || typeof capabilities.canDisableNativeTools !== "boolean" ||
+          typeof capabilities.nativeToolsDisabled !== "boolean" || !Array.isArray(capabilities.unmediatedNativeTools)) {
+        throw new TypeError("Inference provider returned invalid native tool capabilities.");
+      }
+      const hasActiveNativeTools = !capabilities.nativeToolsDisabled &&
+        (!capabilities.canDisableNativeTools || capabilities.unmediatedNativeTools.length > 0);
+      if (hasActiveNativeTools) {
+        if (this.context.config.allowUnmediatedNativeTools !== true) {
+          throw new PermissionDeniedError("This inference provider has unmediated native tools, which are disabled by configuration.");
+        }
+        this.requireEffectivePermission(
+          session,
+          payload.effectiveUserId ?? session.ownerUserId,
+          runRow.caller,
+          payload.triggerContext,
+          "inference.native_tools.use",
+        );
+        allowNativeTools = true;
+      }
       let retriedOverflow = false;
       while (true) {
         let built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
@@ -3214,7 +3450,7 @@ export class WindlineAgent {
           model: model.model,
           ...(model.effort ? { effort: model.effort } : {}),
           ...(model.fast === undefined ? {} : { fast: model.fast }),
-          allowNativeTools: false,
+          allowNativeTools,
           ...(payload.outputSchema ? { outputSchema: payload.outputSchema } : {}),
           ...(built.systemPrompt === undefined ? {} : { systemPrompt: built.systemPrompt }),
           handoff: built.handoff,
@@ -3226,7 +3462,8 @@ export class WindlineAgent {
           onEvent: (event) => {
             if (event.type === "usage") streamedUsage = true;
             if (event.type === "compaction") reports.push(event.report);
-        this.onInferenceEvent(queue, event, session, runRow.caller, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
+            this.persistNativeToolDelta(session, runRow, event);
+            this.onInferenceEvent(queue, event, session, runRow.caller, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
           },
         });
         result = inferenceResult;
@@ -3250,7 +3487,7 @@ export class WindlineAgent {
           await this.performCompaction({
             session,
             project: project ?? undefined,
-            model,
+            model: this.configuredSummarizerModel() ?? model,
             trigger: "overflow",
             caller: runRow.caller,
             effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,

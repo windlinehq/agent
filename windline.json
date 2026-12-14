@@ -10,9 +10,10 @@
     "context@1:TransformRulesChanged"
   ],
   "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
-    "properties": {
-      "defaultModel": {
+    "$defs": {
+      "modelRef": {
         "type": "object",
         "properties": {
           "provider": { "type": "string", "minLength": 1 },
@@ -22,6 +23,96 @@
         },
         "required": ["provider", "model"],
         "additionalProperties": false
+      },
+      "modelInfo": {
+        "type": "object",
+        "properties": {
+          "provider": { "type": "string", "minLength": 1 },
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string", "minLength": 1 },
+          "contextWindow": { "type": "number", "minimum": 1 },
+          "maxOutputTokens": { "type": "number", "minimum": 1 },
+          "supportsTools": { "type": "boolean" },
+          "supportsStreaming": { "type": "boolean" },
+          "supportsStructuredOutput": { "type": "boolean" },
+          "supportsImages": { "type": "boolean" },
+          "supportsFast": { "type": "boolean" },
+          "efforts": {
+            "type": "array",
+            "items": { "enum": ["low", "medium", "high", "xhigh", "max"] },
+            "uniqueItems": true
+          },
+          "metadata": { "type": "object" }
+        },
+        "required": ["provider", "id", "label", "supportsTools"],
+        "additionalProperties": false
+      }
+    },
+    "properties": {
+      "defaultModel": {
+        "$ref": "#/$defs/modelRef"
+      },
+      "modelCatalog": {
+        "type": "object",
+        "properties": {
+          "overrides": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "provider": { "type": "string", "minLength": 1 },
+                "id": { "type": "string", "minLength": 1 },
+                "show": { "type": "boolean" },
+                "contextWindow": { "type": "number", "minimum": 1 },
+                "efforts": {
+                  "type": "array",
+                  "items": { "enum": ["low", "medium", "high", "xhigh", "max"] },
+                  "uniqueItems": true
+                }
+              },
+              "required": ["provider", "id"],
+              "additionalProperties": false
+            }
+          },
+          "custom": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/modelInfo" }
+          }
+        },
+        "additionalProperties": false
+      },
+      "exposedTools": {
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "uniqueItems": true
+      },
+      "allowUnmediatedNativeTools": {
+        "type": "boolean"
+      },
+      "allowedWorkspaceRoots": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\)"
+        },
+        "uniqueItems": true
+      },
+      "queueMode": {
+        "enum": ["queue", "interrupt"]
+      },
+      "compactionThreshold": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "maximum": 1
+      },
+      "summarizerModel": {
+        "$ref": "#/$defs/modelRef"
+      },
+      "interactionTimeoutMs": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 600000
       }
     },
     "additionalProperties": false
