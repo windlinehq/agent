@@ -1,26 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { AgentScopeProvider, ModelRef } from "@windline/sdk";
-import { controlledInference, model, otherProof, ownerProof, send, surface, withAgent } from "./fixture";
-
-async function createSession(scope: AgentScopeProvider, options?: {
-  proof?: { delegation: string };
-  selectedModel?: ModelRef | null;
-}) {
-  const proof = options?.proof ?? ownerProof;
-  const project = await scope.createProject(surface, {
-    name: "Test project",
-    workspaceDir: process.cwd(),
-    delegation: proof.delegation,
-  });
-  const session = await scope.createSession(surface, {
-    projectId: project.id,
-    delegation: proof.delegation,
-    ...(options?.selectedModel === null ? {} : { model: options?.selectedModel ?? model }),
-  });
-  return { project, session };
-}
+import * as store from "../src/store";
+import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, withAgent } from "./fixture";
 
 test("persists projects, owner-scoped sessions, messages, and content-addressed attachments", async () => {
   await withAgent(async ({ agent, scope, dataDir }) => {
@@ -235,5 +217,100 @@ test("interrupt delivery runs before earlier queued inputs and startup cancels s
     const restartedScope = await reopen();
     expect((await restartedScope.getRun(surface, staleRunId, ownerProof))?.outcome).toBe("cancelled");
     expect((await restartedScope.getSessionState(surface, session.id, ownerProof)).queuedInputs).toEqual([]);
+  }, { [model.provider]: controlled.provider });
+});
+
+test("returns null from getSession after deleting a session", async () => {
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    await scope.deleteSession(surface, session.id, ownerProof);
+    expect(await scope.getSession(surface, session.id, ownerProof)).toBeNull();
+  });
+});
+
+test("keeps queued inputs in arrival order when their timestamps tie", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const active = await send(scope, session.id, [{ type: "text", text: "active" }]);
+    const activeCall = await controlled.waitForCall(0);
+    const clock = spyOn(store, "nowIso").mockReturnValue("2026-12-13T00:00:00.000Z");
+    const id = spyOn(store, "newId");
+    try {
+      id.mockReturnValueOnce("run-z").mockReturnValueOnce("input-z").mockReturnValueOnce("message-z");
+      const first = await send(scope, session.id, [{ type: "text", text: "first queued input" }]);
+      id.mockReturnValueOnce("run-a").mockReturnValueOnce("input-a").mockReturnValueOnce("message-a");
+      const second = await send(scope, session.id, [{ type: "text", text: "second queued input" }]);
+      const state = await scope.getSessionState(surface, session.id, ownerProof);
+      expect(state.queuedInputs.map(({ runId }) => runId)).toEqual([first.runId, second.runId]);
+
+      activeCall.finish({ reason: "stop", text: "answer" });
+      await active.done;
+      const next = await controlled.waitForCall(1);
+      expect(next.request.runId).toBe(first.runId);
+      next.finish({ reason: "stop", text: "first answer" });
+      await first.done;
+      const last = await controlled.waitForCall(2);
+      expect(last.request.runId).toBe(second.runId);
+      last.finish({ reason: "stop", text: "second answer" });
+      await second.done;
+    } finally {
+      id.mockRestore();
+      clock.mockRestore();
+    }
+  }, { [model.provider]: controlled.provider });
+});
+
+test("applies the message search limit to sessions visible to the caller", async () => {
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const { session: otherSession } = await createSession(scope, { proof: otherProof });
+    const ownMessage = await send(scope, session.id, [{ type: "text", text: "A long description with many words and one keyword." }]);
+    await ownMessage.done;
+    await scope.sendMessage(surface, {
+      sessionId: otherSession.id,
+      parts: [{ type: "text", text: "keyword" }],
+      ...otherProof,
+    });
+
+    expect(await scope.searchMessages(surface, { text: "keyword", limit: 1, ...ownerProof })).toMatchObject([
+      { sessionId: session.id, messageId: ownMessage.messageId },
+    ]);
+  });
+});
+
+test("streams reasoning and structured output privately and records usage across a restart", async () => {
+  const controlled = controlledInference();
+  const usage = { inputTokens: 11, outputTokens: 7 };
+  const outputSchema = { type: "object", properties: { answer: { type: "string" } } };
+  await withAgent(async ({ scope, reopen }) => {
+    const { session, project } = await createSession(scope, { selectedModel: null });
+    await scope.updateProject(surface, project.id, { defaultModel: model }, ownerProof);
+    const turn = await send(scope, session.id, [
+      { type: "text", text: "Read the attachment" },
+      { type: "file", data: "aGVsbG8=", mimeType: "text/plain" },
+    ], { outputSchema, untrusted: true });
+    const call = await controlled.waitForCall(0);
+    expect(call.request.outputSchema).toEqual(outputSchema);
+    const entry = call.request.handoff?.entries.find(({ id }) => id === turn.messageId);
+    expect(entry?.untrusted).toBe(true);
+    const attachment = entry?.parts.find((part) => part.type === "attachment_ref");
+    if (!attachment) throw new Error("Expected an attachment reference.");
+    if (!call.options.signal) throw new Error("Expected an inference abort signal.");
+    expect(await call.options.attachments?.read(attachment.attachmentId, call.options.signal)).toMatchObject({
+      data: "aGVsbG8=", mimeType: "text/plain",
+    });
+
+    call.options.onEvent?.({ type: "reasoning_delta", text: "Reasoning" });
+    call.options.onEvent?.({ type: "text_delta", text: "Answer" });
+    call.options.onEvent?.({ type: "usage", usage });
+    call.finish({ reason: "stop", text: "Answer", structuredOutput: { answer: "hello" }, usage });
+    expect(await turn.done).toMatchObject({ outcome: "completed", structuredOutput: { answer: "hello" }, usage });
+    expect(turn.deltas.map(({ type }) => type)).toEqual(["reasoning_delta", "text_delta", "usage", "finish"]);
+
+    const restarted = await reopen();
+    expect(await restarted.getSessionUsage(surface, session.id, ownerProof)).toMatchObject({
+      totals: usage, runs: [{ runId: turn.runId, model, usage }],
+    });
   }, { [model.provider]: controlled.provider });
 });
