@@ -8,7 +8,8 @@
     "core:PluginKIA",
     "core:PluginMIA",
     "core:PluginUnloaded",
-    "context@1:TransformRulesChanged"
+    "context@1:TransformRulesChanged",
+    "agent@1:AgentInteraction"
   ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

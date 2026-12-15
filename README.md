@@ -1,5 +1,82 @@
 # @windline/agent
 
-Windline's default `agent@1` provider. It stores projects, sessions, messages, and runs in plugin data and delegates model inference to `inference@1` providers.
+`windline-agent` provides Windline's `agent@1` scope. Its projects, sessions, messages, and runs are stored in plugin data, so sessions are available to later Core CLI processes. Model inference is delegated to installed `inference@1` providers.
 
-The package is private. Install it as a Windline plugin by placing it in the Windline plugins directory with its `windline.json` manifest.
+## Setup
+
+The Agent CLI is dispatched through Core's plugin command. From this checkout, build the SDK, install Agent dependencies, and copy the plugin into a Windline home:
+
+```sh
+(cd ../core && bun install && bun run build:sdk)
+bun install
+
+export WINDLINE_HOME="$(mktemp -d)"
+mkdir -p "$WINDLINE_HOME/plugins/windline-agent"
+cp -R windline.json src "$WINDLINE_HOME/plugins/windline-agent/"
+ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agent/node_modules"
+```
+
+Install at least one `inference@1` provider in the same home. Then grant the Agent plugin principal only the permissions it needs. Core does not turn manifest declarations into grants. For example, run this from the checkout after installing the sibling Core package:
+
+```ts
+import { startCore } from "@windline/core";
+
+const core = await startCore({ home: process.env.WINDLINE_HOME });
+try {
+  const service = core.permissions.createUser("windline-agent-service");
+  core.permissions.attachPrincipal("plugin:windline-agent", service.id);
+
+  for (const permission of [
+    "agent.projects.read",
+    "agent.projects.write",
+    "agent.sessions.create",
+    "agent.sessions.*",
+    "inference.run",
+    "inference.providers.YOUR_PROVIDER.run",
+  ]) {
+    core.permissions.grantUserPermission(service.id, permission);
+  }
+} finally {
+  await core.stop();
+}
+```
+
+Replace `YOUR_PROVIDER` with the inference plugin name. A provider can require more grants. For example, native tools require explicit configuration and `inference.native_tools.use` grants as described by that provider. The Agent CLI does not change provider settings or grant permissions.
+
+Core currently supplies the root CLI user to plugin run commands. Agent sessions created from this CLI are therefore owned by that Core user. The plugin principal's own grants are still checked on delegated Agent calls and provider calls. The CLI does not accept a user id or token from arguments or environment variables.
+
+## Commands
+
+```text
+windline plugin agent
+windline plugin agent project create [--name NAME] [--workspace DIR] [--provider ID --model ID] [--json]
+windline plugin agent project list [--json]
+windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--json]
+windline plugin agent session list [--project ID] [--json]
+windline plugin agent session send <SESSION_ID> <MESSAGE> [--json]
+windline plugin agent session resume <SESSION_ID> [--json]
+```
+
+Bare `windline plugin agent` and `--help` print the command guide. Use both `--provider ID` and `--model ID`, or write `--model provider/model`. Project creation defaults to the current directory as its workspace and uses its folder name as the project name. Session creation uses the project for the current directory, or the first listed project; when no project exists, it creates one for the current directory. A project or session can select its model during creation. Without a configured or selected model, sending a message fails with the Agent's `model_not_configured` error instead of choosing a provider model arbitrarily.
+
+`session send` waits for the run to finish and prints the completed assistant text. `session resume` reads follow-up messages one per line and exits cleanly on EOF. In an interactive terminal, enter Ctrl-D when you are done. Piped input is also supported:
+
+```sh
+windline plugin agent session resume SESSION_ID <<'EOF'
+Follow up on the last answer.
+Ask one more question.
+EOF
+```
+
+If the model requests an interaction, the CLI asks in the terminal. Approvals default to no, and an EOF or unknown option declines the interaction. Ctrl-C cancels an active turn. Use `--json` on list and create commands for JSON output; `send --json` emits one result object, and `resume --json` emits one JSON object per completed turn. Errors go to stderr. Exit codes are 0 for success, 2 for usage errors, and 1 for operational errors or cancellation.
+
+## Development
+
+From this repository:
+
+```sh
+bun run typecheck
+bun test
+```
+
+The CLI integration test installs a fake inference provider into isolated temporary homes, grants specific permissions through Core, and invokes the real Core CLI in separate processes. It makes no external model calls and does not use the user's Windline settings.

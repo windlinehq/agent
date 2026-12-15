@@ -1,0 +1,311 @@
+import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { expect, test } from "bun:test";
+import { startCore } from "../../core/src/index";
+import type { Project, Session } from "@windline/sdk";
+
+const repoRoot = resolve(import.meta.dir, "../..");
+const agentRepo = resolve(repoRoot, "agent");
+const coreCli = resolve(repoRoot, "core/bin/windline.ts");
+const providerName = "cli-fake";
+const modelName = "fixture-model";
+const servicePermissions = [
+  "agent.projects.read",
+  "agent.sessions.create",
+  "agent.sessions.*",
+  "inference.run",
+  `inference.providers.${providerName}.run`,
+];
+
+type ProcessResult = { code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string };
+type RunningProcess = { child: ChildProcess; result: Promise<ProcessResult> };
+
+async function createCliHome(options: { projectWrite?: boolean } = {}): Promise<{
+  root: string;
+  home: string;
+  fakeLog: string;
+  dispose(): Promise<void>;
+  grant(permission: string): Promise<void>;
+}> {
+  const root = await mkdtemp(join(tmpdir(), "windline-agent-cli-"));
+  const home = join(root, "home");
+  const pluginRoot = join(home, "plugins");
+  const agentPlugin = join(pluginRoot, "windline-agent");
+  const fakePlugin = join(pluginRoot, providerName);
+  const fakeLog = join(root, "fake-provider.jsonl");
+  await mkdir(agentPlugin, { recursive: true });
+  await mkdir(fakePlugin, { recursive: true });
+  await writeFile(fakeLog, "");
+
+  await cp(join(agentRepo, "windline.json"), join(agentPlugin, "windline.json"));
+  await cp(join(agentRepo, "src"), join(agentPlugin, "src"), { recursive: true });
+  const agentModules = join(agentRepo, "node_modules");
+  await access(agentModules);
+  await symlink(agentModules, join(agentPlugin, "node_modules"), "dir");
+
+  await writeFile(join(fakePlugin, "windline.json"), JSON.stringify({
+    name: providerName,
+    entry: "provider.ts",
+    provides: ["inference@1"],
+    want: ["agent@1"],
+  }));
+  await writeFile(join(fakePlugin, "provider.ts"), `
+    import { appendFileSync } from "node:fs";
+    let context;
+    const provider = {
+      async getCapabilities() {
+        return {
+          provider: ${JSON.stringify(providerName)}, label: "CLI fixture", supportsStreaming: true,
+          supportsTools: false, supportsStructuredOutput: false, supportsImages: false,
+          canDisableNativeTools: true, nativeToolsDisabled: true, unmediatedNativeTools: [],
+          triggersOwnCompaction: false, exposesCompactionBoundary: false,
+        };
+      },
+      async listModels() {
+        return [{ provider: ${JSON.stringify(providerName)}, id: ${JSON.stringify(modelName)}, label: "Fixture", supportsTools: false, supportsStreaming: true, contextWindow: 8192 }];
+      },
+      async run(call, request, options) {
+        const required = ["inference.run", ${JSON.stringify(`inference.providers.${providerName}.run`)}];
+        const denied = required.filter((permission) => !context.permissions.check({ permission, principal: call.caller }).allowed);
+        if (denied.length) throw new Error("Missing fixture provider grants: " + denied.join(", "));
+        const entries = request.handoff.entries.map((entry) => ({ role: entry.role, parts: entry.parts }));
+        appendFileSync(process.env.WINDLINE_AGENT_FAKE_LOG, JSON.stringify({ entries }) + "\\n");
+        if (process.env.WINDLINE_AGENT_FAKE_MODE === "hang") {
+          await new Promise((resolve) => options.signal?.addEventListener("abort", resolve, { once: true }));
+          return { reason: "cancelled", text: "" };
+        }
+        if (process.env.WINDLINE_AGENT_FAKE_MODE === "fail") {
+          const error = { code: "fixture_failure", message: "fixture provider failed" };
+          options.onEvent?.({ type: "finish", reason: "error", error });
+          return { reason: "error", text: "", error };
+        }
+        if (process.env.WINDLINE_AGENT_FAKE_MODE === "approval") {
+          const response = await context.scopes.call("agent@1", "windline-agent", "requestInteraction", {
+            sessionId: request.handoff.sessionId,
+            runId: request.runId,
+            kind: "approval",
+            prompt: "Approve the fixture action?",
+          });
+          const text = "approved: " + (response.approved === true);
+          options.onEvent?.({ type: "text_delta", text });
+          options.onEvent?.({ type: "finish", reason: "stop" });
+          return { reason: "stop", text };
+        }
+        const inputId = request.handoff.input?.fromEntryId;
+        const input = request.handoff.entries.find((entry) => entry.id === inputId) ?? request.handoff.entries.at(-1);
+        const text = "reply: " + (input?.parts ?? []).filter((part) => part.type === "text").map((part) => part.text).join("");
+        options.onEvent?.({ type: "text_delta", text });
+        options.onEvent?.({ type: "finish", reason: "stop" });
+        return { reason: "stop", text };
+      },
+    };
+    export default {
+      async init(value) { context = value; },
+      scopes: { "inference@1": provider },
+    };
+  `);
+
+  const runtime = await startCore({ home });
+  const service = runtime.permissions.createUser("agent-cli-service");
+  runtime.permissions.attachPrincipal("plugin:windline-agent", service.id);
+  runtime.permissions.attachPrincipal(`plugin:${providerName}`, service.id);
+  for (const permission of [...servicePermissions, ...(options.projectWrite ? ["agent.projects.write"] : [])]) {
+    runtime.permissions.grantUserPermission(service.id, permission);
+  }
+  await runtime.stop();
+
+  return {
+    root,
+    home,
+    fakeLog,
+    async grant(permission) {
+      const core = await startCore({ home });
+      try {
+        const serviceUser = core.permissions.listUsers().find(({ id }) => id === "agent-cli-service");
+        if (!serviceUser) throw new Error("Agent CLI service user disappeared.");
+        core.permissions.grantUserPermission(serviceUser.id, permission);
+      } finally {
+        await core.stop();
+      }
+    },
+    async dispose() {
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function startCli(home: string, args: string[], options: { input?: string; mode?: string; fakeLog: string; root: string; cwd?: string }): RunningProcess {
+  const child = spawn(process.execPath, [coreCli, ...args], {
+    cwd: options.cwd ?? agentRepo,
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: options.root,
+      WINDLINE_HOME: home,
+      WINDLINE_AGENT_FAKE_LOG: options.fakeLog,
+      ...(options.mode ? { WINDLINE_AGENT_FAKE_MODE: options.mode } : {}),
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (value: string) => { stdout += value; });
+  child.stderr.setEncoding("utf8").on("data", (value: string) => { stderr += value; });
+  const result = new Promise<ProcessResult>((resolveResult, rejectResult) => {
+    child.once("error", rejectResult);
+    child.once("close", (code, signal) => resolveResult({ code, signal, stdout, stderr }));
+  });
+  if (options.input !== undefined) child.stdin.end(options.input);
+  return { child, result };
+}
+
+async function runCli(home: string, args: string[], options: { input?: string; mode?: string; fakeLog: string; root: string; cwd?: string }): Promise<ProcessResult> {
+  return await startCli(home, args, options).result;
+}
+
+async function waitForLog(path: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const contents = await readFile(path, "utf8");
+    if (contents.trim().length > 0) return;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+  throw new Error("The fake inference provider did not receive a turn.");
+}
+
+test("Core CLI dispatches durable Agent commands across isolated processes", async () => {
+  const env = await createCliHome();
+  const cli = { fakeLog: env.fakeLog, root: env.root };
+  try {
+    const bareHelp = await runCli(env.home, ["plugin", "agent"], cli);
+    expect(bareHelp).toMatchObject({ code: 0, signal: null });
+    expect(bareHelp.stdout).toContain("windline plugin agent session resume");
+
+    const help = await runCli(env.home, ["plugin", "agent", "--help"], cli);
+    expect(help).toMatchObject({ code: 0, signal: null });
+
+    const denied = await runCli(env.home, [
+      "plugin", "agent", "project", "create", "--name", "denied", "--workspace", env.root,
+    ], cli);
+    expect(denied.code).toBe(1);
+    expect(denied.stderr).toContain("calling plugin permissions");
+
+    await env.grant("agent.projects.write");
+    const createdProject = await runCli(env.home, [
+      "plugin", "agent", "project", "create", "--name", "fixture", "--workspace", env.root,
+      "--provider", providerName, "--model", modelName, "--json",
+    ], cli);
+    expect(createdProject).toMatchObject({ code: 0, signal: null, stderr: "" });
+    const project = JSON.parse(createdProject.stdout) as Project;
+    expect(project).toMatchObject({ name: "fixture", defaultModel: { provider: providerName, model: modelName } });
+
+    const listedProjects = await runCli(env.home, ["plugin", "agent", "project", "list", "--json"], cli);
+    expect(JSON.parse(listedProjects.stdout)).toContainEqual(expect.objectContaining({ id: project.id }));
+
+    const createdSession = await runCli(env.home, [
+      "plugin", "agent", "session", "create", "--project", project.id, "--title", "CLI conversation", "--json",
+    ], cli);
+    expect(createdSession).toMatchObject({ code: 0, signal: null, stderr: "" });
+    const session = JSON.parse(createdSession.stdout) as Session;
+    expect(session).toMatchObject({ projectId: project.id, title: "CLI conversation", ownerUserId: "root" });
+
+    const listedSessions = await runCli(env.home, ["plugin", "agent", "session", "list", "--project", project.id, "--json"], cli);
+    expect(JSON.parse(listedSessions.stdout)).toContainEqual(expect.objectContaining({ id: session.id }));
+
+    const sent = await runCli(env.home, ["plugin", "agent", "session", "send", session.id, "hello", "--json"], cli);
+    expect(sent).toMatchObject({ code: 0, signal: null, stderr: "" });
+    expect(JSON.parse(sent.stdout)).toMatchObject({ sessionId: session.id, outcome: "completed", text: "reply: hello" });
+
+    const resumed = await runCli(env.home, ["plugin", "agent", "session", "resume", session.id], {
+      ...cli,
+      input: "follow up\n",
+    });
+    expect(resumed).toMatchObject({ code: 0, signal: null, stderr: "" });
+    expect(resumed.stdout).toBe("reply: follow up\n");
+
+    const emptyResume = await runCli(env.home, ["plugin", "agent", "session", "resume", session.id], { ...cli, input: "" });
+    expect(emptyResume).toMatchObject({ code: 0, signal: null, stdout: "", stderr: "" });
+
+    const missingResume = await runCli(env.home, ["plugin", "agent", "session", "resume", "missing-session"], { ...cli, input: "" });
+    expect(missingResume.code).toBe(1);
+    expect(missingResume.stderr).toContain("was not found");
+
+    const usage = await runCli(env.home, ["plugin", "agent", "session", "send", session.id], cli);
+    expect(usage.code).toBe(2);
+    expect(usage.stderr).toContain("Usage: session send");
+
+    const failed = await runCli(env.home, ["plugin", "agent", "session", "send", session.id, "fail me"], {
+      ...cli,
+      mode: "fail",
+    });
+    expect(failed.code).toBe(1);
+    expect(failed.stdout).toBe("");
+    expect(failed.stderr).toContain("fixture provider failed");
+
+    const approval = await runCli(env.home, ["plugin", "agent", "session", "send", session.id, "approval", "--json"], {
+      ...cli,
+      mode: "approval",
+      input: "yes\n",
+    });
+    expect(approval.code).toBe(0);
+    expect(approval.stderr).toContain("Approve the fixture action?");
+    expect(JSON.parse(approval.stdout)).toMatchObject({ outcome: "completed", text: "approved: true" });
+
+    const requests = (await readFile(env.fakeLog, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as {
+      entries: Array<{ role: string; parts: Array<{ type: string; text?: string }> }>;
+    });
+    expect(requests).toHaveLength(4);
+    const resumedHistory = requests[1].entries.flatMap(({ parts }) => parts.map(({ text }) => text ?? "")).join("\n");
+    expect(resumedHistory).toContain("hello");
+    expect(resumedHistory).toContain("reply: hello");
+  } finally {
+    await env.dispose();
+  }
+}, 30_000);
+
+test("Core CLI interrupts an active Agent turn and returns an operational status", async () => {
+  const env = await createCliHome({ projectWrite: true });
+  const cli = { fakeLog: env.fakeLog, root: env.root };
+  try {
+    const projectResult = await runCli(env.home, [
+      "plugin", "agent", "project", "create", "--name", "interrupt", "--workspace", env.root,
+      "--provider", providerName, "--model", modelName, "--json",
+    ], cli);
+    const project = JSON.parse(projectResult.stdout) as Project;
+    const sessionResult = await runCli(env.home, ["plugin", "agent", "session", "create", "--project", project.id, "--json"], cli);
+    const session = JSON.parse(sessionResult.stdout) as Session;
+    const running = startCli(env.home, ["plugin", "agent", "session", "send", session.id, "wait"], { ...cli, mode: "hang" });
+    await waitForLog(env.fakeLog);
+    running.child.kill("SIGINT");
+    const result = await running.result;
+    expect(result.code).toBe(1);
+    expect(result.signal).toBeNull();
+    expect(result.stderr).toContain("cancelled");
+  } finally {
+    await env.dispose();
+  }
+}, 30_000);
+
+test("session create makes a default project and model from the current directory", async () => {
+  const env = await createCliHome({ projectWrite: true });
+  const cli = { fakeLog: env.fakeLog, root: env.root, cwd: env.root };
+  try {
+    const created = await runCli(env.home, [
+      "plugin", "agent", "session", "create", "--provider", providerName, "--model", modelName, "--json",
+    ], cli);
+    expect(created).toMatchObject({ code: 0, signal: null, stderr: "" });
+    const session = JSON.parse(created.stdout) as Session;
+    expect(session.ownerUserId).toBe("root");
+
+    const projects = await runCli(env.home, ["plugin", "agent", "project", "list", "--json"], cli);
+    const [project] = JSON.parse(projects.stdout) as Project[];
+    expect(project).toMatchObject({ workspaceDir: env.root, defaultModel: { provider: providerName, model: modelName } });
+    expect(session.projectId).toBe(project.id);
+
+    const sent = await runCli(env.home, ["plugin", "agent", "session", "send", session.id, "default model works"], cli);
+    expect(sent).toMatchObject({ code: 0, signal: null, stdout: "reply: default model works\n", stderr: "" });
+  } finally {
+    await env.dispose();
+  }
+}, 30_000);

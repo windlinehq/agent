@@ -1,11 +1,16 @@
 import type {
+  AgentInteractionEvent,
+  AgentScope,
   AgentScopeProvider,
   ContextTransformRulesChangedEvent,
+  CallInfo,
   EventEnd,
   PluginContext,
   PluginLifecycleEvent,
+  PluginRunInvocation,
 } from "@windline/sdk";
 import { WindlineAgent } from "./agent.js";
+import { handleAgentInteraction, runAgentCli } from "./cli.js";
 
 const editableFields = {
   "agent@1:SessionCreate": ["/title", "/model", "/metadata"],
@@ -211,6 +216,7 @@ const methodNames = [
 ] as const satisfies ReadonlyArray<keyof AgentScopeProvider>;
 
 let agent: WindlineAgent | undefined;
+let pluginContext: PluginContext | undefined;
 
 const agentScope = new Proxy(Object.create(null) as AgentScopeProvider, {
   ownKeys: () => [...methodNames],
@@ -245,12 +251,30 @@ export default {
         await agent?.handleTransformRulesChanged().catch(() => {});
       },
     },
+    "agent@1:AgentInteraction": {
+      async end(end: EventEnd) {
+        await handleAgentInteraction(end.envelope.data as AgentInteractionEvent).catch(() => {});
+      },
+    },
+  },
+  run(invocation: PluginRunInvocation) {
+    if (!agent || !pluginContext || invocation.context !== pluginContext || invocation.context.name !== "windline-agent") {
+      throw new Error("The Agent CLI is not bound to the active windline-agent plugin context.");
+    }
+    // Core does not expose a self-scope handle. This plugin entry point calls its own guarded scope implementation under the principal bound to its Core context.
+    const callInfo: CallInfo = { caller: `plugin:${invocation.context.name}` };
+    return runAgentCli(invocation, async <T>(method: keyof AgentScope, ...args: unknown[]): Promise<T> => {
+      const implementation = agent!.scope()[method] as (...values: unknown[]) => unknown;
+      return await implementation(callInfo, ...args) as T;
+    });
   },
   async init(context: PluginContext): Promise<void> {
+    pluginContext = context;
     agent = await WindlineAgent.open(context);
   },
   async unload(): Promise<void> {
     await agent?.close();
     agent = undefined;
+    pluginContext = undefined;
   },
 };
