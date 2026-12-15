@@ -141,7 +141,7 @@ class InputLines {
 
   async next(prompt?: string): Promise<string | undefined> {
     if (this.ended) return undefined;
-    if (prompt) process[process.stdin.isTTY ? "stdout" : "stderr"].write(prompt);
+    if (prompt) process.stderr.write(prompt);
     if (!this.iterator) {
       this.reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
       this.iterator = this.reader[Symbol.asyncIterator]();
@@ -275,7 +275,7 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
         if (!project) throw new CliOperationError(`Project ${JSON.stringify(requestedProject)} was not found.`);
       } else {
         const currentDirectory = await realpath(process.cwd());
-        project = projects.find((candidate) => resolve(candidate.workspaceDir) === currentDirectory) ?? projects[0];
+        project = projects.find((candidate) => resolve(candidate.workspaceDir) === currentDirectory);
       }
       if (!project) {
         const workspaceDir = resolve(process.cwd());
@@ -339,7 +339,7 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
         const line = await reader.next(process.stdin.isTTY ? "you> " : undefined);
         if (line === undefined) break;
         if (line.trim().length === 0) continue;
-        const result = await sendTurn(sessionId, line);
+        const result = await sendTurn(sessionId, line, { declineInteractions: !process.stdin.isTTY });
         printTurn(result, sessionId);
       }
       return 0;
@@ -356,7 +356,11 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
     reader.close();
   }
 
-  async function sendTurn(sessionId: string, message: string): Promise<{ text: string; runId: string }> {
+  async function sendTurn(
+    sessionId: string,
+    message: string,
+    options: { declineInteractions?: boolean } = {},
+  ): Promise<{ text: string; runId: string }> {
     if (!proof) throw new CliOperationError("CLI delegation is unavailable.");
     let finished = false;
     let interrupted = false;
@@ -379,7 +383,13 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
     process.on("SIGTERM", onSignal);
     interactionHandler = async (event) => {
       if (event.sessionId !== sessionId || !proof) return;
-      const answer = await interactionResponse(event, reader, io);
+      let answer: { approved?: boolean; selectedOptionId?: string; text?: string };
+      if (options.declineInteractions) {
+        io.err("Declined Agent interaction during piped session resume; stdin lines are reserved for follow-up messages.");
+        answer = { approved: false };
+      } else {
+        answer = await interactionResponse(event, reader, io);
+      }
       const response = await call<{ accepted: boolean }>("respondToInteraction", event.interactionId, {
         sessionId,
         ...(event.runId ? { runId: event.runId } : {}),

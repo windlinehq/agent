@@ -54,6 +54,7 @@ async function createCliHome(options: { projectWrite?: boolean } = {}): Promise<
   await writeFile(join(fakePlugin, "provider.ts"), `
     import { appendFileSync } from "node:fs";
     let context;
+    let interactionRequested = false;
     const provider = {
       async getCapabilities() {
         return {
@@ -81,7 +82,8 @@ async function createCliHome(options: { projectWrite?: boolean } = {}): Promise<
           options.onEvent?.({ type: "finish", reason: "error", error });
           return { reason: "error", text: "", error };
         }
-        if (process.env.WINDLINE_AGENT_FAKE_MODE === "approval") {
+        if (process.env.WINDLINE_AGENT_FAKE_MODE === "approval" && !interactionRequested) {
+          interactionRequested = true;
           const response = await context.scopes.call("agent@1", "windline-agent", "requestInteraction", {
             sessionId: request.handoff.sessionId,
             runId: request.runId,
@@ -305,6 +307,71 @@ test("session create makes a default project and model from the current director
 
     const sent = await runCli(env.home, ["plugin", "agent", "session", "send", session.id, "default model works"], cli);
     expect(sent).toMatchObject({ code: 0, signal: null, stdout: "reply: default model works\n", stderr: "" });
+  } finally {
+    await env.dispose();
+  }
+}, 30_000);
+
+test("session create does not choose a project from an unrelated directory", async () => {
+  const env = await createCliHome({ projectWrite: true });
+  const unrelatedWorkspace = join(env.root, "unrelated-workspace");
+  const currentWorkspace = join(env.root, "current-workspace");
+  await mkdir(unrelatedWorkspace);
+  await mkdir(currentWorkspace);
+  const cli = { fakeLog: env.fakeLog, root: env.root };
+  try {
+    const unrelated = await runCli(env.home, [
+      "plugin", "agent", "project", "create", "--name", "unrelated", "--workspace", unrelatedWorkspace,
+      "--provider", providerName, "--model", modelName, "--json",
+    ], cli);
+    const unrelatedProject = JSON.parse(unrelated.stdout) as Project;
+
+    const created = await runCli(env.home, [
+      "plugin", "agent", "session", "create", "--provider", providerName, "--model", modelName, "--json",
+    ], { ...cli, cwd: currentWorkspace });
+    expect(created).toMatchObject({ code: 0, signal: null, stderr: "" });
+    const session = JSON.parse(created.stdout) as Session;
+
+    const listed = await runCli(env.home, ["plugin", "agent", "project", "list", "--json"], cli);
+    const projects = JSON.parse(listed.stdout) as Project[];
+    const currentProject = projects.find(({ id }) => id === session.projectId);
+    expect(session.projectId).not.toBe(unrelatedProject.id);
+    expect(currentProject).toMatchObject({
+      workspaceDir: currentWorkspace,
+      defaultModel: { provider: providerName, model: modelName },
+    });
+    expect(projects).toHaveLength(2);
+  } finally {
+    await env.dispose();
+  }
+}, 30_000);
+
+test("piped JSON resume declines interactions without consuming the next message", async () => {
+  const env = await createCliHome({ projectWrite: true });
+  const cli = { fakeLog: env.fakeLog, root: env.root };
+  try {
+    const projectResult = await runCli(env.home, [
+      "plugin", "agent", "project", "create", "--name", "resume", "--workspace", env.root,
+      "--provider", providerName, "--model", modelName, "--json",
+    ], cli);
+    const project = JSON.parse(projectResult.stdout) as Project;
+    const sessionResult = await runCli(env.home, ["plugin", "agent", "session", "create", "--project", project.id, "--json"], cli);
+    const session = JSON.parse(sessionResult.stdout) as Session;
+
+    const resumed = await runCli(env.home, ["plugin", "agent", "session", "resume", session.id, "--json"], {
+      ...cli,
+      input: "start action\nyes\n",
+      mode: "approval",
+    });
+    expect(resumed.code).toBe(0);
+    expect(resumed.signal).toBeNull();
+    expect(resumed.stderr).toContain("Declined Agent interaction during piped session resume");
+    expect(resumed.stderr).not.toContain("Approve the fixture action?");
+    const turns = resumed.stdout.trim().split("\n").map((line) => JSON.parse(line) as { text: string; outcome: string });
+    expect(turns).toEqual([
+      expect.objectContaining({ outcome: "completed", text: "approved: false" }),
+      expect.objectContaining({ outcome: "completed", text: "reply: yes" }),
+    ]);
   } finally {
     await env.dispose();
   }

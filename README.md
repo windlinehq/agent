@@ -68,7 +68,7 @@ Ask one more question.
 EOF
 ```
 
-If the model requests an interaction, the CLI asks in the terminal. Approvals default to no, and an EOF or unknown option declines the interaction. Ctrl-C cancels an active turn. Use `--json` on list and create commands for JSON output; `send --json` emits one result object, and `resume --json` emits one JSON object per completed turn. Errors go to stderr. Exit codes are 0 for success, 2 for usage errors, and 1 for operational errors or cancellation.
+If the model requests an interaction during an interactive terminal session, the CLI asks in the terminal. Approvals default to no, and an EOF or unknown option declines the interaction. During piped `session resume`, the CLI declines interactions without consuming any input lines, so every line remains a follow-up message; it reports the decline on stderr. Prompts also go to stderr, keeping `--json` output on stdout machine-readable. Ctrl-C cancels an active turn. Use `--json` on list and create commands for JSON output; `send --json` emits one result object, and `resume --json` emits one JSON object per completed turn. Errors go to stderr. Exit codes are 0 for success, 2 for usage errors, and 1 for operational errors or cancellation.
 
 ## Development
 
