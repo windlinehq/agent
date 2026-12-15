@@ -118,6 +118,10 @@ function context(
         const [request, options] = args as [InferenceRunRequest, InferenceRunOptions?];
         return provider.run(caller, request, options);
       }
+      if (method === "compact" && provider.compact) {
+        return provider.compact(caller, args[0] as Parameters<NonNullable<InferenceScopeProvider["compact"]>>[1],
+          args[1] as Parameters<NonNullable<InferenceScopeProvider["compact"]>>[2]);
+      }
       return unexpected();
     },
     as: unexpected,

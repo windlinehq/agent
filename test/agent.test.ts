@@ -1,8 +1,62 @@
 import { expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as store from "../src/store";
+import { AgentStore } from "../src/store";
 import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, triggers, withAgent } from "./fixture";
+
+test("migrates legacy compactions to owner/provider metadata and nullable summaries", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "windline-compaction-migration-"));
+  try {
+    const db = new Database(join(dataDir, "agent.sqlite"), { create: true });
+    db.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_dir TEXT NOT NULL,
+        default_model_json TEXT, metadata_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT, status TEXT NOT NULL, parent_session_id TEXT, forked_from_json TEXT, model_json TEXT,
+        owner_user_id TEXT NOT NULL, caller TEXT NOT NULL, metadata_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO projects VALUES ('p', 'P', '/tmp', NULL, NULL, 'now', 'now');
+      INSERT INTO sessions VALUES ('s', 'p', NULL, 'active', NULL, NULL, NULL, 'u', 'plugin:test', NULL, 'now', 'now');
+      CREATE TABLE compactions (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        run_id TEXT, covers_through_seq INTEGER NOT NULL, covers_through_message_id TEXT NOT NULL,
+        trigger TEXT NOT NULL, summary TEXT NOT NULL, tokens_before INTEGER, tokens_after INTEGER, created_at TEXT NOT NULL
+      );
+      INSERT INTO compactions VALUES ('c', 's', 'r', 2, 'm', 'manual', 'legacy summary', NULL, NULL, 'now');
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, untrusted INTEGER NOT NULL DEFAULT 0,
+        caller TEXT NOT NULL, owner_user_id TEXT NOT NULL, trigger_owner_user_id TEXT, run_id TEXT,
+        parts_json TEXT NOT NULL, aborted INTEGER NOT NULL DEFAULT 0, reverted INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, UNIQUE(session_id, seq)
+      );
+      INSERT INTO messages (id, session_id, seq, role, kind, caller, owner_user_id, parts_json, created_at)
+        VALUES ('m', 's', 1, 'assistant', 'compaction', 'plugin:test', 'u',
+          '[{"type":"compaction","compactionId":"m","coversThroughMessageId":"prior","summary":"legacy summary"}]', 'now');
+    `);
+    db.close();
+
+    const migrated = await AgentStore.open(dataDir);
+    expect(migrated.db.query("SELECT owner, provider, owner_plugin_id, summary FROM compactions WHERE id = 'c'").get())
+      .toEqual({ owner: "plugin", provider: null, owner_plugin_id: null, summary: "legacy summary" });
+    expect(migrated.db.query("PRAGMA table_info(compactions)").all()).toContainEqual(
+      expect.objectContaining({ name: "summary", notnull: 0 }),
+    );
+    migrated.db.query("UPDATE compactions SET summary = NULL WHERE id = 'c'").run();
+    expect(migrated.db.query("SELECT summary FROM compactions WHERE id = 'c'").get()).toEqual({ summary: null });
+    migrated.close();
+    const reopened = await AgentStore.open(dataDir);
+    expect(JSON.parse((reopened.db.query("SELECT parts_json FROM messages WHERE id = 'm'").get() as { parts_json: string }).parts_json))
+      .toMatchObject([{ type: "compaction", owner: "plugin" }]);
+    reopened.close();
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
 
 test("persists projects, owner-scoped sessions, messages, and content-addressed attachments", async () => {
   await withAgent(async ({ agent, scope, dataDir }) => {
@@ -194,11 +248,11 @@ test("interrupt delivery runs before earlier queued inputs and startup cancels s
     expect((await first.done).outcome).toBe("cancelled");
 
     const interruptCall = await controlled.waitForCall(1);
-    expect(interruptCall.request.handoff?.input.fromEntryId).toBe(interrupt.messageId);
+    expect(interruptCall.request.handoff?.input?.fromEntryId).toBe(interrupt.messageId);
     interruptCall.finish({ reason: "stop", text: "interrupt answer" });
     await interrupt.done;
     const queuedCall = await controlled.waitForCall(2);
-    expect(queuedCall.request.handoff?.input.fromEntryId).toBe(queued.messageId);
+    expect(queuedCall.request.handoff?.input?.fromEntryId).toBe(queued.messageId);
     queuedCall.finish({ reason: "stop", text: "queued answer" });
     await queued.done;
     await new Promise((resolve) => setTimeout(resolve, 0));

@@ -5,7 +5,7 @@
     "": {
       "name": "@windline/agent",
       "dependencies": {
-        "@windline/sdk": "^0.1.0",
+        "@windline/sdk": "file:../core/packages/sdk",
         "re2-wasm": "^1.0.2",
       },
       "devDependencies": {
@@ -22,7 +22,7 @@
 
     "@windline/core": ["@windline/core@link:../core", { "bin": { "windline": "./bin/windline.ts" } }],
 
-    "@windline/sdk": ["@windline/sdk@0.1.0", "", {}, "sha512-6sIlJuLAh7AC5FGumIn6Yw7eTCRX3yPbNHMYmS5u20nRYcJ27ZD8hV+R/kcgUz87h/HXqaSPA4qZteCPYX/o1Q=="],
+    "@windline/sdk": ["@windline/sdk@file:../core/packages/sdk", {}],
 
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
 

@@ -81,7 +81,7 @@ test("keeps later queued messages out of the current handoff and puts the prior 
 
     const secondCall = await controlled.waitForCall(1);
     const handoff = handoffOf(secondCall.request);
-    expect(handoff.input.fromEntryId).toBe(second.messageId);
+    expect(handoff.input?.fromEntryId).toBe(second.messageId);
     if (!handoff.previous) throw new Error("Expected the preceding inference turn.");
     expect(handoff.entries.map((entry) => entry.id)).toEqual([
       first.messageId, handoff.previous.lastEntryId, second.messageId,
@@ -189,7 +189,7 @@ test("starts the handoff at a stored compaction summary", async () => {
     agent.store.insertMessage({
       id: compactionId, sessionId: session.id, role: "assistant", kind: "compaction",
       caller: "plugin:windline-agent", ownerUserId: session.ownerUserId,
-      parts: [{ type: "compaction", compactionId, coversThroughMessageId: covered.id, summary: "Earlier summary" }],
+      parts: [{ type: "compaction", compactionId, owner: "plugin", ownerPluginId: "windline-agent", coversThroughMessageId: covered.id, summary: "Earlier summary" }],
     });
 
     const next = await send(scope, session.id, [{ type: "text", text: "next input" }]);
@@ -201,6 +201,100 @@ test("starts the handoff at a stored compaction summary", async () => {
     nextCall.finish({ reason: "stop", text: "answer" });
     await next.done;
   }, { [model.provider]: controlled.provider });
+});
+
+test("assembles handoffs by compaction owner and provider, including opaque multi-compaction chains", async () => {
+  const received: Record<string, unknown[]> = { a: [], b: [] };
+  const providerA = inference(async (_call, request) => {
+    if (request.handoff) received.a.push(request.handoff);
+    return { reason: "stop", text: "answer" };
+  });
+  const providerB = inference(async (_call, request) => {
+    if (request.handoff) received.b.push(request.handoff);
+    return { reason: "stop", text: "answer" };
+  });
+  const targetB = { provider: "alternate-inference", model: "alternate-model" };
+  await withAgent(async ({ agent, scope }) => {
+    const cases = [
+      { name: "same opaque harness", owner: "harness" as const, provider: model.provider, summary: null, target: model, chain: false },
+      { name: "readable foreign harness", owner: "harness" as const, provider: model.provider, summary: "Foreign summary", target: targetB, chain: false },
+      { name: "plugin compaction", owner: "plugin" as const, provider: undefined, summary: "Plugin summary", target: targetB, chain: false },
+      { name: "opaque harness on readable chain", owner: "harness" as const, provider: model.provider, summary: null, target: targetB, chain: true },
+    ];
+    for (const [index, scenario] of cases.entries()) {
+      const { session } = await createSession(scope);
+      const first = await send(scope, session.id, [{ type: "text", text: `source ${scenario.name}` }]);
+      await first.done;
+      const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+      const firstAnswer = messages.at(-1)!;
+      if (scenario.chain) {
+        const readableId = `readable-${index}`;
+        agent.store.insertMessage({
+          id: readableId, sessionId: session.id, role: "assistant", kind: "compaction", caller: "plugin:windline-agent",
+          ownerUserId: session.ownerUserId,
+          parts: [{ type: "compaction", compactionId: readableId, owner: "plugin", ownerPluginId: "windline-agent",
+            coversThroughMessageId: first.messageId, summary: "Earlier readable summary" }],
+        });
+      }
+      const compactionId = `marker-${index}`;
+      agent.store.insertMessage({
+        id: compactionId, sessionId: session.id, role: "assistant", kind: "compaction", caller: "plugin:windline-agent",
+        ownerUserId: session.ownerUserId,
+        parts: [{ type: "compaction", compactionId, owner: scenario.owner, ...(scenario.provider ? { provider: scenario.provider } : {}),
+          coversThroughMessageId: scenario.chain ? firstAnswer.id : first.messageId,
+          summary: scenario.summary }],
+      });
+      if (scenario.target.provider !== model.provider) await scope.setSessionModel(surface, session.id, scenario.target, ownerProof);
+      const next = await send(scope, session.id, [{ type: "text", text: `next ${scenario.name}` }]);
+      await next.done;
+      const handoff = (scenario.target.provider === model.provider ? received.a : received.b).at(-1) as {
+        entries: { id: string; kind: string; parts: unknown[] }[];
+      };
+      const leading = handoff.entries[0];
+      if (scenario.chain) {
+        expect(leading).toMatchObject({ id: `readable-${index}`, kind: "compaction", parts: [{ summary: "Earlier readable summary" }] });
+        expect(handoff.entries.some(({ id }) => id === compactionId)).toBe(false);
+      } else {
+        expect(leading).toMatchObject({ id: compactionId, kind: "compaction", parts: [{ summary: scenario.summary }] });
+      }
+      expect(handoff.entries.at(-1)?.id).toBe(next.messageId);
+    }
+  }, { [model.provider]: providerA, [targetB.provider]: providerB });
+});
+
+test("forks omit opaque harness markers while retaining the canonical transcript", async () => {
+  let received: { id: string; kind: string; parts: unknown[] }[] = [];
+  const provider = inference(async (_call, request) => {
+    if (request.handoff) received = request.handoff.entries.map(({ id, kind, parts }) => ({ id, kind, parts }));
+    return { reason: "stop", text: "answer" };
+  });
+  await withAgent(async ({ agent, scope }) => {
+    const { session } = await createSession(scope);
+    const first = await send(scope, session.id, [{ type: "text", text: "canonical input" }]);
+    await first.done;
+    const markerId = "opaque-harness-marker";
+    agent.store.insertMessage({
+      id: markerId,
+      sessionId: session.id,
+      role: "assistant",
+      kind: "compaction",
+      caller: "plugin:windline-agent",
+      ownerUserId: session.ownerUserId,
+      parts: [{ type: "compaction", compactionId: markerId, owner: "harness", provider: model.provider,
+        summary: null, coversThroughMessageId: first.messageId }],
+    });
+    const fork = await scope.forkSession(surface, session.id, ownerProof);
+    expect((await scope.getSessionMessages(surface, fork.id, ownerProof)).some(({ id }) => id === markerId)).toBe(false);
+    const next = await send(scope, fork.id, [{ type: "text", text: "fork input" }]);
+    await next.done;
+    expect(received.map(({ parts }) => parts)).toMatchObject([
+      [{ type: "text", text: "canonical input" }],
+      [{ type: "text", text: "answer" }],
+      [{ type: "text", text: "fork input" }],
+    ]);
+    expect(received.some(({ id }) => id === markerId)).toBe(false);
+    expect(received).toHaveLength(3);
+  }, { [model.provider]: provider });
 });
 
 test("forks a fresh session with the original inference provenance intact", async () => {

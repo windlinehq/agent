@@ -150,10 +150,13 @@ const schema = `
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     run_id TEXT,
+    owner TEXT NOT NULL DEFAULT 'plugin' CHECK (owner IN ('plugin', 'harness')),
+    provider TEXT,
+    owner_plugin_id TEXT,
     covers_through_seq INTEGER NOT NULL,
     covers_through_message_id TEXT NOT NULL,
     trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'overflow', 'manual', 'provider')),
-    summary TEXT NOT NULL,
+    summary TEXT,
     tokens_before INTEGER,
     tokens_after INTEGER,
     created_at TEXT NOT NULL
@@ -234,11 +237,68 @@ export class AgentStore {
     const db = new Database(join(dataDir, "agent.sqlite"), { create: true });
     try {
       db.exec(schema);
+      AgentStore.migrateCompactions(db);
     } catch (error) {
       db.close();
       throw error;
     }
     return new AgentStore(dataDir, db);
+  }
+
+  private static migrateCompactions(db: Database): void {
+    const columns = db.query("PRAGMA table_info(compactions)").all() as { name: string; notnull: number }[];
+    const names = new Set(columns.map((column) => column.name));
+    const summary = columns.find((column) => column.name === "summary");
+    const schemaCurrent = names.has("owner") && names.has("provider") && names.has("owner_plugin_id") && summary?.notnull === 0;
+
+    const migrate = db.transaction(() => {
+      if (!schemaCurrent) {
+      db.exec("DROP INDEX IF EXISTS compactions_dedupe");
+      db.exec(`
+      CREATE TABLE compactions_migrating (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        run_id TEXT,
+        owner TEXT NOT NULL DEFAULT 'plugin' CHECK (owner IN ('plugin', 'harness')),
+        provider TEXT,
+        owner_plugin_id TEXT,
+        covers_through_seq INTEGER NOT NULL,
+        covers_through_message_id TEXT NOT NULL,
+        trigger TEXT NOT NULL CHECK (trigger IN ('auto', 'overflow', 'manual', 'provider')),
+        summary TEXT,
+        tokens_before INTEGER,
+        tokens_after INTEGER,
+        created_at TEXT NOT NULL
+      );
+      `);
+      const owner = names.has("owner") ? "owner" : "'plugin'";
+      const provider = names.has("provider") ? "provider" : "NULL";
+      const ownerPluginId = names.has("owner_plugin_id") ? "owner_plugin_id" : "NULL";
+      db.exec(`INSERT INTO compactions_migrating (
+      id, session_id, run_id, owner, provider, owner_plugin_id, covers_through_seq,
+      covers_through_message_id, trigger, summary, tokens_before, tokens_after, created_at
+    ) SELECT id, session_id, run_id, ${owner}, ${provider}, ${ownerPluginId}, covers_through_seq,
+      covers_through_message_id, trigger, summary, tokens_before, tokens_after, created_at FROM compactions`);
+      db.exec("DROP TABLE compactions");
+      db.exec("ALTER TABLE compactions_migrating RENAME TO compactions");
+      db.exec("CREATE UNIQUE INDEX compactions_dedupe ON compactions(session_id, run_id, covers_through_message_id)");
+      }
+      const rows = db.query("SELECT id, parts_json FROM messages WHERE kind = 'compaction'").all() as Array<{ id: string; parts_json: string }>;
+      for (const row of rows) {
+        let parts: unknown;
+        try { parts = JSON.parse(row.parts_json); } catch { continue; }
+        if (!Array.isArray(parts)) continue;
+        let changed = false;
+        const normalized = parts.map((part) => {
+          if (!part || typeof part !== "object" || (part as { type?: unknown }).type !== "compaction" ||
+              (part as { owner?: unknown }).owner !== undefined) return part;
+          changed = true;
+          return { ...part, owner: "plugin" };
+        });
+        if (changed) db.query("UPDATE messages SET parts_json = ? WHERE id = ?").run(JSON.stringify(normalized), row.id);
+      }
+    });
+    migrate();
   }
 
   close(): void {
@@ -610,6 +670,9 @@ export class AgentStore {
   }
 
   private messageFromRow(row: MessageRow): Message {
+    const parts = (JSON.parse(row.parts_json) as MessagePart[]).map((part) =>
+      part.type === "compaction" ? { ...part, owner: part.owner ?? "plugin" } : part,
+    );
     return {
       id: row.id,
       sessionId: row.session_id,
@@ -621,7 +684,7 @@ export class AgentStore {
       ownerUserId: row.owner_user_id,
       ...(row.trigger_owner_user_id === null ? {} : { triggerOwnerUserId: row.trigger_owner_user_id }),
       ...(row.run_id === null ? {} : { runId: row.run_id }),
-      parts: JSON.parse(row.parts_json) as MessagePart[],
+      parts,
       ...(row.aborted ? { aborted: true } : {}),
       createdAt: row.created_at,
     };

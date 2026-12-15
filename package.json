@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@windline/sdk": "^0.1.0",
+    "@windline/sdk": "file:../core/packages/sdk",
     "re2-wasm": "^1.0.2"
   },
   "devDependencies": {

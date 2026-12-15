@@ -89,6 +89,7 @@ const eventSchemas = {
           { type: "object", properties: { type: { const: "tool_call_started" }, callId: { type: "string" }, toolProvider: { type: "string" }, toolName: { type: "string" }, mediation: { enum: ["windline", "native"] } }, required: ["type", "callId", "toolName", "mediation"], additionalProperties: false },
           { type: "object", properties: { type: { const: "tool_call_finished" }, callId: { type: "string" }, toolProvider: { type: "string" }, toolName: { type: "string" }, mediation: { enum: ["windline", "native"] }, isError: { type: "boolean" }, errorCode: { type: "string" }, cancelled: { type: "boolean" } }, required: ["type", "callId", "toolName", "mediation", "isError"], additionalProperties: false },
           { type: "object", properties: { type: { const: "usage" }, usage: { $ref: "#/$defs/usage" } }, required: ["type", "usage"], additionalProperties: false },
+          { type: "object", properties: { type: { const: "compaction" }, compactionId: { type: "string" }, owner: { const: "harness" }, provider: { type: "string" }, trigger: { const: "provider" } }, required: ["type", "compactionId", "owner", "provider", "trigger"], additionalProperties: false },
         ],
       },
     },
@@ -146,10 +147,15 @@ const eventSchemas = {
     properties: {
       sessionId: { type: "string" }, compactionId: { type: "string" },
       trigger: { enum: ["auto", "overflow", "manual", "provider"] }, messageCount: { type: "integer", minimum: 0 },
-      model: modelRefSchema, ownerUserId: { type: "string" }, caller: { type: "string" },
+      model: modelRefSchema, owner: { enum: ["plugin", "harness"] }, provider: { type: "string" },
+      ownerPluginId: { type: "string" }, ownerUserId: { type: "string" }, caller: { type: "string" },
     },
-    required: ["sessionId", "compactionId", "trigger", "messageCount", "ownerUserId", "caller"],
+    required: ["sessionId", "compactionId", "trigger", "messageCount", "owner", "ownerUserId", "caller"],
     additionalProperties: false,
+    allOf: [{
+      if: { properties: { owner: { const: "harness" } }, required: ["owner"] },
+      then: { required: ["provider"] },
+    }],
   },
   "agent@1:RunEnded": {
     type: "object",
