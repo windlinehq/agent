@@ -1,0 +1,303 @@
+import { expect, test } from "bun:test";
+import type { ModelInfo, SettingValue, SettingsItem, SettingsSnapshot } from "@windline/sdk";
+import { controlledInference, createSession, inference, model, ownerProof, send, surface, withAgent } from "./fixture";
+
+function findInput(snapshot: SettingsSnapshot, id: string): Extract<SettingsItem, { kind: "input" }> {
+  const visit = (items: SettingsItem[]): Extract<SettingsItem, { kind: "input" }> | undefined => {
+    for (const item of items) {
+      if (item.kind === "input" && item.id === id) return item;
+      if (item.kind === "group") {
+        const nested = visit(item.items);
+        if (nested) return nested;
+      }
+    }
+    return undefined;
+  };
+  const item = visit(snapshot.items);
+  if (!item) throw new Error(`Missing settings input ${id}.`);
+  return item;
+}
+
+function userSettingsGrants(): string[] {
+  return [
+    "agent.projects.read",
+    "agent.projects.write",
+    "agent.sessions.create",
+    "agent.sessions.*",
+    "inference.run",
+    "settings.providers.windline-agent.read",
+    "settings.providers.windline-agent.write",
+  ];
+}
+
+const settingsOnlyGrants = [
+  "settings.providers.windline-agent.read",
+  "settings.providers.windline-agent.write",
+];
+
+const principalGrants = {
+  "plugin:windline-agent": [
+    "agent.sessions.create",
+    "inference.models.read",
+    "inference.run",
+    "inference.providers.test-inference.run",
+  ],
+};
+
+const initialModel = {
+  provider: model.provider,
+  id: model.model,
+  label: "Startup model",
+  supportsTools: true,
+} satisfies ModelInfo;
+const alternateModel = {
+  ...initialModel,
+  id: "alternate-model",
+  label: "Alternate model",
+} satisfies ModelInfo;
+
+function settingsInference(requests: unknown[]) {
+  const provider = inference(async (_call, request) => {
+    requests.push(request);
+    return { reason: "stop", text: "done" };
+  });
+  return {
+    ...provider,
+    async listModels() { return [initialModel, alternateModel]; },
+  };
+}
+
+test("saves the default model and clear falls back to startup config", async () => {
+  const requests: unknown[] = [];
+  await withAgent(async ({ agent, scope, reopenAgent }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const initial = findInput(opened.snapshot, "defaultModel");
+    expect(initial.mode).toBe("configured");
+    expect(initial.default).toEqual({ provider: model.provider, model: model.model } as SettingValue);
+    const providerField = initial.type === "object" ? initial.fields.find(({ id }) => id === "provider") : undefined;
+    const modelField = initial.type === "object" ? initial.fields.find(({ id }) => id === "model") : undefined;
+    expect(providerField?.type === "select" && providerField.options.map(({ value }) => value)).toContain(model.provider);
+    expect(modelField?.type === "select" && modelField.options.map(({ value }) => value)).toContain(alternateModel.id);
+
+    const changed = await settings.change(surface, {
+      sessionId: opened.snapshot.sessionId,
+      revision: opened.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "defaultModel",
+      mode: "configured",
+      op: "set",
+      value: { provider: model.provider, model: alternateModel.id },
+    });
+    expect(changed.ok).toBe(true);
+    if (!changed.ok) return;
+    expect(changed.snapshot.dirty).toEqual(["defaultModel"]);
+    const saved = await settings.save(surface, {
+      sessionId: changed.snapshot.sessionId,
+      revision: changed.snapshot.revision,
+      delegation: ownerProof.delegation,
+    });
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+
+    const { session } = await createSession(scope, { selectedModel: null });
+    const run = await send(scope, session.id, [{ type: "text", text: "use the saved model" }]);
+    await run.done;
+    expect((requests[0] as { model: string }).model).toBe(alternateModel.id);
+
+    const restarted = await reopenAgent();
+    const restartedSettings = restarted.settingsScope();
+    const persisted = await restartedSettings.open(surface, ownerProof);
+    expect(persisted.ok).toBe(true);
+    if (!persisted.ok) return;
+    expect(findInput(persisted.snapshot, "defaultModel").value).toEqual({ provider: model.provider, model: alternateModel.id });
+
+    const cleared = await restartedSettings.change(surface, {
+      sessionId: persisted.snapshot.sessionId,
+      revision: persisted.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "defaultModel",
+      mode: "configured",
+      op: "clear",
+    });
+    expect(cleared.ok).toBe(true);
+    if (!cleared.ok) return;
+    const reset = await restartedSettings.save(surface, {
+      sessionId: cleared.snapshot.sessionId,
+      revision: cleared.snapshot.revision,
+      delegation: ownerProof.delegation,
+    });
+    expect(reset.ok).toBe(true);
+    const next = await send(restarted.scope(), session.id, [{ type: "text", text: "use startup fallback" }]);
+    await next.done;
+    expect((requests[1] as { model: string }).model).toBe(model.model);
+    await restartedSettings.close(surface, { sessionId: persisted.snapshot.sessionId, delegation: ownerProof.delegation });
+  }, { [model.provider]: settingsInference(requests) }, {
+    config: { defaultModel: { provider: model.provider, model: model.model } },
+    userGrants: { "owner-user": userSettingsGrants() },
+    principalGrants,
+  });
+});
+
+test("lets users choose a model provider first and blocks saving until a model is selected", async () => {
+  const otherProvider = "other-inference";
+  await withAgent(async ({ agent }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    const providerOnly = await settings.change(surface, {
+      sessionId: opened.snapshot.sessionId,
+      revision: opened.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "defaultModel",
+      mode: "configured",
+      op: "set",
+      value: { provider: otherProvider },
+    });
+    expect(providerOnly.ok).toBe(true);
+    if (!providerOnly.ok) return;
+    expect(findInput(providerOnly.snapshot, "defaultModel").value).toEqual({ provider: otherProvider });
+    expect(providerOnly.snapshot.issues).toContainEqual(expect.objectContaining({
+      inputId: "defaultModel",
+      message: "Choose a provider and model.",
+    }));
+    const modelField = findInput(providerOnly.snapshot, "defaultModel");
+    const modelOptions = modelField.type === "object" ? modelField.fields.find(({ id }) => id === "model") : undefined;
+    expect(modelOptions?.type === "select" && modelOptions.options.map(({ value }) => value)).toContain(alternateModel.id);
+
+    const blocked = await settings.save(surface, {
+      sessionId: providerOnly.snapshot.sessionId,
+      revision: providerOnly.snapshot.revision,
+      delegation: ownerProof.delegation,
+    });
+    expect(blocked).toMatchObject({ ok: false, code: "INVALID" });
+    if (!blocked.ok && "snapshot" in blocked) expect(blocked.snapshot.issues).toContainEqual(expect.objectContaining({
+      inputId: "defaultModel",
+      message: "Choose a provider and model.",
+    }));
+
+    const completed = await settings.change(surface, {
+      sessionId: providerOnly.snapshot.sessionId,
+      revision: providerOnly.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "defaultModel",
+      mode: "configured",
+      op: "set",
+      value: { provider: otherProvider, model: alternateModel.id },
+    });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) return;
+    const saved = await settings.save(surface, {
+      sessionId: completed.snapshot.sessionId,
+      revision: completed.snapshot.revision,
+      delegation: ownerProof.delegation,
+    });
+    expect(saved.ok).toBe(true);
+    await settings.close(surface, { sessionId: opened.snapshot.sessionId, delegation: ownerProof.delegation });
+  }, {
+    [model.provider]: settingsInference([]),
+    [otherProvider]: settingsInference([]),
+  }, {
+    config: { defaultModel: { provider: model.provider, model: model.model } },
+    userGrants: { "owner-user": userSettingsGrants() },
+    principalGrants: {
+      ...principalGrants,
+      "plugin:windline-agent": [...principalGrants["plugin:windline-agent"], `inference.providers.${otherProvider}.run`],
+    },
+  });
+});
+
+test("live settings affect delivery and interaction timeout immediately", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ agent, scope }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const { session } = await createSession(scope);
+    const first = await send(scope, session.id, [{ type: "text", text: "first" }]);
+    await controlled.waitForCall(0);
+
+    const changed = await settings.change(surface, {
+      sessionId: opened.snapshot.sessionId,
+      revision: opened.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "queueMode",
+      mode: "live",
+      op: "set",
+      value: "interrupt",
+    });
+    expect(changed.ok).toBe(true);
+    if (!changed.ok) return;
+    expect(findInput(changed.snapshot, "queueMode").value).toBe("interrupt");
+
+    const interrupting = await send(scope, session.id, [{ type: "text", text: "interrupt" }]);
+    expect((await first.done).outcome).toBe("cancelled");
+    (await controlled.waitForCall(1)).finish({ reason: "stop", text: "done" });
+    await interrupting.done;
+
+    const timeout = await settings.change(surface, {
+      sessionId: changed.snapshot.sessionId,
+      revision: changed.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "interactionTimeoutMs",
+      mode: "live",
+      op: "set",
+      value: 10,
+    });
+    expect(timeout.ok).toBe(true);
+    const interaction = await scope.requestInteraction(surface, {
+      sessionId: session.id,
+      kind: "approval",
+      prompt: "Confirm?",
+    });
+    expect(interaction.status).toBe("timed_out");
+
+    if (timeout.ok) {
+      const threshold = await settings.change(surface, {
+        sessionId: timeout.snapshot.sessionId,
+        revision: timeout.snapshot.revision,
+        delegation: ownerProof.delegation,
+        inputId: "compactionThreshold",
+        mode: "live",
+        op: "set",
+        value: 0.65,
+      });
+      expect(threshold.ok).toBe(true);
+      if (threshold.ok) expect(findInput(threshold.snapshot, "compactionThreshold").value).toBe(0.65);
+    }
+    await settings.close(surface, { sessionId: opened.snapshot.sessionId, delegation: ownerProof.delegation });
+  }, { [model.provider]: controlled.provider }, {
+    userGrants: { "owner-user": userSettingsGrants() },
+    principalGrants,
+  });
+});
+
+test("default model selection stays disabled without Agent inference permissions", async () => {
+  await withAgent(async ({ agent }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    if (!opened.ok) console.error("settings-only access result", opened);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    expect(findInput(opened.snapshot, "defaultModel").disabled).toBe(true);
+    const rejected = await settings.change(surface, {
+      sessionId: opened.snapshot.sessionId,
+      revision: opened.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "defaultModel",
+      mode: "configured",
+      op: "set",
+      value: { provider: model.provider, model: alternateModel.id },
+    });
+    expect(rejected).toMatchObject({ ok: false, code: "DISABLED" });
+    await settings.close(surface, { sessionId: opened.snapshot.sessionId, delegation: ownerProof.delegation });
+  }, { [model.provider]: settingsInference([]) }, {
+    config: { defaultModel: { provider: model.provider, model: model.model } },
+    userGrants: { "owner-user": settingsOnlyGrants },
+  });
+});

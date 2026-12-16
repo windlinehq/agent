@@ -2,8 +2,12 @@
   "name": "windline-agent",
   "shortname": "agent",
   "entry": "src/index.ts",
-  "provides": ["agent@1"],
+  "provides": ["agent@1", "settings@1"],
   "want": ["inference@1", "tools@1", "context@1"],
+  "permissions": [
+    "settings.providers.windline-agent.read",
+    "settings.providers.windline-agent.write"
+  ],
   "hooks": [
     "core:PluginKIA",
     "core:PluginMIA",

@@ -83,6 +83,7 @@ import type {
 } from "@windline/sdk";
 import type { PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment } from "./store.js";
+import { AgentSettings } from "./settings.js";
 
 type QueueRow = {
   id: string;
@@ -179,7 +180,6 @@ type InteractionGate = {
   cancel: () => void;
 };
 
-const defaultInteractionTimeoutMs = 5 * 60 * 1_000;
 const maxInteractionTimeoutMs = 10 * 60 * 1_000;
 const maxToolTimeoutMs = 10 * 60 * 1_000;
 const maxInteractionTombstones = 1_000;
@@ -316,6 +316,7 @@ function resolveConfiguredModel(value: unknown): ModelRef | undefined {
 
 export class WindlineAgent {
   readonly store: AgentStore;
+  private readonly runtimeSettings: AgentSettings;
   private readonly context: PluginContext;
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
   private readonly workers = new Map<string, Promise<void>>();
@@ -338,14 +339,16 @@ export class WindlineAgent {
   private closing = false;
   private closePromise: Promise<void> | undefined;
 
-  private constructor(context: PluginContext, store: AgentStore) {
+  private constructor(context: PluginContext, store: AgentStore, runtimeSettings: AgentSettings) {
     this.context = context;
     this.store = store;
+    this.runtimeSettings = runtimeSettings;
   }
 
   static async open(context: PluginContext): Promise<WindlineAgent> {
     const store = await AgentStore.open(context.dataDir);
-    const agent = new WindlineAgent(context, store);
+    const runtimeSettings = await AgentSettings.open(context);
+    const agent = new WindlineAgent(context, store, runtimeSettings);
     agent.clearStaleQueue();
     await agent.handleTransformRulesChanged().catch(() => {});
     return agent;
@@ -373,6 +376,7 @@ export class WindlineAgent {
     this.closePromise = (async () => {
       await Promise.allSettled([...this.workers.values(), ...this.manualCompactions.values()]);
       this.callbacks.clear();
+      this.runtimeSettings.dispose();
       this.store.close();
     })();
     return this.closePromise;
@@ -475,6 +479,10 @@ export class WindlineAgent {
     };
   }
 
+  settingsScope() {
+    return this.runtimeSettings.scope();
+  }
+
   private notAvailable(method: string): never {
     throw new Error(`${method} is not available in this version.`);
   }
@@ -497,14 +505,11 @@ export class WindlineAgent {
   }
 
   private configuredQueueMode(): "queue" | "interrupt" {
-    return this.context.config.queueMode === "interrupt" ? "interrupt" : "queue";
+    return this.runtimeSettings.current().queueMode;
   }
 
   private configuredInteractionTimeoutMs(): number {
-    const value = this.context.config.interactionTimeoutMs;
-    return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= maxInteractionTimeoutMs
-      ? value
-      : defaultInteractionTimeoutMs;
+    return this.runtimeSettings.current().interactionTimeoutMs;
   }
 
   private configuredSummarizerModel(): ModelRef | undefined {
@@ -1826,7 +1831,7 @@ export class WindlineAgent {
   }
 
   private resolveSessionModel(session: Session, project?: Project): ModelRef | undefined {
-    return session.model ?? project?.defaultModel ?? resolveConfiguredModel(this.context.config.defaultModel);
+    return session.model ?? project?.defaultModel ?? this.runtimeSettings.current().defaultModel;
   }
 
   private compactSession(call: CallInfo, sessionId: string, opts: CompactSessionOptions): Promise<CompactSessionResult> {
@@ -1904,10 +1909,7 @@ export class WindlineAgent {
     }
     const contextWindow = built.modelInfo?.contextWindow;
     if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow < 1) return false;
-    const configuredThreshold = this.context.config.compactionThreshold;
-    const threshold = typeof configuredThreshold === "number" && configuredThreshold > 0 && configuredThreshold <= 1
-      ? configuredThreshold
-      : 0.8;
+    const threshold = this.runtimeSettings.current().compactionThreshold;
     let shouldCompact = built.historyTokens + built.systemPromptTokens + built.toolSchemaTokens + built.attachmentTokens
       >= contextWindow * threshold;
     let targetHistoryTokens: number | undefined;
@@ -2093,7 +2095,7 @@ export class WindlineAgent {
       return capabilities;
     };
     let nativeInitiallyEligible = false;
-    const sessionModel = input.session.model ?? input.project?.defaultModel ?? resolveConfiguredModel(this.context.config.defaultModel);
+    const sessionModel = input.session.model ?? input.project?.defaultModel ?? this.runtimeSettings.current().defaultModel;
     const eligibleNativeModel = sessionModel?.provider === input.model.provider ? sessionModel : undefined;
     if (eligibleNativeModel && !this.quarantinedProviders.has(eligibleNativeModel.provider) &&
         await this.providerAvailable("inference@1", eligibleNativeModel.provider)) {
@@ -2137,7 +2139,7 @@ export class WindlineAgent {
       validateModel(selectedModel);
       if (this.compactionControllers.has(input.session.id)) this.compactionProviders.set(input.session.id, selectedModel.provider);
       let native: { report: CompactionReport; covered: HandoffMessageRow } | undefined;
-      const selectedSessionModel = input.session.model ?? input.project?.defaultModel ?? resolveConfiguredModel(this.context.config.defaultModel);
+      const selectedSessionModel = input.session.model ?? input.project?.defaultModel ?? this.runtimeSettings.current().defaultModel;
       if (selectedSessionModel?.provider === selectedModel.provider && !this.quarantinedProviders.has(selectedModel.provider)) {
         try {
           const capabilities = await getCapabilities(selectedModel.provider);
@@ -2749,6 +2751,7 @@ export class WindlineAgent {
       : eventName === "core:PluginUnloaded"
         ? "TOOL_PROVIDER_UNLOADED"
         : "TOOL_PROVIDER_KIA";
+    if (affectsInference) void this.runtimeSettings.changed().catch(() => {});
     if (eventName === "core:PluginUnloaded") this.quarantinedProviders.delete(event.plugin);
     else if (affectsInference || affectsTools || affectsContext) this.quarantinedProviders.add(event.plugin);
     if (affectsInference || affectsTools) {

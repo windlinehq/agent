@@ -307,6 +307,7 @@ export async function withAgent(
   exercise: (fixture: {
     agent: WindlineAgent;
     scope: AgentScopeProvider;
+    reopenAgent: () => Promise<WindlineAgent>;
     dataDir: string;
     reopen: () => Promise<AgentScopeProvider>;
   }) => Promise<void>,
@@ -330,15 +331,18 @@ export async function withAgent(
   });
   try {
     agent = await WindlineAgent.open(input);
+    const reopenAgent = async (): Promise<WindlineAgent> => {
+      await agent?.close();
+      agent = await WindlineAgent.open(input);
+      return agent;
+    };
     await exercise({
       agent,
       scope: agent.scope(),
+      reopenAgent,
       dataDir,
       async reopen() {
-        await agent?.close();
-        agent = undefined;
-        agent = await WindlineAgent.open(input);
-        return agent.scope();
+        return (await reopenAgent()).scope();
       },
     });
   } finally {

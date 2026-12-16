@@ -79,6 +79,14 @@ Claude Code and OpenCode ask before each enabled built-in call. OpenCode discove
 
 Surfaces receive `agent@1:AgentInteraction` after `PreAgentInteraction` admits the prompt. Reply with `respondToInteraction` using the interaction ID, session ID, run ID, operation reference, delegation proof and an explicit `approved` boolean. The session owner or a user with session write access can respond. The default timeout is five minutes, configurable with `interactionTimeoutMs`.
 
+## Runtime settings
+
+The plugin also provides `settings@1`. A client can open `windline-agent` settings with a delegated call. The calling user needs `settings.providers.windline-agent.read` to view settings and `settings.providers.windline-agent.write` to change or save them. The plugin manifest declares the provider, but Core permissions still need to grant access to the calling user.
+
+The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout and the automatic compaction threshold. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
+
+Saved settings persist across Agent restarts in the plugin's private data directory. The values in `[windline-agent]` in `config.toml` seed the settings and remain the fallback when an override is cleared. Saving the default model applies it to later turns without a session or project model; live controls apply to later operations as soon as they are changed. Settings do not write to `config.toml`.
+
 ## Commands
 
 ```text

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { copyFile, cp, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { startCore } from "@windline/core";
 import { discardTemporaryDirectory } from "./cleanup";
 
@@ -10,9 +11,11 @@ async function installAgent(home: string): Promise<void> {
   await mkdir(pluginDir, { recursive: true });
   await copyFile(new URL("../windline.json", import.meta.url), join(pluginDir, "windline.json"));
   await cp(new URL("../src/", import.meta.url), join(pluginDir, "src"), { recursive: true });
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+  await symlink(join(repoRoot, "node_modules"), join(pluginDir, "node_modules"), "dir");
 }
 
-test("loads windline-agent and registers agent@1", async () => {
+test("loads windline-agent and registers its scopes", async () => {
   const home = await mkdtemp(join(tmpdir(), "windline-agent-"));
   try {
     await installAgent(home);
@@ -22,6 +25,7 @@ test("loads windline-agent and registers agent@1", async () => {
       expect(core.rejected).toEqual([]);
       expect(core.plugins.map(({ manifest }) => manifest.name)).toEqual(["windline-agent"]);
       expect(core.providers("agent@1")).toEqual(["windline-agent"]);
+      expect(core.providers("settings@1")).toEqual(["windline-agent"]);
     } finally {
       await core.stop();
     }
