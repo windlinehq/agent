@@ -47,10 +47,10 @@ const permissionScope = [
   "agent.sessions.*",
 ] as const;
 
-let interactionHandler: ((event: AgentInteractionEvent) => Promise<void>) | undefined;
+let interactionHandler: ((event: AgentInteractionEvent, signal: AbortSignal) => Promise<void>) | undefined;
 
-export async function handleAgentInteraction(event: AgentInteractionEvent): Promise<void> {
-  await interactionHandler?.(event);
+export async function handleAgentInteraction(event: AgentInteractionEvent, signal: AbortSignal): Promise<void> {
+  await interactionHandler?.(event, signal);
 }
 
 class UsageError extends Error {}
@@ -137,16 +137,25 @@ function rejectFinished(finish: RunFinish): void {
 class InputLines {
   private reader?: ReadlineInterface;
   private iterator?: AsyncIterator<string>;
+  private pending?: Promise<IteratorResult<string>>;
   private ended = false;
 
-  async next(prompt?: string): Promise<string | undefined> {
-    if (this.ended) return undefined;
+  async next(prompt?: string, signal?: AbortSignal): Promise<string | undefined> {
+    if (this.ended || signal?.aborted) return undefined;
     if (prompt) process.stderr.write(prompt);
     if (!this.iterator) {
       this.reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
       this.iterator = this.reader[Symbol.asyncIterator]();
     }
-    const next = await this.iterator.next();
+    // Readline cannot cancel an individual read. Reuse it when a prompt expires.
+    this.pending ??= this.iterator.next();
+    const cancelled = Promise.withResolvers<undefined>();
+    const abort = () => cancelled.resolve(undefined);
+    signal?.addEventListener("abort", abort, { once: true });
+    const next = await Promise.race([this.pending, cancelled.promise]);
+    signal?.removeEventListener("abort", abort);
+    if (!next) return undefined;
+    this.pending = undefined;
     if (next.done) {
       this.ended = true;
       return undefined;
@@ -162,20 +171,23 @@ class InputLines {
 
 function interactionPrompt(event: AgentInteractionEvent): string {
   const options = event.options?.map((option) => `  ${option.id}: ${option.label}${option.description ? ` - ${option.description}` : ""}`).join("\n");
-  return `${event.prompt}${options ? `\n${options}` : ""}`;
+  const text = `${event.prompt}${options ? `\n${options}` : ""}`;
+  return text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, (char) =>
+    `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 async function interactionResponse(
   event: AgentInteractionEvent,
   lines: InputLines,
   io: Io,
+  signal: AbortSignal,
 ): Promise<{ approved?: boolean; selectedOptionId?: string; text?: string }> {
   if (event.kind === "approval") {
-    const answer = await lines.next(`${interactionPrompt(event)}\nApprove? [y/N] `);
+    const answer = await lines.next(`${interactionPrompt(event)}\nApprove? [y/N] `, signal);
     return { approved: answer?.trim().toLowerCase() === "y" || answer?.trim().toLowerCase() === "yes" };
   }
   if (event.options?.length) {
-    const answer = await lines.next(`${interactionPrompt(event)}\nChoose an option id or label: `);
+    const answer = await lines.next(`${interactionPrompt(event)}\nChoose an option id or label: `, signal);
     if (answer === undefined) return { approved: false };
     const normalized = answer.trim().toLowerCase();
     const selected = event.options.find((option) => option.id.toLowerCase() === normalized || option.label.toLowerCase() === normalized);
@@ -185,7 +197,7 @@ async function interactionResponse(
     }
     return { selectedOptionId: selected.id };
   }
-  const answer = await lines.next(`${interactionPrompt(event)}\n> `);
+  const answer = await lines.next(`${interactionPrompt(event)}\n> `, signal);
   return answer === undefined ? { approved: false } : { text: answer };
 }
 
@@ -381,14 +393,21 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
     };
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
-    interactionHandler = async (event) => {
-      if (event.sessionId !== sessionId || !proof) return;
+    let prompts = Promise.resolve();
+    interactionHandler = (event, signal) => {
+      prompts = prompts.then(() => answerInteraction(event, signal)).catch(() => {});
+      return prompts;
+    };
+    async function answerInteraction(event: AgentInteractionEvent, signal: AbortSignal) {
+      if (finished || signal.aborted || event.sessionId !== sessionId || !proof) return;
+      if (event.runId && runId && event.runId !== runId) return;
       let answer: { approved?: boolean; selectedOptionId?: string; text?: string };
       if (options.declineInteractions) {
         io.err("Declined Agent interaction during piped session resume; stdin lines are reserved for follow-up messages.");
         answer = { approved: false };
       } else {
-        answer = await interactionResponse(event, reader, io);
+        answer = await interactionResponse(event, reader, io, signal);
+        if (signal.aborted || finished) return;
       }
       const response = await call<{ accepted: boolean }>("respondToInteraction", event.interactionId, {
         sessionId,
@@ -398,7 +417,7 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
         delegation: proof,
       });
       if (!response.accepted) io.err(`Agent interaction response was not accepted (${"reason" in response ? response.reason : "unknown reason"}).`);
-    };
+    }
     try {
       const result = await call<SendMessageResult>("sendMessage", {
         sessionId,

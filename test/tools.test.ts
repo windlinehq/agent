@@ -1,8 +1,46 @@
 import { expect, test } from "bun:test";
-import type { EventEnd, ToolInvocationRequest, ToolResult } from "@windline/sdk";
+import type { AgentInteractionEvent, EventEnd, ToolInvocationRequest, ToolResult } from "@windline/sdk";
 import { controlledInference, createSession, model, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
 
 const toolOutput: ToolResult = { content: [{ type: "text", text: "private tool output" }] };
+
+test("exposed provider tools require a fresh decision for each call before dispatch", async () => {
+  const controlled = controlledInference();
+  const prompts = [Promise.withResolvers<AgentInteractionEvent>(), Promise.withResolvers<AgentInteractionEvent>()];
+  const invoked: ToolInvocationRequest[] = [];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "look up" }]);
+    const call = await controlled.waitForCall(0);
+    const input = { query: "first", apiKey: "private-key" };
+    const results = prompts.map((_, index) =>
+      call.options.tools!.call(String(index), "lookup", input, call.options.signal!));
+    input.query = "changed after submission";
+    const [first, second] = await Promise.all(prompts.map(({ promise }) => promise));
+    expect(invoked).toHaveLength(0);
+    expect(first.prompt).toContain("catalog/lookup");
+    expect(first.prompt).toContain("first");
+    expect(JSON.stringify(first)).not.toContain("private-key");
+    for (const event of [second, first]) {
+      expect(await scope.respondToInteraction(surface, event.interactionId, {
+        sessionId: session.id, runId: turn.runId, operationRef: event.operationRef,
+        approved: event === second, ...ownerProof,
+      })).toEqual({ accepted: true });
+    }
+    expect(await results[0]).toMatchObject({ isError: true, errorCode: "TOOL_PERMISSION_DENIED" });
+    expect(await results[1]).toMatchObject(toolOutput);
+    expect(invoked).toMatchObject([{ callId: "1", input: { query: "first", apiKey: "private-key" } }]);
+    call.finish({ reason: "stop", text: "done" });
+    await turn.done;
+  }, { [model.provider]: controlled.provider }, {
+    tools: { catalog: toolProvider("catalog", async (_call, request) => { invoked.push(request); return toolOutput; }) },
+    afterEvent({ envelope }) {
+      if (envelope.event !== "AgentInteraction") return;
+      const event = envelope.data as AgentInteractionEvent;
+      prompts[Number(event.operationRef!.id)].resolve(event);
+    },
+  });
+});
 
 test("queues a tool behind inference, persists intent before invocation, and redacts tool events", async () => {
   const controlled = controlledInference();
@@ -71,6 +109,7 @@ test("queues a tool behind inference, persists intent before invocation, and red
     });
     expect(controlled.calls).toHaveLength(1);
   }, { [model.provider]: controlled.provider }, {
+    approveTools: true,
     tools,
     beforeEvent({ event, data }, options) {
       if (event === "ToolRun") {
@@ -102,6 +141,7 @@ test("fails missing and ambiguous tools, then routes a qualified name to its pro
     }
     expect(invoked).toEqual(["second"]);
   }, {}, {
+    approveTools: true,
     tools: {
       first: toolProvider("first", async () => { invoked.push("first"); return toolOutput; }),
       second: toolProvider("second", async () => { invoked.push("second"); return toolOutput; }),
@@ -174,6 +214,7 @@ test("keeps the timeout error when the agent aborts a running tool", async () =>
       toolResult: { isError: true, errorCode: "TOOL_TIMEOUT", cancelled: true },
     });
   }, {}, {
+    approveTools: true,
     tools: {
       catalog: toolProvider("catalog", async (_call, { signal }) => {
         if (!signal) throw new Error("Tool call needs an abort signal.");
@@ -205,6 +246,7 @@ test("interrupt delivery from sendMessage also calls the running tool's cancel m
     });
     expect(cancelCalls).toEqual([tool.callId]);
   }, { [model.provider]: controlled.provider }, {
+    approveTools: true,
     tools: {
       catalog: toolProvider("catalog", async (_call, request) => {
         invoked.resolve(request);

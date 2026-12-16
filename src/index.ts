@@ -253,7 +253,9 @@ export default {
     },
     "agent@1:AgentInteraction": {
       async end(end: EventEnd) {
-        await handleAgentInteraction(end.envelope.data as AgentInteractionEvent).catch(() => {});
+        const event = end.envelope.data as AgentInteractionEvent;
+        const signal = agent?.interactionDisplaySignal(event.interactionId);
+        if (signal) await handleAgentInteraction(event, signal).catch(() => {});
       },
     },
   },

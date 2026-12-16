@@ -476,6 +476,7 @@ test("routes qualified bridge tools and applies output transforms before returni
     nextCall.finish({ reason: "stop", text: "answer" });
     await next.done;
   }, { [model.provider]: controlled.provider }, {
+    approveTools: true,
     tools: {
       first: toolProvider("first", async () => { invoked.push("first"); return raw; }),
       second: toolProvider("second", async () => { invoked.push("second"); return raw; }),

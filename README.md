@@ -45,6 +45,40 @@ Replace `YOUR_PROVIDER` with the inference plugin name. A provider can require m
 
 Core currently supplies the root CLI user to plugin run commands. Agent sessions created from this CLI are therefore owned by that Core user. The plugin principal's own grants are still checked on delegated Agent calls and provider calls. The CLI does not accept a user id or token from arguments or environment variables.
 
+## Tool approvals
+
+Agent asks for a decision before each exposed `tools@1` call, including calls from a harness and `runToolInSession`. The prompt shows the provider, tool name and arguments. Agent checks the tool's required permission before asking and again before dispatch. Approval applies to that call only. A refusal or timeout returns `TOOL_PERMISSION_DENIED` to the caller.
+
+For native tools, Agent passes an approval callback to the harness on authorized runs. The harness controls which built-ins can be intercepted or disabled. Set `disabledTools` in the individual harness's configuration to exclude supported built-ins. Use `exposedTools` in `[windline-agent]` to select Windline provider tools.
+
+For example, merge the relevant sections into `$WINDLINE_HOME/config.toml`. Native tools require `inference.native_tools.use` for the effective user and Agent service user. The example enables native tools, including operations that some harnesses can run without asking.
+
+```toml
+[windline-agent]
+allowUnmediatedNativeTools = true
+
+[windline-claudecode]
+disabledTools = ["Bash", "ToolSearch"]
+allowBackgroundTasks = false
+showDiscoveredSkills = false
+
+[windline-opencode]
+allowNativeTools = true
+disabledTools = ["shell", "write", "edit", "patch", "subagent"]
+
+[windline-devin]
+allowNativeTools = true
+disabledTools = ["exec"]
+
+[windline-codex]
+allowNativeTools = true
+disabledTools = ["shell", "subagents", "web_search", "clock/sleep"]
+```
+
+Claude Code and OpenCode ask before each enabled built-in call. OpenCode discovers built-ins from its SDK. Claude Code shows discovered skills only when requested with `showDiscoveredSkills = true` and the `Skill` tool is enabled. Devin and Codex forward native permission requests, so operations their own policies allow silently can still run without a prompt. Codex supports `shell`, `subagents`, `web_search`, `view_image`, `update_plan`, `request_user_input` and `clock/sleep`. Native Codex runs enable all supported groups unless excluded. Codex questions use `AgentInteraction` with kind `question`. A disabled name applies to that harness's built-in tool only.
+
+Surfaces receive `agent@1:AgentInteraction` after `PreAgentInteraction` admits the prompt. Reply with `respondToInteraction` using the interaction ID, session ID, run ID, operation reference, delegation proof and an explicit `approved` boolean. The session owner or a user with session write access can respond. The default timeout is five minutes, configurable with `interactionTimeoutMs`.
+
 ## Commands
 
 ```text

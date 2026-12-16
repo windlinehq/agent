@@ -82,6 +82,15 @@ async function createCliHome(options: { projectWrite?: boolean } = {}): Promise<
           options.onEvent?.({ type: "finish", reason: "error", error });
           return { reason: "error", text: "", error };
         }
+        if (process.env.WINDLINE_AGENT_FAKE_MODE === "parallel-approvals") {
+          const decisions = await Promise.all(["first", "second"].map((id) =>
+            context.scopes.call("agent@1", "windline-agent", "requestInteraction", {
+              sessionId: request.handoff.sessionId, runId: request.runId, kind: "approval",
+              operationRef: { kind: "tool_call", id }, prompt: "Approve " + id + "?",
+            })
+          ));
+          return { reason: "stop", text: JSON.stringify(decisions.map((decision) => decision.approved)) };
+        }
         if (process.env.WINDLINE_AGENT_FAKE_MODE === "approval" && !interactionRequested) {
           interactionRequested = true;
           const response = await context.scopes.call("agent@1", "windline-agent", "requestInteraction", {
@@ -261,6 +270,15 @@ test("Core CLI dispatches durable Agent commands across isolated processes", asy
     const resumedHistory = requests[1].entries.flatMap(({ parts }) => parts.map(({ text }) => text ?? "")).join("\n");
     expect(resumedHistory).toContain("hello");
     expect(resumedHistory).toContain("reply: hello");
+
+    const parallel = await runCli(env.home, ["plugin", "agent", "session", "send", session.id, "two requests", "--json"], {
+      ...cli,
+      mode: "parallel-approvals",
+      input: "yes\nno\n",
+    });
+    expect(parallel.code).toBe(0);
+    expect(parallel.stderr).toMatch(/Approve first\?[\s\S]+Approve second\?/);
+    expect(JSON.parse(parallel.stdout).text).toEqual("[true,false]");
   } finally {
     await env.dispose();
   }

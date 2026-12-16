@@ -71,6 +71,7 @@ test("records unknown outcome after an in-flight tool with default idempotency g
       isError: true, errorCode: "TOOL_OUTCOME_UNKNOWN",
     });
   }, {}, {
+    approveTools: true,
     tools: {
       catalog: toolProvider("catalog", async (_call, request) => {
         const stopped = Promise.withResolvers<ToolResult>();
@@ -103,9 +104,10 @@ test("ToolRun exposes both trigger and session owners without private tool input
     expect(events.find(({ envelope }) => envelope.event === "ToolRun")?.envelope.data).toMatchObject({
       runId: tool.runId, ownerUserId: session.ownerUserId, triggerOwnerUserId: "other-user", untrusted: true,
     });
-    expect(JSON.stringify(events)).not.toContain("private tool input");
+    expect(JSON.stringify(events.filter(({ envelope }) => !envelope.event.endsWith("AgentInteraction")))).not.toContain("private tool input");
   }, {}, {
     userGrants: { "owner-user": ownerGrants, "other-user": otherGrants },
+    approveTools: true,
     tools: { catalog: toolProvider("catalog", async () => ({ content: [] })) },
     afterEvent(end) {
       events.push(end);

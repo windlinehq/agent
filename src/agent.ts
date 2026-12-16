@@ -34,6 +34,7 @@ import type {
   HandoffEntry,
   HandoffEntryPart,
   InferenceToolSpec,
+  InferenceRunOptions,
   InferenceRunRequest,
   InferenceRunResult,
   InferenceMessage,
@@ -156,7 +157,7 @@ type ActiveRun = {
   effectiveUserId?: string;
   providerError?: ToolErrorCode;
   lifecycleError?: { code: string; message: string };
-  tool?: { provider: string; callId: string; idempotency?: ToolSpec["idempotency"] };
+  tool?: { provider: string; callId: string; idempotency?: ToolSpec["idempotency"]; dispatched?: boolean };
   timedOut?: boolean;
   toolCalls?: Map<string, ActiveRun>;
 };
@@ -167,6 +168,7 @@ type PendingInteraction = {
   ownerUserId: string;
   expiresAt: number;
   timer: ReturnType<typeof setTimeout>;
+  display: AbortController;
   resolve: (response: InteractionResponse) => void;
 };
 type InteractionGate = {
@@ -257,6 +259,10 @@ function failedToolResult(errorCode: ToolErrorCode, message: string, cancelled =
     errorCode,
     ...(cancelled ? { cancelled: true } : {}),
   };
+}
+
+function redactApprovalField(key: string, value: unknown): unknown {
+  return /password|credential|secret|token|api[_-]?key|authorization|cookie|delegation/i.test(key) ? "[redacted]" : value;
 }
 
 function sameOperationRef(left: InteractionOperationRef | undefined, right: InteractionOperationRef | undefined): boolean {
@@ -452,7 +458,12 @@ export class WindlineAgent {
         this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
         return this.compactSession(call, sessionId, opts);
       },
-      requestInteraction: (call, input) => this.requestInteraction(call, input),
+      requestInteraction: async (call, input) => {
+        const sessionId = input.sessionId;
+        validateString(sessionId, "Session id");
+        this.requirePrincipalPermission(call, `agent.sessions.${sessionId}.write`);
+        return this.requestInteraction(call.caller, { ...input, sessionId });
+      },
       respondToInteraction: (call, interactionId, response) => {
         return this.respondToInteraction(call, interactionId, response);
       },
@@ -1294,7 +1305,30 @@ export class WindlineAgent {
     return Promise.resolve({ runId, callId, queued });
   }
 
-  private async requestInteraction(call: CallInfo, input: InteractionRequest): Promise<InteractionResponse> {
+  interactionDisplaySignal(interactionId: string): AbortSignal | undefined {
+    return this.pendingInteractions.get(interactionId)?.display.signal;
+  }
+
+  private async requestInteraction(caller: string, input: InteractionRequest, signal?: AbortSignal): Promise<InteractionResponse> {
+    const interactionId = newId();
+    const cancel = () => {
+      const gate = this.interactionGates.get(interactionId);
+      if (gate) {
+        gate.cancelled = true;
+        gate.cancel();
+      }
+      this.cancelInteraction(interactionId);
+    };
+    if (signal?.aborted) return { interactionId, status: "cancelled", approved: false };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return await this.runInteraction(interactionId, caller, input);
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
+  }
+
+  private async runInteraction(interactionId: string, caller: string, input: InteractionRequest): Promise<InteractionResponse> {
     if (this.closing) throw new Error("windline-agent is stopping.");
     validateString(input.sessionId, "Session id");
     validateString(input.kind, "Interaction kind");
@@ -1311,7 +1345,6 @@ export class WindlineAgent {
 
     const session = this.store.getSession(input.sessionId);
     if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
-    this.requirePrincipalPermission(call, `agent.sessions.${session.id}.write`);
     if (input.runId) {
       const run = getRunRow(this.store.db, input.runId);
       if (!run || run.session_id !== session.id || run.status !== "running") {
@@ -1326,7 +1359,6 @@ export class WindlineAgent {
     const requestedTimeout = input.timeoutMs ?? defaultTimeout;
     validateOptionalTimeout(requestedTimeout, "Interaction timeout", maxInteractionTimeoutMs);
 
-    const interactionId = newId();
     let cancelGate!: () => void;
     const cancellation = new Promise<void>((resolve) => { cancelGate = resolve; });
     const gate: InteractionGate = {
@@ -1348,7 +1380,7 @@ export class WindlineAgent {
       timeoutMs: requestedTimeout,
       ...(input.metadata ? { metadata: input.metadata } : {}),
       ownerUserId: session.ownerUserId,
-      caller: call.caller,
+      caller,
     };
 
     let admitted: AgentPreInteractionEvent | undefined;
@@ -1422,6 +1454,7 @@ export class WindlineAgent {
       ownerUserId: session.ownerUserId,
       expiresAt,
       timer,
+      display: new AbortController(),
       resolve: resolveInteraction,
     });
 
@@ -1529,6 +1562,7 @@ export class WindlineAgent {
     if (!pending) return false;
     clearTimeout(pending.timer);
     this.pendingInteractions.delete(interactionId);
+    pending.display.abort();
     this.settledInteractions.set(interactionId, settledReason);
     while (this.settledInteractions.size > maxInteractionTombstones) {
       const oldest = this.settledInteractions.keys().next().value as string | undefined;
@@ -2204,8 +2238,7 @@ export class WindlineAgent {
           typeof capabilities.nativeToolsDisabled !== "boolean" || !Array.isArray(capabilities.unmediatedNativeTools)) {
         throw new TypeError("Inference provider returned invalid native tool capabilities.");
       }
-      if (!capabilities.nativeToolsDisabled &&
-          (!capabilities.canDisableNativeTools || capabilities.unmediatedNativeTools.length > 0)) {
+      if (!capabilities.nativeToolsDisabled && !capabilities.canDisableNativeTools) {
         throw new Error("Compaction summarizers cannot use active unmediated native tools.");
       }
       const summaryResult = await this.callInference(selectedModel.provider, {
@@ -2735,7 +2768,7 @@ export class WindlineAgent {
           this.cancelToolProvider(active, `Inference provider ${eventName === "core:PluginMIA" ? "became unresponsive" : "stopped"}.`);
         }
         if (affectsTools && active.tool?.provider === event.plugin) {
-          active.providerError = active.tool.idempotency === "read_only" || active.tool.idempotency === "idempotent"
+          active.providerError = !active.tool.dispatched || active.tool.idempotency === "read_only" || active.tool.idempotency === "idempotent"
             ? toolProviderError
             : "TOOL_OUTCOME_UNKNOWN";
           active.controller.abort();
@@ -2743,7 +2776,7 @@ export class WindlineAgent {
         }
         for (const tool of active.toolCalls?.values() ?? []) {
           if (affectsTools && tool.tool?.provider === event.plugin) {
-            tool.providerError = tool.tool.idempotency === "read_only" || tool.tool.idempotency === "idempotent"
+            tool.providerError = !tool.tool.dispatched || tool.tool.idempotency === "read_only" || tool.tool.idempotency === "idempotent"
               ? toolProviderError
               : "TOOL_OUTCOME_UNKNOWN";
             tool.controller.abort();
@@ -3117,22 +3150,18 @@ export class WindlineAgent {
       ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
       caller: runRow.caller,
     };
-    if (resolved.spec.permission) {
-      try {
-        const parent = this.activeRuns.get(session.id);
-        this.requireEffectivePermission(
-          session,
-          parent?.effectiveUserId ?? session.ownerUserId,
-          runRow.caller,
-          parent?.triggerContext,
-          resolved.spec.permission,
-        );
-      } catch (error) {
-        return failedToolResult(
-          "TOOL_PERMISSION_DENIED",
-          error instanceof Error ? error.message : "Tool permission was denied.",
-        );
-      }
+    const checkPermission = () => {
+      if (!resolved.spec.permission) return;
+      const parent = this.activeRuns.get(session.id);
+      this.requireEffectivePermission(
+        session, parent?.effectiveUserId ?? session.ownerUserId, runRow.caller,
+        parent?.triggerContext, resolved.spec.permission,
+      );
+    };
+    try {
+      checkPermission();
+    } catch (error) {
+      return failedToolResult("TOOL_PERMISSION_DENIED", error instanceof Error ? error.message : "Tool permission was denied.");
     }
 
     const persistIntent = () => {
@@ -3159,33 +3188,35 @@ export class WindlineAgent {
           }
           const timeoutMs = envelope.data.timeoutMs;
           validateOptionalTimeout(timeoutMs, "Tool timeout", maxToolTimeoutMs);
-          if (resolved.spec.permission) {
-            const parent = this.activeRuns.get(session.id);
-            try {
-              this.requireEffectivePermission(
-                session,
-                parent?.effectiveUserId ?? session.ownerUserId,
-                runRow.caller,
-                parent?.triggerContext,
-                resolved.spec.permission,
-              );
-            } catch (error) {
-              persistIntent();
-              toolResult = failedToolResult(
-                "TOOL_PERMISSION_DENIED",
-                error instanceof Error ? error.message : "Tool permission was denied.",
-              );
-              return {
-                callId: payload.callId,
-                toolProvider: resolved.provider,
-                toolName: resolved.spec.name,
-                isError: true,
-                errorCode: "TOOL_PERMISSION_DENIED",
-                durationMs: Math.max(0, Date.now() - startedAtMs),
-              };
-            }
-          }
           persistIntent();
+          try {
+            checkPermission();
+            const response = await this.requestInteraction(runRow.caller, {
+              sessionId: session.id,
+              runId: queue.run_id,
+              kind: "approval",
+              operationRef: { kind: "tool_call", id: payload.callId },
+              prompt: `Allow ${resolved.provider}/${resolved.spec.name}?\n${JSON.stringify(payload.input, redactApprovalField)}`,
+              metadata: { toolProvider: resolved.provider, toolName: resolved.spec.name },
+            }, active.controller.signal);
+            if (response.status !== "responded" || response.approved !== true) {
+              throw new PermissionDeniedError("Tool approval was declined or expired.");
+            }
+            checkPermission();
+          } catch (error) {
+            toolResult = failedToolResult(
+              "TOOL_PERMISSION_DENIED",
+              error instanceof PermissionDeniedError ? error.message : "Tool approval failed.",
+            );
+            return {
+              callId: payload.callId,
+              toolProvider: resolved.provider,
+              toolName: resolved.spec.name,
+              isError: true,
+              errorCode: "TOOL_PERMISSION_DENIED",
+              durationMs: Math.max(0, Date.now() - startedAtMs),
+            };
+          }
           const checkedWorkspaceDir = workspaceDir
             ? await this.validateWorkspaceDir(workspaceDir, workspaceDir)
             : undefined;
@@ -3272,6 +3303,7 @@ export class WindlineAgent {
       if (active.controller.signal.aborted) {
         return failedToolResult(active.providerError ?? "TOOL_ABORTED", "Tool run was cancelled before dispatch.", true);
       }
+      if (active.tool) active.tool.dispatched = true;
       return this.context.scopes.call("tools@1", resolved.provider, "invokeTool", request) as Promise<ToolResult>;
     }).then((value) => {
       if (!value || !Array.isArray(value.content)) return failedToolResult("TOOL_EXECUTION_ERROR", "Tool provider returned an invalid result.");
@@ -3315,6 +3347,7 @@ export class WindlineAgent {
         .flatMap((tool) => tool.tool ? [tool.tool] : []),
     ];
     for (const tool of tools) {
+      if (!tool.dispatched) continue;
       try {
         void Promise.resolve(this.context.scopes.call(
           "tools@1",
@@ -3821,6 +3854,12 @@ export class WindlineAgent {
     }
     const toolCalls = active.toolCalls ?? (active.toolCalls = new Map());
     if (toolCalls.has(callId)) return failedToolResult("TOOL_INVALID_INPUT", "Tool call id is already active.");
+    let payload: ToolPayload;
+    try {
+      payload = { callId, toolName: resolved.spec.name, input: structuredClone(input) };
+    } catch {
+      return failedToolResult("TOOL_INVALID_INPUT", "Tool input could not be copied for approval.");
+    }
     const toolActive: ActiveRun = {
       runId: queue.run_id,
       controller: new AbortController(),
@@ -3834,7 +3873,6 @@ export class WindlineAgent {
     active.controller.signal.addEventListener("abort", abortTool, { once: true });
     signal.addEventListener("abort", abortTool, { once: true });
     if (active.controller.signal.aborted || signal.aborted) abortTool();
-    const payload: ToolPayload = { callId, toolName: resolved.spec.name, input };
     try {
       const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive);
       this.persistToolResult(session, queue, payload, result, resolved.spec.name);
@@ -4045,12 +4083,12 @@ export class WindlineAgent {
           typeof capabilities.nativeToolsDisabled !== "boolean" || !Array.isArray(capabilities.unmediatedNativeTools)) {
         throw new TypeError("Inference provider returned invalid native tool capabilities.");
       }
-      const hasActiveNativeTools = !capabilities.nativeToolsDisabled &&
-        (!capabilities.canDisableNativeTools || capabilities.unmediatedNativeTools.length > 0);
-      if (hasActiveNativeTools) {
-        if (this.context.config.allowUnmediatedNativeTools !== true) {
-          throw new PermissionDeniedError("This inference provider has unmediated native tools, which are disabled by configuration.");
-        }
+      const nativeRequired = !capabilities.nativeToolsDisabled && !capabilities.canDisableNativeTools;
+      const nativeOptIn = this.context.config.allowUnmediatedNativeTools === true;
+      if (nativeRequired && !nativeOptIn) {
+        throw new PermissionDeniedError("This inference provider has unmediated native tools, which are disabled by configuration.");
+      }
+      if (nativeOptIn && !capabilities.nativeToolsDisabled && (nativeRequired || capabilities.unmediatedNativeTools.length > 0)) {
         this.requireEffectivePermission(
           session,
           payload.effectiveUserId ?? session.ownerUserId,
@@ -4101,11 +4139,21 @@ export class WindlineAgent {
           handoff: built.handoff,
         };
         let inferenceResult: InferenceRunResult | undefined;
+        const attempt = new AbortController();
+        const bridge = built.toolBridge;
         try {
           inferenceResult = await this.callInference(model.provider, request, {
             signal: controller.signal,
+            ...(allowNativeTools ? this.nativeInteractionHandlers(session, active, runRow.caller, attempt.signal) : {}),
             attachments: { read: built.readAttachment },
-            ...(built.toolBridge ? { tools: built.toolBridge } : {}),
+            ...(bridge ? {
+              tools: {
+                list: bridge.list,
+                call: (id, name, input, signal) => bridge.call(
+                  id, name, input, AbortSignal.any([signal, attempt.signal]),
+                ),
+              },
+            } : {}),
             onEvent: (event) => {
               if (event.type === "usage") streamedUsage = true;
               if (event.type === "compaction") reports.push(event.report);
@@ -4115,6 +4163,7 @@ export class WindlineAgent {
           });
           result = inferenceResult;
         } finally {
+          attempt.abort();
           await this.persistProviderCompactions(session, queue.run_id, model, [
             ...reports,
             ...(inferenceResult?.compactions ?? []),
@@ -4238,12 +4287,59 @@ export class WindlineAgent {
     };
   }
 
-  private async callInference(provider: string, request: InferenceRunRequest, options: {
-    signal: AbortSignal;
-    attachments: { read: (attachmentId: string, signal: AbortSignal) => Promise<{ data: string; mimeType: string }> };
-    tools?: InferenceToolBridge;
-    onEvent: (event: InferenceStreamEvent) => void;
-  }): Promise<InferenceRunResult> {
+  private nativeInteractionHandlers(
+    session: Session,
+    active: ActiveRun,
+    caller: string,
+    attempt: AbortSignal,
+  ): Pick<InferenceRunOptions, "requestApproval" | "requestUserInput"> {
+    // Bind both callbacks to this inference attempt, including retries within one turn.
+    const lifetime = AbortSignal.any([active.controller.signal, attempt]);
+    const interact = async (
+      request: Pick<InteractionRequest, "kind" | "prompt" | "options" | "metadata"> & { toolCallId?: string },
+      signal?: AbortSignal,
+    ): Promise<InteractionResponse | undefined> => {
+      if (!active.provider || lifetime.aborted || signal?.aborted) return;
+      try {
+        const response = await this.requestInteraction(`plugin:${active.provider}`, {
+          sessionId: session.id,
+          runId: active.runId,
+          kind: request.kind,
+          operationRef: request.toolCallId === undefined
+            ? { kind: "turn", id: active.runId }
+            : { kind: "tool_call", id: request.toolCallId },
+          prompt: request.prompt,
+          metadata: request.metadata,
+          options: request.options,
+        }, signal ? AbortSignal.any([lifetime, signal]) : lifetime);
+        if (lifetime.aborted || signal?.aborted || response.status !== "responded" || response.approved === false) return;
+        this.requireEffectivePermission(
+          session, active.effectiveUserId ?? session.ownerUserId, caller,
+          active.triggerContext, "inference.native_tools.use",
+        );
+        return response;
+      } catch {
+        return undefined;
+      }
+    };
+    return {
+      requestApproval: async (request, signal) =>
+        (await interact({ ...request, kind: "approval" }, signal))?.approved === true,
+      requestUserInput: async (request, signal) => {
+        const options = request.options?.map((option, i) => ({ ...option, id: String(i + 1) }));
+        const response = await interact({ ...request, kind: "question", options }, signal);
+        if (!response) return;
+        if (response.selectedOptionId) return options?.find((option) => option.id === response.selectedOptionId)?.label;
+        return response.text;
+      },
+    };
+  }
+
+  private async callInference(
+    provider: string,
+    request: InferenceRunRequest,
+    options: InferenceRunOptions & { signal: AbortSignal },
+  ): Promise<InferenceRunResult> {
     return this.awaitAbortable(
       this.context.scopes.call("inference@1", provider, "run", request, options) as Promise<InferenceRunResult>,
       options.signal,

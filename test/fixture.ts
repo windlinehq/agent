@@ -2,6 +2,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
+  AgentInteractionEvent,
   AgentScopeProvider,
   CallInfo,
   ContextScopeProvider,
@@ -35,6 +36,7 @@ function unexpected(): never {
 }
 
 interface FixtureOptions {
+  approveTools?: boolean;
   config?: PluginContext["config"];
   userGrants?: Readonly<Record<string, readonly string[]>>;
   principalGrants?: Readonly<Record<string, readonly string[]>>;
@@ -312,8 +314,20 @@ export async function withAgent(
   options: FixtureOptions = {},
 ): Promise<void> {
   const dataDir = await mkdtemp(join(tmpdir(), "windline-agent-test-"));
-  const input = context(dataDir, providers, options);
   let agent: WindlineAgent | undefined;
+  const input = context(dataDir, providers, {
+    ...options,
+    afterEvent(end) {
+      options.afterEvent?.(end);
+      if (!options.approveTools || end.envelope.event !== "AgentInteraction") return;
+      const event = end.envelope.data as AgentInteractionEvent;
+      if (event.kind === "approval" && event.metadata?.toolProvider) {
+        void agent!.scope().respondToInteraction(surface, event.interactionId, {
+          sessionId: event.sessionId, runId: event.runId, operationRef: event.operationRef, approved: true, ...ownerProof,
+        });
+      }
+    },
+  });
   try {
     agent = await WindlineAgent.open(input);
     await exercise({

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { InferenceRunRequest, InferenceScopeProvider, ModelInfo } from "@windline/sdk";
+import type { AgentInteractionEvent, InferenceRunRequest, InferenceScopeProvider, ModelInfo } from "@windline/sdk";
 import { discardTemporaryDirectory } from "./cleanup";
 import { controlledInference, createSession, inference, model, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
 
@@ -146,6 +146,71 @@ for (const [optIn, granted] of [[false, true], [true, false], [true, true]]) {
     });
   });
 }
+
+test("native approvals are bound to the provider, operation and live inference attempt", async () => {
+  const controlled = controlledInference();
+  const provider = nativeInference(controlled.provider.run);
+  const displayed = new Map<string, ReturnType<typeof Promise.withResolvers<AgentInteractionEvent>>>();
+  const grants = ["agent.projects.write", "agent.sessions.create", "inference.run", "inference.native_tools.use"];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "input" }]);
+    const call = await controlled.waitForCall(0);
+    const approve = call.options.requestApproval!;
+    const ask = async (id: string, signal?: AbortSignal) => {
+      const shown = Promise.withResolvers<AgentInteractionEvent>();
+      displayed.set(id, shown);
+      const decision = approve({ toolCallId: id, prompt: "Read a file?" }, signal);
+      const event = await shown.promise;
+      expect(event).toMatchObject({
+        caller: `plugin:${model.provider}`, kind: "approval", prompt: "Read a file?",
+        sessionId: session.id, runId: turn.runId, operationRef: { kind: "tool_call", id },
+      });
+      const answer = (approved: boolean) => scope.respondToInteraction(surface, event.interactionId, {
+        sessionId: session.id, runId: turn.runId, operationRef: event.operationRef, approved, ...ownerProof,
+      });
+      return { decision, answer };
+    };
+    const abort = new AbortController();
+    const cancelled = await ask("first", abort.signal);
+    const accepted = await ask("second");
+    abort.abort();
+    expect(await cancelled.decision).toBe(false);
+    expect((await cancelled.answer(true)).accepted).toBe(false);
+    expect((await accepted.answer(true)).accepted).toBe(true);
+    expect(await accepted.decision).toBe(true);
+    const question = Promise.withResolvers<AgentInteractionEvent>();
+    displayed.set("question", question);
+    const selected = call.options.requestUserInput!({
+      toolCallId: "question", prompt: "Which color?", options: [{ label: "Red" }, { label: "Blue" }],
+    });
+    const event = await question.promise;
+    expect(event.kind).toBe("question");
+    expect(event.options?.[1]).toEqual({ id: "2", label: "Blue" });
+    await scope.respondToInteraction(surface, event.interactionId, {
+      sessionId: session.id, runId: turn.runId, operationRef: event.operationRef, selectedOptionId: "2", ...ownerProof,
+    });
+    expect(await selected).toBe("Blue");
+    const revoked = await ask("third");
+    grants.pop();
+    await revoked.answer(true);
+    expect(await revoked.decision).toBe(false);
+    grants.push("inference.native_tools.use");
+    const pending = await ask("last");
+    call.finish({ reason: "stop", text: "done" });
+    await turn.done;
+    expect(await pending.decision).toBe(false);
+    expect(await approve({ prompt: "After completion?" })).toBe(false);
+    expect(await call.options.requestUserInput!({ toolCallId: "stale", prompt: "After completion?" })).toBeUndefined();
+  }, { [model.provider]: provider }, {
+    config: { allowUnmediatedNativeTools: true }, userGrants: { "owner-user": grants },
+    afterEvent({ envelope }) {
+      if (envelope.event !== "AgentInteraction") return;
+      const event = envelope.data as AgentInteractionEvent;
+      displayed.get(event.operationRef!.id)?.resolve(event);
+    },
+  });
+});
 
 test("a configured tool-free summarizer cannot run on a provider with unavoidable native tools", async () => {
   const summarizer = { provider: "test-summarizer", model: "test-summary" };
