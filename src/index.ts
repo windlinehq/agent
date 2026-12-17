@@ -203,6 +203,7 @@ const methodNames = [
   "forkSession",
   "rewindSession",
   "getSessionMessages",
+  "getMessageFile",
   "getSessionState",
   "sendMessage",
   "runToolInSession",

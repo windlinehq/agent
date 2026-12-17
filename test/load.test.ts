@@ -50,7 +50,10 @@ test("a surface can create a project with a verified delegation naming the agent
           const project = await context.scope("agent@1").call("createProject", {
             name: "Example project", workspaceDir, delegation,
           });
-          return project.name === "Example project" ? 0 : 1;
+          const agent = context.scope("agent@1");
+          const session = await agent.call("createSession", { projectId: project.id, delegation });
+          const missing = await agent.call("getMessageFile", session.id, "missing", "missing", { delegation });
+          return project.name === "Example project" && missing === null ? 0 : 1;
         },
       };
     `);
@@ -59,9 +62,10 @@ test("a surface can create a project with a verified delegation naming the agent
       expect(core.rejected).toEqual([]);
       const user = core.permissions.createUser("test-member");
       core.permissions.grantUserPermission(user.id, "agent.projects.write");
+      core.permissions.grantUserPermission(user.id, "agent.sessions.create");
       const { token } = core.tokens.mint({ userId: user.id });
       const { delegation } = core.tokens.signDelegation({
-        token, plugin: "windline-agent", permissions: ["agent.projects.write"],
+        token, plugin: "windline-agent", permissions: ["agent.projects.write", "agent.sessions.create"],
       });
       expect(await core.runPlugin("test-surface", [delegation, home])).toBe(0);
     } finally {
