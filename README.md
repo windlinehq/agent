@@ -16,34 +16,30 @@ cp -R windline.json src "$WINDLINE_HOME/plugins/windline-agent/"
 ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agent/node_modules"
 ```
 
-Install at least one `inference@1` provider in the same home. Then grant the Agent plugin principal only the permissions it needs. Core does not turn manifest declarations into grants. For example, run this from the checkout after installing the sibling Core package:
+Install at least one `inference@1` provider in the same home. Replace `YOUR_PROVIDER` below with its plugin name. The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.
 
-```ts
-import { startCore } from "@windline/core";
+In a new home, create a dedicated Agent account once. Skip this step if the principal is already attached.
 
-const core = await startCore({ home: process.env.WINDLINE_HOME });
-try {
-  const service = core.permissions.createUser("windline-agent-service");
-  core.permissions.attachPrincipal("plugin:windline-agent", service.id);
-
-  for (const permission of [
-    "agent.projects.read",
-    "agent.projects.write",
-    "agent.sessions.create",
-    "agent.sessions.*",
-    "inference.run",
-    "inference.providers.YOUR_PROVIDER.run",
-  ]) {
-    core.permissions.grantUserPermission(service.id, permission);
-  }
-} finally {
-  await core.stop();
-}
+```sh
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  bun ../core/bin/windline.ts user create windline-agent-service &&
+  bun ../core/bin/windline.ts principal attach plugin:windline-agent windline-agent-service
 ```
 
-Replace `YOUR_PROVIDER` with the inference plugin name. A provider can require more grants. For example, native tools require explicit configuration and `inference.native_tools.use` grants as described by that provider. The Agent CLI does not change provider settings or grant permissions.
+Confirm the binding with `bun ../core/bin/windline.ts principal resolve plugin:windline-agent`. If it points to the intended service account, grant the permissions for this example.
 
-Core currently supplies the root CLI user to plugin run commands. Agent sessions created from this CLI are therefore owned by that Core user. The plugin principal's own grants are still checked on delegated Agent calls and provider calls. The CLI does not accept a user id or token from arguments or environment variables.
+```sh
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  service="$(bun ../core/bin/windline.ts principal resolve plugin:windline-agent)" &&
+  bun ../core/bin/windline.ts permission grant "$service" \
+    agent.projects.read agent.projects.write agent.sessions.create 'agent.sessions.*' \
+    inference.models.read inference.run inference.providers.YOUR_PROVIDER.run &&
+  bun ../core/bin/windline.ts permission check "$service" inference.providers.YOUR_PROVIDER.run
+```
+
+For native tools, review the provider settings and grant `inference.native_tools.use` separately with `bun ../core/bin/windline.ts permission grant "$service" inference.native_tools.use`.
+
+Agent sessions created from this CLI belong to `root`. The Agent CLI does not accept a user ID or token from arguments or environment variables.
 
 ## Tool approvals
 
