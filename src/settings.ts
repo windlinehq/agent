@@ -221,8 +221,12 @@ export class AgentSettings {
   }
 
   private async items(draft: SettingsPatch): Promise<SettingsItem[]> {
-    const { models, providers } = await this.modelCatalogItems();
+    const { models: catalog, providers } = await this.modelCatalogItems();
     const selected = this.configuredModelForOptions(draft);
+    // Retain a configured model even if its provider later hides it from pickers.
+    const models = catalog.filter(({ provider, id, metadata }) =>
+      (selected?.provider === provider && selected.model === id) ||
+      (metadata?.hidden !== true && (metadata?.visibility === undefined || metadata.visibility === "list")));
     const modelAccess = await this.canReadModels();
     const modelProviders = [...new Set(models.map(({ provider }) => provider))];
     if (selected?.provider && !modelProviders.includes(selected.provider)) modelProviders.push(selected.provider);

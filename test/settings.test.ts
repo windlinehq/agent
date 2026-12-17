@@ -63,7 +63,13 @@ function settingsInference(requests: unknown[]) {
   });
   return {
     ...provider,
-    async listModels() { return [initialModel, alternateModel]; },
+    async listModels() {
+      return [
+        initialModel, alternateModel,
+        { ...initialModel, id: "private-model", metadata: { hidden: true } },
+        { ...initialModel, id: "internal-model", metadata: { visibility: "hide" as const } },
+      ];
+    },
   };
 }
 
@@ -80,7 +86,8 @@ test("saves the default model and clear falls back to startup config", async () 
     const providerField = initial.type === "object" ? initial.fields.find(({ id }) => id === "provider") : undefined;
     const modelField = initial.type === "object" ? initial.fields.find(({ id }) => id === "model") : undefined;
     expect(providerField?.type === "select" && providerField.options.map(({ value }) => value)).toContain(model.provider);
-    expect(modelField?.type === "select" && modelField.options.map(({ value }) => value)).toContain(alternateModel.id);
+    expect(modelField?.type === "select" && modelField.options.map(({ value }) => value).sort())
+      .toEqual([initialModel.id, alternateModel.id].sort());
 
     const changed = await settings.change(surface, {
       sessionId: opened.snapshot.sessionId,

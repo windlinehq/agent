@@ -81,7 +81,7 @@ import type {
   UpdateProjectPatch,
   UpdateSessionPatch,
 } from "@windline/sdk";
-import type { PluginContext } from "@windline/sdk";
+import { inferencePermissions, type PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment } from "./store.js";
 import { AgentSettings } from "./settings.js";
 
@@ -198,6 +198,15 @@ const eventEditableFields = {
   "agent@1:RunEnded": [],
   "agent@1:Compact": ["/model"],
 } as const;
+const nativeConfigMessage = "This provider requires native tools. Ask the operator to enable windline-agent.allowUnmediatedNativeTools in config.toml.";
+
+function nativeToolPolicy(capabilities: ProviderCapabilities, optIn: boolean) {
+  const required = !capabilities.nativeToolsDisabled && !capabilities.canDisableNativeTools;
+  return {
+    blocked: required && !optIn,
+    enabled: optIn && !capabilities.nativeToolsDisabled && (required || capabilities.unmediatedNativeTools.length > 0),
+  };
+}
 
 const defaultPageSize = 50;
 const maxPageSize = 500;
@@ -1788,7 +1797,7 @@ export class WindlineAgent {
     return Promise.resolve(true);
   }
 
-  private async listModelsForCaller(call: CallInfo, filter?: ListModelsFilter): Promise<ModelInfo[]> {
+  private async listModelsForCaller(call: CallInfo, filter?: ListModelsFilter & { checkAccess?: boolean }): Promise<ModelInfo[]> {
     if (filter?.delegation) {
       try {
         this.requireDelegatedPermission(call, filter.delegation, "inference.models.read");
@@ -1800,7 +1809,39 @@ export class WindlineAgent {
       const create = models.allowed ? models : this.context.permissions.check({ permission: "agent.sessions.create", principal: call.caller });
       if (!create.allowed) throw new PermissionDeniedError(create.reason ?? "Inference model listing is not authorized.");
     }
-    return this.listModels(filter);
+    const models = await this.listModels(filter);
+    if (!filter?.checkAccess || !filter.delegation) return models;
+
+    // Keep caller-specific status out of the shared model cache.
+    const userId = this.verify(filter.delegation);
+    const reasons = new Map<string, string>();
+    await Promise.all([...new Set(models.map((model) => model.provider))].map(async (provider) => {
+      try {
+        const capabilities = await this.context.scopes.call("inference@1", provider, "getCapabilities") as
+          ProviderCapabilities & { runBlockedReason?: string };
+        const policy = nativeToolPolicy(capabilities, this.context.config.allowUnmediatedNativeTools === true);
+        const issues = [];
+        if (policy.blocked) issues.push(nativeConfigMessage);
+        if (capabilities.runBlockedReason) issues.push(capabilities.runBlockedReason);
+        const permissions = [inferencePermissions.run, inferencePermissions.providerRun(provider)];
+        if (policy.enabled || policy.blocked) permissions.push("inference.native_tools.use");
+        for (const permission of permissions) {
+          if (!this.context.permissions.check({ userId, caller: call.caller, permission }).allowed ||
+              !this.context.permissions.check({ principal: `plugin:${this.context.name}`, permission }).allowed) {
+            issues.push(`Your account and the Agent service both need ${permission}.`);
+          }
+        }
+        if (issues.length) reasons.set(provider, issues.join("\n"));
+      } catch {
+        // Transient discovery failures must not disable an otherwise usable model.
+      }
+    }));
+    const fallback = this.runtimeSettings.current().defaultModel;
+    return models.map((model) => ({
+      ...model,
+      ...(reasons.has(model.provider) ? { runBlockedReason: reasons.get(model.provider) } : {}),
+      ...(fallback?.provider === model.provider && fallback.model === model.id ? { agentDefault: fallback } : {}),
+    }));
   }
 
   private listModels(filter?: ListModelsFilter): Promise<ModelInfo[]> {
@@ -4130,12 +4171,9 @@ export class WindlineAgent {
           typeof capabilities.nativeToolsDisabled !== "boolean" || !Array.isArray(capabilities.unmediatedNativeTools)) {
         throw new TypeError("Inference provider returned invalid native tool capabilities.");
       }
-      const nativeRequired = !capabilities.nativeToolsDisabled && !capabilities.canDisableNativeTools;
-      const nativeOptIn = this.context.config.allowUnmediatedNativeTools === true;
-      if (nativeRequired && !nativeOptIn) {
-        throw new PermissionDeniedError("This inference provider has unmediated native tools, which are disabled by configuration.");
-      }
-      if (nativeOptIn && !capabilities.nativeToolsDisabled && (nativeRequired || capabilities.unmediatedNativeTools.length > 0)) {
+      const policy = nativeToolPolicy(capabilities, this.context.config.allowUnmediatedNativeTools === true);
+      if (policy.blocked) throw new PermissionDeniedError(nativeConfigMessage);
+      if (policy.enabled) {
         this.requireEffectivePermission(
           session,
           payload.effectiveUserId ?? session.ownerUserId,
