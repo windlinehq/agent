@@ -30,6 +30,7 @@ type SessionRow = {
   title: string | null;
   status: SessionStatus;
   parent_session_id: string | null;
+  parent_run_id: string | null;
   forked_from_json: string | null;
   model_json: string | null;
   owner_user_id: string;
@@ -102,6 +103,7 @@ const schema = `
     title TEXT,
     status TEXT NOT NULL CHECK (status IN ('active', 'archived')),
     parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    parent_run_id TEXT,
     forked_from_json TEXT,
     model_json TEXT,
     owner_user_id TEXT NOT NULL,
@@ -238,6 +240,7 @@ export class AgentStore {
     try {
       db.exec(schema);
       AgentStore.migrateCompactions(db);
+      AgentStore.migrateParentRun(db);
     } catch (error) {
       db.close();
       throw error;
@@ -299,6 +302,13 @@ export class AgentStore {
       }
     });
     migrate();
+  }
+
+  private static migrateParentRun(db: Database): void {
+    const columns = db.query("PRAGMA table_info(sessions)").all() as { name: string }[];
+    if (!columns.some((column) => column.name === "parent_run_id")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN parent_run_id TEXT");
+    }
   }
 
   close(): void {
@@ -424,6 +434,7 @@ export class AgentStore {
     title?: string;
     model?: ModelRef;
     parentSessionId?: string;
+    parentRunId?: string;
     forkedFrom?: { sessionId: string; upToMessageId: string };
     ownerUserId: string;
     caller: string;
@@ -432,14 +443,15 @@ export class AgentStore {
     const now = nowIso();
     this.db.query(`
       INSERT INTO sessions (
-        id, project_id, title, status, parent_session_id, forked_from_json, model_json,
+        id, project_id, title, status, parent_session_id, parent_run_id, forked_from_json, model_json,
         owner_user_id, caller, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id,
       input.projectId,
       input.title ?? null,
       input.parentSessionId ?? null,
+      input.parentRunId ?? null,
       encodeJson(input.forkedFrom),
       encodeJson(input.model),
       input.ownerUserId,
@@ -452,6 +464,7 @@ export class AgentStore {
   }
 
   updateSession(id: string, patch: {
+    projectId?: string;
     title?: string;
     status?: SessionStatus;
     model?: ModelRef | null;
@@ -461,9 +474,10 @@ export class AgentStore {
     if (!current) throw new Error(`Session ${JSON.stringify(id)} was not found.`);
     this.db.query(`
       UPDATE sessions
-      SET title = ?, status = ?, model_json = ?, metadata_json = ?, updated_at = ?
+      SET project_id = ?, title = ?, status = ?, model_json = ?, metadata_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
+      patch.projectId ?? current.projectId,
       patch.title === undefined ? current.title ?? null : patch.title,
       patch.status ?? current.status,
       encodeJson(patch.model === undefined ? current.model : patch.model ?? undefined),
@@ -499,6 +513,22 @@ export class AgentStore {
 
   getMessageRow(id: string, sessionId: string): MessageRow | null {
     return this.db.query("SELECT * FROM messages WHERE id = ? AND session_id = ?").get(id, sessionId) as MessageRow | null;
+  }
+
+  getMessage(id: string, sessionId: string): Message | null {
+    const row = this.getMessageRow(id, sessionId);
+    return row ? this.messageFromRow(row) : null;
+  }
+
+  getLastTurnRun(sessionId: string): RunRecord | null {
+    const row = this.db.query(`
+      SELECT id, session_id, kind, inference_provider, model_json, owner_user_id, trigger_owner_user_id,
+        trigger_id, grant_id, caller, untrusted, message_id, call_id, status, outcome, usage_json,
+        effort_used, error_code, error, created_at, started_at, ended_at
+      FROM runs WHERE session_id = ? AND kind = 'turn' ORDER BY created_at DESC, id DESC LIMIT 1
+    `).get(sessionId) as Omit<RunRow, "tool_result_json"> | null;
+    if (!row) return null;
+    return decodeRunRow({ ...row, tool_result_json: null }, { includeToolResult: false });
   }
 
   setMessageHeaders(messageId: string, headers: Record<string, string>): void {
@@ -659,6 +689,7 @@ export class AgentStore {
       ...(row.title === null ? {} : { title: row.title }),
       status: row.status,
       ...(row.parent_session_id === null ? {} : { parentSessionId: row.parent_session_id }),
+      ...(row.parent_run_id === null ? {} : { parentRunId: row.parent_run_id }),
       ...(forkedFrom ? { forkedFrom } : {}),
       ...(model ? { model } : {}),
       ownerUserId: row.owner_user_id,
@@ -691,9 +722,9 @@ export class AgentStore {
   }
 }
 
-export function decodeRunRow(row: RunRow): RunRecord {
+export function decodeRunRow(row: RunRow, options?: { includeToolResult?: boolean }): RunRecord {
   const usage = parseJson<TokenUsage>(row.usage_json);
-  const toolResult = parseJson<ToolResult>(row.tool_result_json);
+  const toolResult = options?.includeToolResult === false ? undefined : parseJson<ToolResult>(row.tool_result_json);
   return {
     runId: row.id,
     sessionId: row.session_id,

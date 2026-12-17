@@ -41,6 +41,9 @@ test("migrates legacy compactions to owner/provider metadata and nullable summar
     db.close();
 
     const migrated = await AgentStore.open(dataDir);
+    expect(migrated.db.query("PRAGMA table_info(sessions)").all()).toContainEqual(
+      expect.objectContaining({ name: "parent_run_id" }),
+    );
     expect(migrated.db.query("SELECT owner, provider, owner_plugin_id, summary FROM compactions WHERE id = 'c'").get())
       .toEqual({ owner: "plugin", provider: null, owner_plugin_id: null, summary: "legacy summary" });
     expect(migrated.db.query("PRAGMA table_info(compactions)").all()).toContainEqual(
@@ -81,7 +84,16 @@ test("persists projects, owner-scoped sessions, messages, and content-addressed 
     const attachment = messages[0].parts[1];
     expect(attachment).toMatchObject({ type: "file", mimeType: "text/plain", name: "note.txt", sizeBytes: 5 });
     if (attachment.type !== "file") throw new Error("Expected a file part.");
+    expect(scope.getMessageFile).toBeFunction();
     expect(await readFile(join(dataDir, "blobs", attachment.blobId), "utf8")).toBe("hello");
+    expect(await scope.getMessageFile?.(surface, session.id, messages[0].id, attachment.blobId, ownerProof)).toEqual({
+      data: "aGVsbG8=", mimeType: "text/plain", name: "note.txt",
+    });
+    expect(await scope.getMessageFile?.(surface, second.id, messages[0].id, attachment.blobId, otherProof)).toBeNull();
+    expect(await scope.getMessageFile?.(surface, session.id, messages[0].id, "0".repeat(64), ownerProof)).toBeNull();
+    await expect(Promise.resolve().then(() => scope.getMessageFile?.(
+      surface, session.id, messages[0].id, attachment.blobId, otherProof,
+    ))).rejects.toThrow("agent.sessions");
 
     const ownerSessions = await scope.listSessions(surface, { delegation: ownerProof.delegation });
     const otherSessions = await scope.listSessions(surface, { delegation: otherProof.delegation });
@@ -102,7 +114,10 @@ test("persists projects, owner-scoped sessions, messages, and content-addressed 
 test("forks and rewinds the canonical message transcript", async () => {
   await withAgent(async ({ scope }) => {
     const { project, session } = await createSession(scope);
-    const first = await send(scope, session.id, [{ type: "text", text: "first entry" }]);
+    const first = await send(scope, session.id, [
+      { type: "text", text: "first entry" },
+      { type: "file", data: "aGVsbG8=", mimeType: "text/plain", name: "fork-note.txt" },
+    ]);
     await first.done;
     const second = await send(scope, session.id, [{ type: "text", text: "second entry" }]);
     await second.done;
@@ -120,6 +135,11 @@ test("forks and rewinds the canonical message transcript", async () => {
       { type: "text", text: "first entry" },
       { type: "text", text: "second entry" },
     ]);
+    const forkAttachment = forkMessages[0].parts.find((part) => part.type === "file");
+    if (forkAttachment?.type !== "file") throw new Error("Expected the forked attachment.");
+    expect(await scope.getMessageFile?.(surface, fork.id, forkMessages[0].id, forkAttachment.blobId, ownerProof)).toEqual({
+      data: "aGVsbG8=", mimeType: "text/plain", name: "fork-note.txt",
+    });
 
     const rewind = await scope.rewindSession(surface, session.id, second.messageId, ownerProof);
     expect(rewind.revertedMessageIds).toEqual([third.messageId]);
@@ -130,6 +150,70 @@ test("forks and rewinds the canonical message transcript", async () => {
       includeReverted: true,
     });
     expect(allMessages.map((message) => message.id)).toEqual([first.messageId, second.messageId, third.messageId]);
+  });
+});
+
+test("moves idle sessions between projects without changing their parent links", async () => {
+  await withAgent(async ({ scope }) => {
+    const { project: sourceProject, session: parent } = await createSession(scope);
+    const destination = await scope.createProject(surface, {
+      name: "Destination", workspaceDir: process.cwd(), delegation: ownerProof.delegation,
+    });
+    const child = await scope.createSession(surface, {
+      projectId: sourceProject.id,
+      parentSessionId: parent.id,
+      delegation: ownerProof.delegation,
+    });
+    const moved = await scope.updateSession(surface, child.id, { projectId: destination.id }, ownerProof);
+    expect(moved).toMatchObject({ projectId: destination.id, parentSessionId: parent.id });
+    expect(moved.parentRunId).toBeUndefined();
+    await expect(Promise.resolve().then(() => scope.updateSession(surface, child.id, { projectId: "missing-project" }, ownerProof)))
+      .rejects.toThrow("was not found");
+  });
+});
+
+test("session moves require destination project permission and reject busy sessions", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const destination = await scope.createProject(surface, {
+      name: "Destination", workspaceDir: process.cwd(), delegation: ownerProof.delegation,
+    });
+    const active = await send(scope, session.id, [{ type: "text", text: "busy" }]);
+    const call = await controlled.waitForCall(0);
+    await expect(Promise.resolve().then(() => scope.updateSession(surface, session.id, { projectId: destination.id }, ownerProof)))
+      .rejects.toThrow("busy session");
+    call.finish({ reason: "stop", text: "done" });
+    await active.done;
+    await expect(Promise.resolve().then(() => scope.updateSession(surface, session.id, { projectId: destination.id }, otherProof)))
+      .rejects.toThrow("agent.projects.write");
+    expect((await scope.getSession(surface, session.id, ownerProof))?.projectId).not.toBe(destination.id);
+  }, { [model.provider]: controlled.provider }, {
+    userGrants: { "other-user": ["agent.sessions.*"] },
+  });
+});
+
+test("persists only verified originating parent run IDs and reports the latest turn", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope, reopen }) => {
+    const { project, session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "parent turn" }]);
+    const call = await controlled.waitForCall(0);
+    const child = await scope.createSession(surface, { projectId: project.id, parentRunId: turn.runId });
+    expect(child).toMatchObject({ parentSessionId: session.id, parentRunId: turn.runId });
+    call.finish({ reason: "stop", text: "done" });
+    await turn.done;
+    const state = await scope.getSessionState(surface, session.id, ownerProof);
+    expect(state.lastRun).toMatchObject({ runId: turn.runId, kind: "turn", status: "completed" });
+    expect(state.lastRun).not.toHaveProperty("toolResult");
+    await expect(scope.createSession(surface, { projectId: project.id, parentRunId: "unverified-run" }))
+      .rejects.toThrow("running parent turn");
+    const restarted = await reopen();
+    expect(await restarted.getSession(surface, child.id, ownerProof)).toMatchObject({
+      parentSessionId: session.id, parentRunId: turn.runId,
+    });
+  }, { [model.provider]: controlled.provider }, {
+    principalGrants: { [surface.caller]: ["agent.sessions.*", "agent.subagents.spawn"] },
   });
 });
 

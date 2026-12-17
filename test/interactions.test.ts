@@ -21,6 +21,8 @@ test("edits and admits a prompt, checks response bindings, and returns the respo
     };
     const pending = scope.requestInteraction(surface, request);
     const event = await displayed.promise;
+    const recovered = await scope.getSessionState(surface, session.id, ownerProof);
+    expect(recovered.interactions).toEqual([event]);
     expect(events.map(({ envelope }) => envelope.event)).toEqual(["PreAgentInteraction", "AgentInteraction"]);
     expect(events[0].result).toEqual({ interactionId: event.interactionId, admitted: true });
     expect(event).toMatchObject({

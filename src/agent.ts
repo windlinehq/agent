@@ -167,6 +167,7 @@ type PendingInteraction = {
   runId?: string;
   operationRef?: InteractionOperationRef;
   ownerUserId: string;
+  event: AgentInteractionEvent;
   expiresAt: number;
   timer: ReturnType<typeof setTimeout>;
   display: AbortController;
@@ -416,7 +417,7 @@ export class WindlineAgent {
       },
       updateSession: (call, sessionId, patch, opts) => {
         this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.updateSession(sessionId, patch, opts);
+        return this.updateSession(call, sessionId, patch, opts);
       },
       deleteSession: (call, sessionId, opts) => {
         this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
@@ -434,6 +435,10 @@ export class WindlineAgent {
       getSessionMessages: (call, sessionId, opts) => {
         this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
         return this.getSessionMessages(sessionId, opts);
+      },
+      getMessageFile: (call, sessionId, messageId, blobId, opts) => {
+        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        return this.getMessageFile(sessionId, messageId, blobId, opts);
       },
       getSessionState: (call, sessionId, opts) => {
         this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
@@ -774,6 +779,7 @@ export class WindlineAgent {
 
     let ownerUserId: string;
     let parentSessionId = input.parentSessionId;
+    let parentRunId: string | undefined;
     if (input.delegation) {
       ownerUserId = this.requireDelegatedPermission(call, input.delegation, "agent.sessions.create");
       if (parentSessionId) {
@@ -789,6 +795,7 @@ export class WindlineAgent {
       if (!parent) throw new Error("The parent session no longer exists.");
       if (parentSessionId && parentSessionId !== parent.id) throw new Error("parentSessionId does not match parentRunId.");
       parentSessionId = parent.id;
+      parentRunId = input.parentRunId;
       ownerUserId = parent.ownerUserId;
     } else {
       throw new TypeError("A delegation proof or active parentRunId is required.");
@@ -798,6 +805,7 @@ export class WindlineAgent {
       projectId: input.projectId,
       ...(input.title === undefined ? {} : { title: input.title }),
       ...(parentSessionId ? { parentSessionId } : {}),
+      ...(parentRunId ? { parentRunId } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
       ownerUserId,
@@ -821,6 +829,7 @@ export class WindlineAgent {
         ...(envelope.data.title === undefined ? {} : { title: envelope.data.title }),
         ...(envelope.data.model ? { model: envelope.data.model } : {}),
         ...(envelope.data.parentSessionId ? { parentSessionId: envelope.data.parentSessionId } : {}),
+        ...(parentRunId ? { parentRunId } : {}),
         ownerUserId: envelope.data.ownerUserId,
         caller: envelope.data.caller,
         ...(envelope.data.metadata ? { metadata: envelope.data.metadata } : {}),
@@ -896,11 +905,23 @@ export class WindlineAgent {
     } : { sessionId, exists: false });
   }
 
-  private updateSession(sessionId: string, patch: UpdateSessionPatch, opts: AgentAuthOptions): Promise<Session> {
-    this.sessionForUser(sessionId, opts?.delegation);
+  private updateSession(call: CallInfo, sessionId: string, patch: UpdateSessionPatch, opts: AgentAuthOptions): Promise<Session> {
+    const session = this.sessionForUser(sessionId, opts?.delegation);
     if (patch.title !== undefined && typeof patch.title !== "string") throw new TypeError("Session title must be a string.");
     if (patch.status !== undefined && patch.status !== "active" && patch.status !== "archived") {
       throw new TypeError("Session status must be active or archived.");
+    }
+    if (patch.projectId !== undefined) validateString(patch.projectId, "Project id");
+    if (patch.projectId !== undefined && patch.projectId !== session.projectId) {
+      this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
+      if (!this.store.getProject(patch.projectId)) {
+        throw new Error(`Project ${JSON.stringify(patch.projectId)} was not found.`);
+      }
+      const queued = this.store.db.query("SELECT 1 AS busy FROM queue WHERE session_id = ? LIMIT 1").get(sessionId);
+      if (this.activeRuns.has(sessionId) || this.workers.has(sessionId) || this.manualCompactions.has(sessionId) ||
+          this.compactingSessions.has(sessionId) || this.sessionOperationLocks.has(sessionId) || queued) {
+        throw new Error("A busy session cannot be moved to another project.");
+      }
     }
     return Promise.resolve(this.store.updateSession(sessionId, patch));
   }
@@ -1085,6 +1106,22 @@ export class WindlineAgent {
     }));
   }
 
+  private async getMessageFile(
+    sessionId: string,
+    messageId: string,
+    blobId: string,
+    opts: AgentAuthOptions,
+  ): Promise<{ data: string; mimeType: string; name?: string } | null> {
+    this.sessionForUser(sessionId, opts?.delegation);
+    validateString(messageId, "Message id");
+    validateString(blobId, "Blob id");
+    const message = this.store.getMessage(messageId, sessionId);
+    const file = message?.parts.find((part) => part.type === "file" && part.blobId === blobId);
+    if (file?.type !== "file") return null;
+    const attachment = await readAttachment(this.store.blobsDir, file.blobId, file.mimeType);
+    return { ...attachment, ...(file.name === undefined ? {} : { name: file.name }) };
+  }
+
   private getSessionState(sessionId: string, opts: AgentAuthOptions): Promise<SessionState> {
     const session = this.sessionForUser(sessionId, opts?.delegation);
     const running = this.store.db.query(`
@@ -1099,6 +1136,10 @@ export class WindlineAgent {
     const last = this.store.db.query(`
       SELECT usage_json FROM runs WHERE session_id = ? AND usage_json IS NOT NULL ORDER BY ended_at DESC LIMIT 1
     `).get(sessionId) as { usage_json: string } | null;
+    const lastRun = this.store.getLastTurnRun(sessionId);
+    const interactions = [...this.pendingInteractions.values()]
+      .filter((pending) => pending.sessionId === sessionId && pending.expiresAt > Date.now())
+      .map((pending) => pending.event);
     return Promise.resolve({
       session,
       ...(effectiveModel ? { effectiveModel } : {}),
@@ -1112,6 +1153,8 @@ export class WindlineAgent {
         queuedAt: row.created_at,
       })),
       ...(last ? { lastUsage: JSON.parse(last.usage_json) as SessionState["lastUsage"] } : {}),
+      ...(lastRun ? { lastRun } : {}),
+      ...(interactions.length > 0 ? { interactions } : {}),
     });
   }
 
@@ -1457,6 +1500,7 @@ export class WindlineAgent {
       ...(admitted.runId ? { runId: admitted.runId } : {}),
       ...(admitted.operationRef ? { operationRef: admitted.operationRef } : {}),
       ownerUserId: session.ownerUserId,
+      event: displayEvent,
       expiresAt,
       timer,
       display: new AbortController(),

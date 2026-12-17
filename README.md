@@ -79,6 +79,10 @@ Claude Code and OpenCode ask before each enabled built-in call. OpenCode discove
 
 Surfaces receive `agent@1:AgentInteraction` after `PreAgentInteraction` admits the prompt. Reply with `respondToInteraction` using the interaction ID, session ID, run ID, operation reference, delegation proof and an explicit `approved` boolean. The session owner or a user with session write access can respond. The default timeout is five minutes, configurable with `interactionTimeoutMs`.
 
+Clients can read an attachment with `getMessageFile(sessionId, messageId, blobId, opts)`. Agent checks read access to the session and confirms the exact message contains that file, including messages copied into a fork. `updateSession` accepts `projectId` to move an idle session; the caller needs session write access and `agent.projects.write` for the destination. Moves preserve parent session and fork links and fail while the session has active or queued work or compaction.
+
+`getSessionState` includes the latest turn in `lastRun` and any interactions still awaiting a response in `interactions`. Pending interactions can be recovered after a client reconnects while the Agent process is running. They are in memory, so an Agent restart cancels them rather than restoring them.
+
 ## Runtime settings
 
 The plugin also provides `settings@1`. A client can open `windline-agent` settings with a delegated call. The calling user needs `settings.providers.windline-agent.read` to view settings and `settings.providers.windline-agent.write` to change or save them. The plugin manifest declares the provider, but Core permissions still need to grant access to the calling user.

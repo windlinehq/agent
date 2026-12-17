@@ -155,6 +155,7 @@ function context(
       mint: unexpected,
       verify: unexpected,
       revoke: unexpected,
+      revokeProviderTokens: unexpected,
       signDelegation: unexpected,
       revokeDelegation: unexpected,
     },
