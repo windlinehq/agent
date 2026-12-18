@@ -145,7 +145,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS messages_run ON messages(run_id);
 
   CREATE TABLE IF NOT EXISTS background_tools (
-    result_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    intent_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     provider TEXT NOT NULL,
     job_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,

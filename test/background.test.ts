@@ -51,3 +51,25 @@ test("a background tool can wake its idle session after Agent restarts", async (
     next.finish({ reason: "stop", text: "Done." });
   }, { [model.provider]: controlled.provider }, { tools, approveTools: true });
 });
+
+test("a job can finish during ToolRun end hooks without losing its wakeup", async () => {
+  const controlled = controlledInference();
+  let complete: (() => void) | undefined;
+  await withAgent(async ({ agent, scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Run" }]);
+    const call = await controlled.waitForCall(0);
+    complete = () => agent.handleToolJobFinished("plugin:catalog", { jobId: "fast", status: "exited", exitCode: 0 });
+    await call.options.tools!.call("start", "lookup", {}, call.options.signal!);
+    expect(call.options.signal!.aborted).toBe(true);
+    await turn.done;
+    const next = await controlled.waitForCall(1);
+    next.finish({ reason: "stop", text: "Done." });
+  }, { [model.provider]: controlled.provider }, {
+    tools: { catalog: toolProvider("catalog", async () => ({
+      backgroundJobId: "fast", content: [{ type: "text", text: "Started." }],
+    })) },
+    approveTools: true,
+    afterEvent({ envelope }) { if (envelope.event === "ToolRun") complete?.(); },
+  });
+});

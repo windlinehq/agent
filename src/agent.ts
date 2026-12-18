@@ -1292,16 +1292,16 @@ export class WindlineAgent {
         !(data.exitCode === null || Number.isSafeInteger(data.exitCode)) ||
         typeof data.status !== "string" || !["exited", "timed_out", "lost", "killed"].includes(data.status)) return;
     const jobId = data.jobId;
-    const status = data.status === "exited" ? `exit code ${data.exitCode}` : data.status;
+    const status = data.status === "exited" && data.exitCode !== null ? `exit code ${data.exitCode}` : data.status;
     this.store.db.transaction(() => {
       const job = this.store.db.query(`
         SELECT b.*, m.session_id, m.caller, m.reverted FROM background_tools b
-        JOIN messages m ON m.id = b.result_id WHERE b.provider = ? AND b.job_id = ?
+        JOIN messages m ON m.id = b.intent_id WHERE b.provider = ? AND b.job_id = ?
       `).get(emitter, jobId) as {
-        result_id: string; session_id: string; caller: string; tool_name: string; trigger_json: string | null; reverted: number;
+        intent_id: string; session_id: string; caller: string; tool_name: string; trigger_json: string | null; reverted: number;
       } | null;
       if (!job) return;
-      this.store.db.query("DELETE FROM background_tools WHERE result_id = ?").run(job.result_id);
+      this.store.db.query("DELETE FROM background_tools WHERE intent_id = ?").run(job.intent_id);
       const session = this.store.getSession(job.session_id);
       if (!session || session.status !== "active" || job.reverted) return;
       const triggerContext = job.trigger_json ? JSON.parse(job.trigger_json) as TriggerExecutionContext : undefined;
@@ -3301,7 +3301,7 @@ export class WindlineAgent {
       this.persistToolCall(session, queue, payload, resolved?.spec.name ?? payload.toolName, resolved?.provider);
     }
 
-    this.persistToolResult(session, queue, payload, result, resolved?.spec.name ?? payload.toolName, resolved?.provider);
+    this.persistToolResult(session, queue, payload, result, resolved?.spec.name ?? payload.toolName);
     const outcome = result.errorCode === "TOOL_TIMEOUT"
       ? "failed"
       : controller.signal.aborted
@@ -3374,7 +3374,7 @@ export class WindlineAgent {
       return failedToolResult("TOOL_PROVIDER_MIA", `Tool provider ${JSON.stringify(resolved.provider)} is unavailable.`);
     }
     let toolResult: ToolResult | undefined;
-    let toolCallPersisted = false;
+    let intentId: string | undefined;
     let abandoned = false;
     const startedAtMs = Date.now();
     const defaultTimeout = payload.timeoutMs ?? resolved.spec.timeoutMs;
@@ -3406,9 +3406,7 @@ export class WindlineAgent {
     }
 
     const persistIntent = () => {
-      if (toolCallPersisted) return;
-      this.persistToolCall(session, queue, payload, resolved.spec.name, resolved.provider);
-      toolCallPersisted = true;
+      intentId ??= this.persistToolCall(session, queue, payload, resolved.spec.name, resolved.provider);
     };
     try {
       const eventPromise = this.context.emit<AgentToolRunEvent, AgentToolRunEndResult>(
@@ -3479,6 +3477,15 @@ export class WindlineAgent {
             checkedWorkspaceDir,
             active,
           );
+          // Register before ToolRun end hooks, which can outlast a short background job.
+          const jobId = (toolResult as ToolResult & { backgroundJobId?: unknown }).backgroundJobId;
+          if (!abandoned && intentId && !toolResult.isError && typeof jobId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
+            const trigger = this.activeRuns.get(session.id)?.triggerContext;
+            this.store.db.query(`
+              INSERT OR IGNORE INTO background_tools(intent_id, provider, job_id, tool_name, trigger_json)
+              VALUES (?, ?, ?, ?, ?)
+            `).run(intentId, `plugin:${resolved.provider}`, jobId, resolved.spec.name, trigger ? JSON.stringify(trigger) : null);
+          }
           return {
             callId: payload.callId,
             toolProvider: resolved.provider,
@@ -3500,6 +3507,7 @@ export class WindlineAgent {
       if (emitted === null) {
         abandoned = true;
         persistIntent();
+        if (toolResult) return toolResult;
         if (active.providerError) return failedToolResult(active.providerError, `Tool provider ${resolved.provider} became unavailable.`, true);
         return active.timedOut
           ? failedToolResult("TOOL_TIMEOUT", "Tool run timed out.", true)
@@ -3618,8 +3626,8 @@ export class WindlineAgent {
     payload: ToolPayload,
     name: string,
     provider?: string,
-  ): void {
-    this.store.insertMessage({
+  ): string {
+    return this.store.insertMessage({
       sessionId: session.id,
       role: "assistant",
       kind: "internal",
@@ -3635,7 +3643,7 @@ export class WindlineAgent {
         mediation: "windline",
         input: payload.input,
       }],
-    });
+    }).id;
   }
 
   private persistToolResult(
@@ -3644,7 +3652,6 @@ export class WindlineAgent {
     payload: ToolPayload,
     result: ToolResult,
     name: string,
-    provider?: string,
   ): void {
     const resultMessage = this.store.insertMessage({
       sessionId: session.id,
@@ -3665,14 +3672,6 @@ export class WindlineAgent {
       }],
       aborted: result.cancelled === true,
     });
-    const jobId = (result as ToolResult & { backgroundJobId?: unknown }).backgroundJobId;
-    if (provider && !result.isError && typeof jobId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
-      const trigger = this.activeRuns.get(session.id)?.triggerContext;
-      this.store.db.query(`
-        INSERT OR IGNORE INTO background_tools(result_id, provider, job_id, tool_name, trigger_json)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(resultMessage.id, `plugin:${provider}`, jobId, name, trigger ? JSON.stringify(trigger) : null);
-    }
     this.scheduleMessageReindex(resultMessage);
   }
 
@@ -4171,7 +4170,7 @@ export class WindlineAgent {
       if (!resolved) return failedToolResult("TOOL_NOT_FOUND", "Unknown tool.");
       toolActive.tool = { provider: resolved.provider, callId, idempotency: resolved.spec.idempotency };
       const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive, discovery);
-      this.persistToolResult(session, queue, payload, result, resolved.spec.name, resolved.provider);
+      this.persistToolResult(session, queue, payload, result, resolved.spec.name);
       const projected = await this.transformHandoffParts("tool", [{
         type: "tool_result",
         callId,
