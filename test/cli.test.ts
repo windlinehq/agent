@@ -312,11 +312,17 @@ test("session create makes a default project and model from the current director
   const cli = { fakeLog: env.fakeLog, root: env.root, cwd: env.root };
   try {
     const created = await runCli(env.home, [
-      "plugin", "agent", "session", "create", "--provider", providerName, "--model", modelName, "--json",
+      "plugin", "agent", "session", "create", "--provider", providerName, "--model", modelName, "--approval-mode", "restricted", "--json",
     ], cli);
     expect(created).toMatchObject({ code: 0, signal: null, stderr: "" });
     const session = JSON.parse(created.stdout) as Session;
     expect(session.ownerUserId).toBe("root");
+    expect(session.approvalMode).toBe("restricted");
+    const changed = await runCli(env.home, [
+      "plugin", "agent", "session", "approvals", session.id, "auto", "--json",
+    ], cli);
+    expect(changed.code).toBe(0);
+    expect(JSON.parse(changed.stdout).approvalMode).toBe("auto");
 
     const projects = await runCli(env.home, ["plugin", "agent", "project", "list", "--json"], cli);
     const [project] = JSON.parse(projects.stdout) as Project[];

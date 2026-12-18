@@ -13,6 +13,7 @@ import type {
   SendMessageResult,
   TurnStreamDelta,
 } from "@windline/sdk";
+import { isApprovalMode } from "./approvals.js";
 
 type Io = { out(line: string): void; err(line: string): void };
 type Parsed = { flags: Map<string, string | true>; positional: string[] };
@@ -24,7 +25,9 @@ const help = `Windline Agent
 Usage
   windline plugin agent project create [--name NAME] [--workspace DIR] [--provider ID --model ID] [--json]
   windline plugin agent project list [--json]
-  windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--json]
+  windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--approval-mode MODE] [--json]
+  windline plugin agent session approvals SESSION_ID MODE [--json]
+    MODE is manual (default), auto, bypass or restricted. Bypass accepts all permitted tool prompts.
   windline plugin agent session list [--project ID] [--json]
   windline plugin agent session send <SESSION_ID> <MESSAGE> [--json]
   windline plugin agent session resume <SESSION_ID> [--json]
@@ -276,8 +279,10 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
     }
 
     if (group === "session" && subcommand === "create") {
-      const parsed = parseOptions(args.slice(2), new Set(["--project", "--title", "--provider", "--model", "--json"]));
+      const parsed = parseOptions(args.slice(2), new Set(["--project", "--title", "--provider", "--model", "--approval-mode", "--json"]));
       expectPositionals(parsed, 0, "session create [options]");
+      const approvalMode = flag(parsed, "--approval-mode") ?? "manual";
+      if (!isApprovalMode(approvalMode)) throw new UsageError("Expected manual, auto, bypass or restricted.");
       const requestedModel = modelRef(parsed);
       const projects = await call<Project[]>("listProjects", auth);
       let project: Project | undefined;
@@ -299,6 +304,7 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
         } satisfies CreateProjectInput);
       }
       const input: CreateSessionInput = {
+        approvalMode,
         projectId: project.id,
         ...(flag(parsed, "--title") ? { title: flag(parsed, "--title")! } : {}),
         ...(requestedModel ? { model: requestedModel } : {}),
@@ -307,6 +313,16 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
       const session = await call<Session>("createSession", input);
       if (jsonMode(parsed)) io.out(JSON.stringify(session));
       else io.out(`Created session ${session.id} in project ${project.id}.`);
+      return 0;
+    }
+
+    if (group === "session" && subcommand === "approvals") {
+      const parsed = parseOptions(args.slice(2), new Set(["--json"]));
+      expectPositionals(parsed, 2, "session approvals SESSION_ID MODE [--json]");
+      const [sessionId, approvalMode] = parsed.positional;
+      if (!isApprovalMode(approvalMode)) throw new UsageError("Expected manual, auto, bypass or restricted.");
+      const session = await call<Session>("updateSession", sessionId, { approvalMode }, auth);
+      io.out(jsonMode(parsed) ? JSON.stringify(session) : `Session ${session.id} approvals set to ${session.approvalMode}.`);
       return 0;
     }
 
@@ -395,7 +411,9 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
     process.on("SIGTERM", onSignal);
     let prompts = Promise.resolve();
     interactionHandler = (event, signal) => {
-      prompts = prompts.then(() => answerInteraction(event, signal)).catch(() => {});
+      prompts = prompts.then(() => answerInteraction(event, signal)).catch(() => {
+        if (!signal.aborted && !finished) io.err("Could not answer the Agent interaction.");
+      });
       return prompts;
     };
     async function answerInteraction(event: AgentInteractionEvent, signal: AbortSignal) {

@@ -163,3 +163,22 @@ for (const operation of ["cancelRun", "interruptSession"] as const) {
     }, { [model.provider]: provider });
   });
 }
+
+test("logs failed turns and model discovery without exposing provider messages or prompts", async () => {
+  const logs: string[] = [];
+  const provider = inference(async () => ({
+    reason: "error", text: "", error: { code: "rate_limit", retryable: true, message: "private response" },
+  }));
+  provider.listModels = async () => { throw new Error("private credentials"); };
+  await withAgent(async ({ scope }) => {
+    expect(await scope.listModels(surface, ownerProof)).toEqual([]);
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "private input" }]);
+    expect(await turn.done).toMatchObject({ outcome: "failed" });
+    expect(logs).toContain(`turn failed run=${turn.runId} code=rate_limit`);
+    expect(logs.join("\n")).toContain("Model discovery failed for test-inference");
+    expect(logs.join("\n")).not.toContain("private");
+  }, { [model.provider]: provider }, {
+    log(line) { logs.push(line); throw new Error("broken sink"); },
+  });
+});

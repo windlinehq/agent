@@ -43,9 +43,28 @@ Agent sessions created from this CLI belong to `root`. The Agent CLI does not ac
 
 ## Tool approvals
 
-Agent asks for a decision before each exposed `tools@1` call, including calls from a harness and `runToolInSession`. The prompt shows the provider, tool name and arguments. Agent checks the tool's required permission before asking and again before dispatch. Approval applies to that call only. A refusal or timeout returns `TOOL_PERMISSION_DENIED` to the caller.
+Choose a mode in the composer, set `--approval-mode` on session creation, or run `windline plugin agent session approvals SESSION_ID auto`. Only the owner can change a session's mode, and only while it is idle. Existing sessions and forks start in Manual. The mode persists across restarts.
 
-For native tools, Agent passes an approval callback to the harness on authorized runs. The harness controls which built-ins can be intercepted or disabled. Set `disabledTools` in the individual harness's configuration to exclude supported built-ins. Use `exposedTools` in `[windline-agent]` to select Windline provider tools.
+| Mode | How Agent handles tool approvals |
+| --- | --- |
+| `manual` | Ask for each request. A refusal or timeout denies the call. |
+| `auto` | Approve exact matches in the operator's `autoApproveTools` list and ask about everything else. The list starts empty. |
+| `bypass` | Accept every permitted tool request, including requests for more sandbox permissions. Use only for trusted work. |
+| `restricted` | Deny every approval request without prompting. |
+
+Agent applies these decisions to exposed `tools@1` calls, including `runToolInSession`, and approval requests sent by inference harnesses. Questions still need a human answer. Auto and Bypass apply only to trusted runs initiated by the session owner. Other writers, triggers, untrusted inputs and undelegated child runs use Manual unless the session is Restricted. Agent checks required permissions before approval and again before dispatch. A `PreAgentInteraction` hook can veto an automatic approval.
+
+**A harness can perform some native actions without asking.** Restricted cannot block those actions. Bypass can approve a command that writes files even when the initial sandbox is read-only. To exclude supported built-ins, use each harness's `disabledTools`. Use Agent's `exposedTools` to select Windline tools.
+
+Configure Auto under `[windline-agent]`. Matches are case-sensitive and apply to **all arguments** for the named tool. Native rules use the provider's `metadata.nativeTool` value. For example, Codex's `command` would match every command it submits for approval, including escalations. Missing tool names always prompt in Auto.
+
+```toml
+[windline-agent]
+autoApproveTools = [
+  { source = "windline", provider = "catalog", tool = "lookup" },
+  { source = "native", provider = "windline-claudecode", tool = "Read" },
+]
+```
 
 For example, merge the relevant sections into `$WINDLINE_HOME/config.toml`. Native tools require `inference.native_tools.use` for the effective user and Agent service user. The example enables native tools, including operations that some harnesses can run without asking.
 
@@ -77,6 +96,8 @@ Surfaces receive `agent@1:AgentInteraction` after `PreAgentInteraction` admits t
 
 Clients can read an attachment with `getMessageFile(sessionId, messageId, blobId, opts)`. Agent checks read access to the session and confirms the exact message contains that file, including messages copied into a fork. `updateSession` accepts `projectId` to move an idle session; the caller needs session write access and `agent.projects.write` for the destination. Moves preserve parent session and fork links and fail while the session has active or queued work or compaction.
 
+Use `updateSession` with `parentSessionId` to nest an idle session, or pass `null` to detach it. The caller needs write access to the session and the new parent. The parent must be in the same project. Agent rejects cycles and changes during an active originating parent run. Reparenting clears the previous parent run association and preserves fork history.
+
 `getSessionState` includes the latest turn in `lastRun` and any interactions still awaiting a response in `interactions`. Pending interactions can be recovered after a client reconnects while the Agent process is running. They are in memory, so an Agent restart cancels them rather than restoring them.
 
 ## Runtime settings
@@ -85,7 +106,7 @@ The plugin also provides `settings@1`. A client can open `windline-agent` settin
 
 The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout and the automatic compaction threshold. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
 
-Saved settings persist across Agent restarts in the plugin's private data directory. The values in `[windline-agent]` in `config.toml` seed the settings and remain the fallback when an override is cleared. Saving the default model applies it to later turns without a session or project model; live controls apply to later operations as soon as they are changed. Settings do not write to `config.toml`.
+Saved settings persist across Agent and Core restarts in `data/windline-agent/settings.json`; the directory is mode `0700` and the file is mode `0600`. The values in `[windline-agent]` in `config.toml` seed the settings and remain the fallback when an override is cleared. The settings provider does not rewrite `config.toml`. Saving the default model applies it to later turns without a session or project model; live controls apply immediately to later operations and persist across restarts.
 
 ## Commands
 
@@ -93,7 +114,8 @@ Saved settings persist across Agent restarts in the plugin's private data direct
 windline plugin agent
 windline plugin agent project create [--name NAME] [--workspace DIR] [--provider ID --model ID] [--json]
 windline plugin agent project list [--json]
-windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--json]
+windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--approval-mode MODE] [--json]
+windline plugin agent session approvals SESSION_ID MODE [--json]
 windline plugin agent session list [--project ID] [--json]
 windline plugin agent session send <SESSION_ID> <MESSAGE> [--json]
 windline plugin agent session resume <SESSION_ID> [--json]

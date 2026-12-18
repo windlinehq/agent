@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type {
+  ApprovalMode,
   Message,
   MessagePart,
   ModelRef,
@@ -29,6 +30,7 @@ type SessionRow = {
   project_id: string;
   title: string | null;
   status: SessionStatus;
+  approval_mode: ApprovalMode;
   parent_session_id: string | null;
   parent_run_id: string | null;
   forked_from_json: string | null;
@@ -86,6 +88,11 @@ type RunRow = {
 const schema = `
   PRAGMA foreign_keys = ON;
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -16000;
+  PRAGMA mmap_size = 268435456;
+  PRAGMA busy_timeout = 5000;
 
   CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -104,6 +111,7 @@ const schema = `
     status TEXT NOT NULL CHECK (status IN ('active', 'archived')),
     parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
     parent_run_id TEXT,
+    approval_mode TEXT NOT NULL DEFAULT 'manual' CHECK (approval_mode IN ('manual', 'auto', 'bypass', 'restricted')),
     forked_from_json TEXT,
     model_json TEXT,
     owner_user_id TEXT NOT NULL,
@@ -113,6 +121,7 @@ const schema = `
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS sessions_project_created ON sessions(project_id, created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS sessions_project_updated ON sessions(project_id, updated_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_session_id);
 
   CREATE TABLE IF NOT EXISTS messages (
@@ -192,6 +201,8 @@ const schema = `
     ended_at TEXT
   );
   CREATE INDEX IF NOT EXISTS runs_session_created ON runs(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS runs_session_status ON runs(session_id, status, started_at DESC);
+  CREATE INDEX IF NOT EXISTS runs_session_ended ON runs(session_id, ended_at DESC);
 
   CREATE TABLE IF NOT EXISTS queue (
     id TEXT PRIMARY KEY,
@@ -240,7 +251,7 @@ export class AgentStore {
     try {
       db.exec(schema);
       AgentStore.migrateCompactions(db);
-      AgentStore.migrateParentRun(db);
+      AgentStore.migrateSessions(db);
     } catch (error) {
       db.close();
       throw error;
@@ -304,10 +315,13 @@ export class AgentStore {
     migrate();
   }
 
-  private static migrateParentRun(db: Database): void {
+  private static migrateSessions(db: Database): void {
     const columns = db.query("PRAGMA table_info(sessions)").all() as { name: string }[];
     if (!columns.some((column) => column.name === "parent_run_id")) {
       db.exec("ALTER TABLE sessions ADD COLUMN parent_run_id TEXT");
+    }
+    if (!columns.some((column) => column.name === "approval_mode")) {
+      db.exec("ALTER TABLE sessions ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'manual' CHECK (approval_mode IN ('manual', 'auto', 'bypass', 'restricted'))");
     }
   }
 
@@ -429,6 +443,7 @@ export class AgentStore {
   }
 
   createSession(input: {
+    approvalMode?: ApprovalMode;
     id: string;
     projectId: string;
     title?: string;
@@ -443,13 +458,14 @@ export class AgentStore {
     const now = nowIso();
     this.db.query(`
       INSERT INTO sessions (
-        id, project_id, title, status, parent_session_id, parent_run_id, forked_from_json, model_json,
+        id, project_id, title, status, approval_mode, parent_session_id, parent_run_id, forked_from_json, model_json,
         owner_user_id, caller, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id,
       input.projectId,
       input.title ?? null,
+      input.approvalMode ?? "manual",
       input.parentSessionId ?? null,
       input.parentRunId ?? null,
       encodeJson(input.forkedFrom),
@@ -464,6 +480,8 @@ export class AgentStore {
   }
 
   updateSession(id: string, patch: {
+    parentSessionId?: string | null;
+    approvalMode?: ApprovalMode;
     projectId?: string;
     title?: string;
     status?: SessionStatus;
@@ -472,16 +490,21 @@ export class AgentStore {
   }): Session {
     const current = this.getSession(id);
     if (!current) throw new Error(`Session ${JSON.stringify(id)} was not found.`);
+    const parent = patch.parentSessionId === undefined ? current.parentSessionId ?? null : patch.parentSessionId;
     this.db.query(`
       UPDATE sessions
-      SET project_id = ?, title = ?, status = ?, model_json = ?, metadata_json = ?, updated_at = ?
+      SET project_id = ?, title = ?, status = ?, approval_mode = ?, model_json = ?, metadata_json = ?,
+          parent_run_id = CASE WHEN parent_session_id IS ? THEN parent_run_id ELSE NULL END,
+          parent_session_id = ?, updated_at = ?
       WHERE id = ?
     `).run(
       patch.projectId ?? current.projectId,
       patch.title === undefined ? current.title ?? null : patch.title,
       patch.status ?? current.status,
+      patch.approvalMode ?? current.approvalMode ?? "manual",
       encodeJson(patch.model === undefined ? current.model : patch.model ?? undefined),
       encodeJson(patch.metadata === undefined ? current.metadata : patch.metadata),
+      parent, parent,
       nowIso(),
       id,
     );
@@ -495,6 +518,7 @@ export class AgentStore {
 
   getMessages(sessionId: string, options: {
     afterSeq?: number;
+    beforeSeq?: number;
     limit: number;
     includeReverted: boolean;
   }): Message[] {
@@ -504,7 +528,19 @@ export class AgentStore {
       clauses.push("seq > ?");
       values.push(options.afterSeq);
     }
+    if (options.beforeSeq !== undefined) {
+      clauses.push("seq < ?");
+      values.push(options.beforeSeq);
+    }
     if (!options.includeReverted) clauses.push("reverted = 0");
+    // Tail-first paging when beforeSeq is provided without afterSeq: fetch the newest `limit` rows in O(log N), then return ascending.
+    if (options.beforeSeq !== undefined && options.afterSeq === undefined) {
+      const rows = this.db.query(`
+        SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY seq DESC LIMIT ?
+      `).all(...values, options.limit) as MessageRow[];
+      rows.reverse();
+      return rows.map((row) => this.messageFromRow(row));
+    }
     const rows = this.db.query(`
       SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY seq LIMIT ?
     `).all(...values, options.limit) as MessageRow[];
@@ -688,6 +724,7 @@ export class AgentStore {
       projectId: row.project_id,
       ...(row.title === null ? {} : { title: row.title }),
       status: row.status,
+      approvalMode: row.approval_mode,
       ...(row.parent_session_id === null ? {} : { parentSessionId: row.parent_session_id }),
       ...(row.parent_run_id === null ? {} : { parentRunId: row.parent_run_id }),
       ...(forkedFrom ? { forkedFrom } : {}),

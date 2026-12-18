@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type {
+  ApprovalMode,
   AgentModelSwitchEvent,
   AgentCompactEvent,
   AgentSessionCreateEvent,
@@ -81,8 +82,9 @@ import type {
   UpdateProjectPatch,
   UpdateSessionPatch,
 } from "@windline/sdk";
-import { inferencePermissions, type PluginContext } from "@windline/sdk";
+import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, inferencePermissions, type PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment } from "./store.js";
+import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
 import { AgentSettings } from "./settings.js";
 
 type QueueRow = {
@@ -98,12 +100,14 @@ type QueueRow = {
 };
 
 type TurnPayload = {
+  approvalMode?: ApprovalMode;
   inputId: string;
   outputSchema?: JsonSchema;
   triggerContext?: TriggerExecutionContext;
   effectiveUserId?: string;
 };
 type ToolPayload = {
+  approvalMode?: ApprovalMode;
   callId: string;
   toolName: string;
   input: Record<string, unknown>;
@@ -151,6 +155,7 @@ type TurnToolCatalog = {
   routes: Map<string, ResolvedTool>;
 };
 type ActiveRun = {
+  approvalMode: ApprovalMode;
   runId: string;
   controller: AbortController;
   provider?: string;
@@ -159,6 +164,7 @@ type ActiveRun = {
   providerError?: ToolErrorCode;
   lifecycleError?: { code: string; message: string };
   tool?: { provider: string; callId: string; idempotency?: ToolSpec["idempotency"]; dispatched?: boolean };
+  deltaFailureLogged?: boolean;
   timedOut?: boolean;
   toolCalls?: Map<string, ActiveRun>;
 };
@@ -184,20 +190,21 @@ type InteractionGate = {
 const maxInteractionTimeoutMs = 10 * 60 * 1_000;
 const maxToolTimeoutMs = 10 * 60 * 1_000;
 const maxInteractionTombstones = 1_000;
-const eventEditableFields = {
-  "agent@1:SessionCreate": ["/title", "/model", "/metadata"],
-  "agent@1:SessionDelete": [],
-  "agent@1:SessionFork": ["/title", "/metadata"],
-  "agent@1:SessionRewind": [],
-  "agent@1:TurnStart": ["/metadata"],
-  "agent@1:TurnDelta": [],
-  "agent@1:ToolRun": ["/timeoutMs", "/metadata"],
-  "agent@1:PreAgentInteraction": ["/prompt", "/options", "/timeoutMs", "/metadata"],
-  "agent@1:AgentInteraction": [],
-  "agent@1:ModelSwitch": ["/toModel"],
-  "agent@1:RunEnded": [],
-  "agent@1:Compact": ["/model"],
-} as const;
+const eventEditableFields = Object.freeze({
+  "agent@1:SessionCreate": Object.freeze(["/title", "/model", "/metadata"]),
+  "agent@1:SessionDelete": Object.freeze([]),
+  "agent@1:SessionFork": Object.freeze(["/title", "/metadata"]),
+  "agent@1:SessionRewind": Object.freeze([]),
+  "agent@1:TurnStart": Object.freeze(["/metadata"]),
+  "agent@1:TurnDelta": Object.freeze([]),
+  "agent@1:ToolRun": Object.freeze(["/timeoutMs", "/metadata"]),
+  "agent@1:PreAgentInteraction": Object.freeze(["/prompt", "/options", "/timeoutMs", "/metadata"]),
+  "agent@1:AgentInteraction": Object.freeze([]),
+  "agent@1:ModelSwitch": Object.freeze(["/toModel"]),
+  "agent@1:RunEnded": Object.freeze([]),
+  "agent@1:Compact": Object.freeze(["/model"]),
+} as const);
+const modelsCacheTtlMs = 5_000;
 const nativeConfigMessage = "This provider requires native tools. Ask the operator to enable windline-agent.allowUnmediatedNativeTools in config.toml.";
 
 function nativeToolPolicy(capabilities: ProviderCapabilities, optIn: boolean) {
@@ -324,6 +331,17 @@ function resolveConfiguredModel(value: unknown): ModelRef | undefined {
   };
 }
 
+// Provider-supplied codes are not necessarily valid SDK values. Never log arbitrary errors.
+const failureCodes = new Set<string>([
+  ...Object.values(INFERENCE_ERROR_CODES), ...Object.values(TOOL_ERROR_CODES),
+  "agent_error", "inference_error", "model_not_configured", "turn_start_failed", "workspace_denied",
+  "inference_provider_mia", "inference_provider_kia", "inference_provider_unloaded",
+]);
+
+function failureCode(code?: string): string {
+  return code && failureCodes.has(code) ? code : "unknown";
+}
+
 export class WindlineAgent {
   readonly store: AgentStore;
   private readonly runtimeSettings: AgentSettings;
@@ -340,6 +358,8 @@ export class WindlineAgent {
   private readonly manualCompactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly warnedCompactionProviders = new Set<string>();
   private readonly quarantinedProviders = new Set<string>();
+  private readonly providerModelsCache = new Map<string, { models: ModelInfo[]; expiresAt: number }>();
+  private readonly providerModelsInFlight = new Map<string, Promise<ModelInfo[]>>();
   private readonly pendingInteractions = new Map<string, PendingInteraction>();
   private readonly interactionGates = new Map<string, InteractionGate>();
   private readonly settledInteractions = new Map<string, "expired" | "duplicate" | "not_found">();
@@ -353,6 +373,10 @@ export class WindlineAgent {
     this.context = context;
     this.store = store;
     this.runtimeSettings = runtimeSettings;
+  }
+
+  private warn(message: string): void {
+    try { this.context.log(message); } catch { /* Logging must not affect run or event delivery. */ }
   }
 
   static async open(context: PluginContext): Promise<WindlineAgent> {
@@ -786,6 +810,11 @@ export class WindlineAgent {
     const project = this.store.getProject(input.projectId);
     if (!project) throw new Error(`Project ${JSON.stringify(input.projectId)} was not found.`);
 
+    const approvalMode = input.approvalMode === undefined ? "manual" : input.approvalMode;
+    if (!isApprovalMode(approvalMode)) throw new TypeError("Invalid approval mode.");
+    if (!input.delegation && (approvalMode === "bypass" || approvalMode === "auto")) {
+      throw new PermissionDeniedError("Only the owner can enable automatic approvals.");
+    }
     let ownerUserId: string;
     let parentSessionId = input.parentSessionId;
     let parentRunId: string | undefined;
@@ -833,6 +862,7 @@ export class WindlineAgent {
         throw new TypeError("Session metadata must be an object.");
       }
       created = this.store.createSession({
+        approvalMode,
         id: newId(),
         projectId: envelope.data.projectId,
         ...(envelope.data.title === undefined ? {} : { title: envelope.data.title }),
@@ -920,15 +950,44 @@ export class WindlineAgent {
     if (patch.status !== undefined && patch.status !== "active" && patch.status !== "archived") {
       throw new TypeError("Session status must be active or archived.");
     }
+    if (patch.approvalMode !== undefined) {
+      if (!isApprovalMode(patch.approvalMode)) throw new TypeError("Invalid approval mode.");
+      if (this.verify(opts.delegation) !== session.ownerUserId) {
+        throw new PermissionDeniedError("Only the session owner can change approvals.");
+      }
+    }
     if (patch.projectId !== undefined) validateString(patch.projectId, "Project id");
     if (patch.projectId !== undefined && patch.projectId !== session.projectId) {
       this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
       if (!this.store.getProject(patch.projectId)) {
         throw new Error(`Project ${JSON.stringify(patch.projectId)} was not found.`);
       }
+    }
+    const changingParent = patch.parentSessionId !== undefined && patch.parentSessionId !== (session.parentSessionId ?? null);
+    if (changingParent) {
+      if (session.parentRunId && getRunRow(this.store.db, session.parentRunId)?.status === "running") {
+        throw new Error("Wait for the parent turn to finish before changing the parent.");
+      }
+      if (patch.parentSessionId != null) {
+        validateString(patch.parentSessionId, "Parent session id");
+        this.requireSessionPermission(call, patch.parentSessionId, opts.delegation, "write");
+        const parent = this.sessionForUser(patch.parentSessionId, opts.delegation);
+        if (parent.projectId !== (patch.projectId ?? session.projectId)) throw new Error("Choose a parent in the same project.");
+        const seen = new Set([sessionId]);
+        for (let ancestor: Session | undefined = parent; ancestor; ) {
+          if (seen.has(ancestor.id)) throw new Error("A session cannot be its own ancestor.");
+          seen.add(ancestor.id);
+          ancestor = ancestor.parentSessionId ? this.store.getSession(ancestor.parentSessionId) ?? undefined : undefined;
+        }
+      }
+    }
+    const changingMode = patch.approvalMode !== undefined && patch.approvalMode !== session.approvalMode;
+    if (changingParent || changingMode || (patch.projectId !== undefined && patch.projectId !== session.projectId)) {
       const queued = this.store.db.query("SELECT 1 AS busy FROM queue WHERE session_id = ? LIMIT 1").get(sessionId);
       if (this.activeRuns.has(sessionId) || this.workers.has(sessionId) || this.manualCompactions.has(sessionId) ||
           this.compactingSessions.has(sessionId) || this.sessionOperationLocks.has(sessionId) || queued) {
+        if (changingParent) throw new Error("Wait for the session to finish before changing the parent.");
+        if (changingMode) throw new Error("Wait for the session to finish before changing approval mode.");
         throw new Error("A busy session cannot be moved to another project.");
       }
     }
@@ -1108,8 +1167,12 @@ export class WindlineAgent {
     if (opts.afterSeq !== undefined && (!Number.isInteger(opts.afterSeq) || opts.afterSeq < 0)) {
       throw new RangeError("afterSeq must be a non-negative integer.");
     }
+    if (opts.beforeSeq !== undefined && (!Number.isInteger(opts.beforeSeq) || opts.beforeSeq < 1)) {
+      throw new RangeError("beforeSeq must be a positive integer.");
+    }
     return Promise.resolve(this.store.getMessages(sessionId, {
       ...(opts.afterSeq === undefined ? {} : { afterSeq: opts.afterSeq }),
+      ...(opts.beforeSeq === undefined ? {} : { beforeSeq: opts.beforeSeq }),
       limit,
       includeReverted: opts.includeReverted ?? false,
     }));
@@ -1171,14 +1234,15 @@ export class WindlineAgent {
     if (this.closing) throw new Error("windline-agent is stopping.");
     let session: Session;
     let effectiveUserId: string;
+    let ownerInitiated = false;
     if (input.triggerContext) {
       session = this.store.getSession(input.sessionId)!;
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
       effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
     } else if (input.delegation) {
       this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
-      this.verify(input.delegation);
       session = this.sessionForUser(input.sessionId, input.delegation);
+      ownerInitiated = this.verify(input.delegation) === session.ownerUserId && !input.untrusted;
       effectiveUserId = session.ownerUserId;
     } else if (input.parentRunId) {
       this.requirePrincipalPermission(call, "agent.subagents.spawn");
@@ -1264,6 +1328,7 @@ export class WindlineAgent {
       messageId,
       JSON.stringify({
         inputId,
+        approvalMode: runApprovalMode(session.approvalMode, ownerInitiated),
         ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
         ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
         effectiveUserId,
@@ -1289,14 +1354,15 @@ export class WindlineAgent {
     if (this.closing) throw new Error("windline-agent is stopping.");
     let session: Session;
     let effectiveUserId: string;
+    let ownerInitiated = false;
     if (input.triggerContext) {
       session = this.store.getSession(input.sessionId)!;
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
       effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
     } else if (input.delegation) {
       this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
-      this.verify(input.delegation);
       session = this.sessionForUser(input.sessionId, input.delegation);
+      ownerInitiated = this.verify(input.delegation) === session.ownerUserId && !input.untrusted;
       effectiveUserId = session.ownerUserId;
     } else {
       throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
@@ -1311,6 +1377,7 @@ export class WindlineAgent {
     const callId = newId();
     const createdAt = nowIso();
     const payload: ToolPayload = {
+      approvalMode: runApprovalMode(session.approvalMode, ownerInitiated),
       callId,
       toolName: input.toolName.trim(),
       input: input.input,
@@ -1366,7 +1433,7 @@ export class WindlineAgent {
     return this.pendingInteractions.get(interactionId)?.display.signal;
   }
 
-  private async requestInteraction(caller: string, input: InteractionRequest, signal?: AbortSignal): Promise<InteractionResponse> {
+  private async requestInteraction(caller: string, input: InteractionRequest, signal?: AbortSignal, target?: ApprovalTarget): Promise<InteractionResponse> {
     const interactionId = newId();
     const cancel = () => {
       const gate = this.interactionGates.get(interactionId);
@@ -1379,13 +1446,13 @@ export class WindlineAgent {
     if (signal?.aborted) return { interactionId, status: "cancelled", approved: false };
     signal?.addEventListener("abort", cancel, { once: true });
     try {
-      return await this.runInteraction(interactionId, caller, input);
+      return await this.runInteraction(interactionId, caller, input, target);
     } finally {
       signal?.removeEventListener("abort", cancel);
     }
   }
 
-  private async runInteraction(interactionId: string, caller: string, input: InteractionRequest): Promise<InteractionResponse> {
+  private async runInteraction(interactionId: string, caller: string, input: InteractionRequest, target?: ApprovalTarget): Promise<InteractionResponse> {
     if (this.closing) throw new Error("windline-agent is stopping.");
     validateString(input.sessionId, "Session id");
     validateString(input.kind, "Interaction kind");
@@ -1412,6 +1479,10 @@ export class WindlineAgent {
         throw new Error("runId must identify an active run on the interaction session.");
       }
     }
+    // Never infer consent from a prompt or mutable interaction metadata.
+    const mode = this.activeRuns.get(session.id)?.approvalMode ?? "manual";
+    const decision = input.kind === "approval" && input.runId
+      ? approvalDecision(mode, target, this.context.config.autoApproveTools) : "ask";
     const defaultTimeout = this.configuredInteractionTimeoutMs();
     const requestedTimeout = input.timeoutMs ?? defaultTimeout;
     validateOptionalTimeout(requestedTimeout, "Interaction timeout", maxInteractionTimeoutMs);
@@ -1435,7 +1506,10 @@ export class WindlineAgent {
       prompt: input.prompt,
       ...(options ? { options } : {}),
       timeoutMs: requestedTimeout,
-      ...(input.metadata ? { metadata: input.metadata } : {}),
+      ...(input.metadata || target ? { metadata: {
+        ...input.metadata,
+        ...(target ? { approvalMode: mode, approvalDecision: decision } : {}),
+      } } : {}),
       ownerUserId: session.ownerUserId,
       caller,
     };
@@ -1466,6 +1540,7 @@ export class WindlineAgent {
       }
       preAdmitted = !result.cancelled && Boolean(result.result && admitted);
     } catch {
+      this.warn("PreAgentInteraction failed. Cancelling interaction.");
       preAdmitted = false;
     }
 
@@ -1476,6 +1551,11 @@ export class WindlineAgent {
       return { interactionId, status: "cancelled", approved: false };
     }
 
+    // Admission hooks and cancellation always win, including in Bypass.
+    if (decision !== "ask") {
+      this.interactionGates.delete(interactionId);
+      return { interactionId, status: "responded", approved: decision === "allow" };
+    }
     const effectiveTimeout = admitted.timeoutMs ?? defaultTimeout;
     validateOptionalTimeout(effectiveTimeout, "Interaction timeout", maxInteractionTimeoutMs);
     const expiresAt = Date.now() + effectiveTimeout;
@@ -1524,8 +1604,9 @@ export class WindlineAgent {
         undefined,
         { editableFields: eventEditableFields["agent@1:AgentInteraction"] },
       );
-      void broadcast.catch(() => {});
+      void broadcast.catch(() => this.warn("AgentInteraction broadcast failed."));
     } catch {
+      this.warn("AgentInteraction broadcast failed. Cancelling interaction.");
       this.cancelInteraction(interactionId);
     }
     return responsePromise;
@@ -1833,7 +1914,7 @@ export class WindlineAgent {
         }
         if (issues.length) reasons.set(provider, issues.join("\n"));
       } catch {
-        // Transient discovery failures must not disable an otherwise usable model.
+        this.warn(`Capability check failed for ${provider}. Showing models without access status.`);
       }
     }));
     const fallback = this.runtimeSettings.current().defaultModel;
@@ -1844,17 +1925,38 @@ export class WindlineAgent {
     }));
   }
 
-  private listModels(filter?: ListModelsFilter): Promise<ModelInfo[]> {
-    const providers = filter?.provider ? [filter.provider] : this.context.scopes.providers("inference@1");
-    return Promise.all(providers.map(async (provider) => {
+  private listModelsForProvider(provider: string): Promise<ModelInfo[]> {
+    const now = Date.now();
+    const cached = this.providerModelsCache.get(provider);
+    if (cached && cached.expiresAt > now) {
+      return Promise.resolve(cached.models);
+    }
+    const inflight = this.providerModelsInFlight.get(provider);
+    if (inflight) return inflight;
+    const job = (async (): Promise<ModelInfo[]> => {
       if (!await this.providerAvailable("inference@1", provider)) return [];
       try {
         const models = await this.context.scopes.call("inference@1", provider, "listModels") as ModelInfo[];
-        return models.map((model) => ({ ...model, provider }));
+        const tagged = models.map((model) => ({ ...model, provider }));
+        this.providerModelsCache.set(provider, { models: tagged, expiresAt: Date.now() + modelsCacheTtlMs });
+        return tagged;
       } catch {
+        this.warn(`Model discovery failed for ${provider}. Omitting its models.`);
         return [];
       }
-    })).then((models) => this.applyModelCatalog(models.flat(), filter?.provider));
+    })().finally(() => {
+      if (this.providerModelsInFlight.get(provider) === job) {
+        this.providerModelsInFlight.delete(provider);
+      }
+    });
+    this.providerModelsInFlight.set(provider, job);
+    return job;
+  }
+
+  private listModels(filter?: ListModelsFilter): Promise<ModelInfo[]> {
+    const providers = filter?.provider ? [filter.provider] : this.context.scopes.providers("inference@1");
+    return Promise.all(providers.map((provider) => this.listModelsForProvider(provider)))
+      .then((models) => this.applyModelCatalog(models.flat(), filter?.provider));
   }
 
   private applyModelCatalog(models: ModelInfo[], providerFilter?: string): ModelInfo[] {
@@ -2262,9 +2364,9 @@ export class WindlineAgent {
               }
             }
           }
-        } catch (error) {
+        } catch {
           if (input.signal.aborted) throw new Error("Compaction was cancelled.");
-          try { this.context.log(`Native compaction unavailable for ${JSON.stringify(selectedModel.provider)}: ${error instanceof Error ? error.message : String(error)}`); } catch {}
+          this.warn(`Native compaction failed for ${selectedModel.provider}. Trying fallback compaction.`);
         }
       }
       if (input.signal.aborted) throw new Error("Compaction was cancelled.");
@@ -2821,7 +2923,7 @@ export class WindlineAgent {
   private warnCompactionContinuity(provider: string): void {
     if (this.warnedCompactionProviders.has(provider)) return;
     this.warnedCompactionProviders.add(provider);
-    try { this.context.log(`Inference provider ${JSON.stringify(provider)} compacts without exposing boundaries; transcript continuity may be degraded.`); } catch {}
+    this.warn(`Inference provider ${JSON.stringify(provider)} compacts without exposing boundaries; transcript continuity may be degraded.`);
   }
 
   handleProviderLifecycle(
@@ -2836,7 +2938,8 @@ export class WindlineAgent {
       : eventName === "core:PluginUnloaded"
         ? "TOOL_PROVIDER_UNLOADED"
         : "TOOL_PROVIDER_KIA";
-    if (affectsInference) void this.runtimeSettings.changed().catch(() => {});
+    this.providerModelsCache.delete(event.plugin);
+    if (affectsInference) void this.runtimeSettings.changed().catch(() => this.warn("Settings change notification failed."));
     if (eventName === "core:PluginUnloaded") this.quarantinedProviders.delete(event.plugin);
     else if (affectsInference || affectsTools || affectsContext) this.quarantinedProviders.add(event.plugin);
     if (affectsInference || affectsTools) {
@@ -2891,7 +2994,7 @@ export class WindlineAgent {
       }
     }
     if (eventName === "core:PluginKIA" || eventName === "core:PluginMIA") {
-      try { this.context.log(`Provider ${JSON.stringify(event.plugin)} entered quarantine after ${eventName}.`); } catch {}
+      this.warn(`Provider ${JSON.stringify(event.plugin)} entered quarantine after ${eventName}.`);
     }
   }
 
@@ -2899,8 +3002,8 @@ export class WindlineAgent {
     this.transformSnapshot = undefined;
     this.compiledTransforms.clear();
     const task = this.transformReindex.then(() => this.reindexSearchView());
-    this.transformReindex = task.catch((error: unknown) => {
-      try { this.context.log(`Message search reindex failed: ${error instanceof Error ? error.message : String(error)}`); } catch {}
+    this.transformReindex = task.catch(() => {
+      this.warn("Message search reindex failed.");
     });
     return task;
   }
@@ -2911,8 +3014,8 @@ export class WindlineAgent {
       const transformed = await this.transformHandoffParts(message.role, message.parts, this.transformSnapshot);
       this.store.reindexMessage(message.id, message.sessionId, transformed);
     });
-    this.transformReindex = task.catch((error: unknown) => {
-      try { this.context.log(`Message search reindex failed: ${error instanceof Error ? error.message : String(error)}`); } catch {}
+    this.transformReindex = task.catch(() => {
+      this.warn("Message search reindex failed.");
     });
   }
 
@@ -2927,7 +3030,7 @@ export class WindlineAgent {
           selected = candidate;
           break;
         } catch {
-          // A missing or unavailable context provider means the searchable view has no transforms.
+          this.warn(`Transform rule discovery failed for ${provider}. Skipping its search transforms.`);
         }
       }
     }
@@ -3069,14 +3172,14 @@ export class WindlineAgent {
     const worker = Promise.resolve().then(() => this.drainSession(sessionId)).catch((error: unknown) => {
       failed = true;
       const message = error instanceof Error ? error.message : String(error);
-      try {
-        this.context.log(`Run queue for session ${JSON.stringify(sessionId)} stopped: ${message}`);
-      } catch {}
+      this.warn(`Run queue stopped for session=${sessionId}.`);
       try {
         const rows = this.store.db.query("SELECT run_id FROM queue WHERE session_id = ?").all(sessionId) as Array<{ run_id: string }>;
         this.store.db.query("DELETE FROM queue WHERE session_id = ?").run(sessionId);
         for (const { run_id: runId } of rows) this.finishQueuedRun(runId, "failed", message, "agent_error");
-      } catch {}
+      } catch {
+        this.warn(`Failed to mark queued runs as failed for session=${sessionId}.`);
+      }
     }).finally(() => {
       if (this.workers.get(sessionId) === worker) this.workers.delete(sessionId);
       if (!failed && !this.closing && this.hasQueuedRuns(sessionId)) this.scheduleDrain(sessionId);
@@ -3121,6 +3224,7 @@ export class WindlineAgent {
       controller,
       ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
       ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
+      approvalMode: queuedApprovalMode(session.approvalMode, payload.approvalMode),
     };
     this.activeRuns.set(session.id, active);
     const startedAt = nowIso();
@@ -3183,6 +3287,7 @@ export class WindlineAgent {
       try {
         specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
       } catch {
+        this.warn(`Tool discovery failed for ${provider}. Omitting its tools.`);
         return [];
       }
       if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
@@ -3286,7 +3391,7 @@ export class WindlineAgent {
               operationRef: { kind: "tool_call", id: payload.callId },
               prompt: `Allow ${resolved.provider}/${resolved.spec.name}?\n${JSON.stringify(payload.input, redactApprovalField)}`,
               metadata: { toolProvider: resolved.provider, toolName: resolved.spec.name },
-            }, active.controller.signal);
+            }, active.controller.signal, { source: "windline", provider: resolved.provider, tool: resolved.spec.name });
             if (response.status !== "responded" || response.approved !== true) {
               throw new PermissionDeniedError("Tool approval was declined or expired.");
             }
@@ -3513,6 +3618,7 @@ export class WindlineAgent {
     endedAt: string,
     kind: "turn" | "tool" = runRow.kind,
   ): Promise<void> {
+    if (outcome === "failed") this.warn(`${kind} failed run=${runRow.id} code=${failureCode(errorCode)}`);
     const currentRun = getRunRow(this.store.db, runRow.id) ?? runRow;
     const event: AgentRunEndedEvent = {
       sessionId: session.id,
@@ -3533,7 +3639,7 @@ export class WindlineAgent {
         editableFields: eventEditableFields["agent@1:RunEnded"],
       });
     } catch {
-      // Observable end hooks must not change the stored run result.
+      this.warn(`RunEnded delivery failed run=${runRow.id}`);
     }
   }
 
@@ -3565,6 +3671,7 @@ export class WindlineAgent {
       try {
         specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
       } catch {
+        this.warn(`Tool discovery failed for ${provider}. Omitting its tools.`);
         return [];
       }
       if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
@@ -3651,8 +3758,8 @@ export class WindlineAgent {
         this.compiledTransforms.clear();
         this.transformSnapshot = snapshot;
         const task = this.transformReindex.then(() => this.reindexSearchView(snapshot));
-        this.transformReindex = task.catch((error: unknown) => {
-          try { this.context.log(`Message search reindex failed: ${error instanceof Error ? error.message : String(error)}`); } catch {}
+        this.transformReindex = task.catch(() => {
+          this.warn("Message search reindex failed.");
         });
         await task;
       }
@@ -3888,7 +3995,7 @@ export class WindlineAgent {
         const maxInputBytes = rule.maxInputBytes ?? 65_536;
         if (Buffer.byteLength(output, "utf8") > maxInputBytes) {
           if ((rule.onLimit ?? "skip") === "fail") throw new Error(`Message transform ${JSON.stringify(rule.id)} exceeded its input size limit.`);
-          this.context.log(`Skipped context transform ${JSON.stringify(rule.id)} because its input exceeded ${maxInputBytes} bytes.`);
+          this.warn(`Skipped context transform ${JSON.stringify(rule.id)} because its input exceeded ${maxInputBytes} bytes.`);
           continue;
         }
         const key = `${snapshot.version}:${rule.id}`;
@@ -3949,6 +4056,7 @@ export class WindlineAgent {
       return failedToolResult("TOOL_INVALID_INPUT", "Tool input could not be copied for approval.");
     }
     const toolActive: ActiveRun = {
+      approvalMode: active.approvalMode,
       runId: queue.run_id,
       controller: new AbortController(),
       tool: { provider: resolved.provider, callId, idempotency: resolved.spec.idempotency },
@@ -4140,6 +4248,7 @@ export class WindlineAgent {
       toolCalls: new Map(),
       ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
       ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
+      approvalMode: queuedApprovalMode(session.approvalMode, payload.approvalMode),
     };
     this.activeRuns.set(session.id, active);
     this.pendingTurnStarts.delete(queue.run_id);
@@ -4386,6 +4495,10 @@ export class WindlineAgent {
     ): Promise<InteractionResponse | undefined> => {
       if (!active.provider || lifetime.aborted || signal?.aborted) return;
       try {
+        this.requireEffectivePermission(
+          session, active.effectiveUserId ?? session.ownerUserId, caller,
+          active.triggerContext, "inference.native_tools.use",
+        );
         const response = await this.requestInteraction(`plugin:${active.provider}`, {
           sessionId: session.id,
           runId: active.runId,
@@ -4396,7 +4509,11 @@ export class WindlineAgent {
           prompt: request.prompt,
           metadata: request.metadata,
           options: request.options,
-        }, signal ? AbortSignal.any([lifetime, signal]) : lifetime);
+        }, signal ? AbortSignal.any([lifetime, signal]) : lifetime, request.kind === "approval" ? {
+          source: "native",
+          provider: active.provider,
+          tool: typeof request.metadata?.nativeTool === "string" ? request.metadata.nativeTool : undefined,
+        } : undefined);
         if (lifetime.aborted || signal?.aborted || response.status !== "responded" || response.approved === false) return;
         this.requireEffectivePermission(
           session, active.effectiveUserId ?? session.ownerUserId, caller,
@@ -4404,6 +4521,7 @@ export class WindlineAgent {
         );
         return response;
       } catch {
+        if (!lifetime.aborted && !signal?.aborted) this.warn("Native interaction failed. Denying request.");
         return undefined;
       }
     };
@@ -4475,6 +4593,9 @@ export class WindlineAgent {
         input: event.input,
       });
     } else if (event.type === "tool_call_end") {
+      if (event.result.isError && !event.result.cancelled) {
+        this.warn(`Tool call failed run=${queue.run_id} code=${failureCode(event.result.errorCode)}`);
+      }
       this.emitTurnDelta(queue, session, caller, {
         type: "tool_call_finished",
         callId: event.callId,
@@ -4504,7 +4625,12 @@ export class WindlineAgent {
     };
     void this.context.emit<AgentTurnDeltaEvent>("agent@1", "TurnDelta", event, undefined, {
       editableFields: eventEditableFields["agent@1:TurnDelta"],
-    }).catch(() => {});
+    }).catch(() => {
+      const active = this.activeRuns.get(session.id);
+      if (active?.runId !== queue.run_id || active.deltaFailureLogged) return;
+      active.deltaFailureLogged = true;
+      this.warn(`TurnDelta delivery failed run=${queue.run_id}`);
+    });
   }
 
   private finishQueuedRun(runId: string, outcome: "cancelled" | "failed", error: string, errorCode: string = outcome): void {
@@ -4516,7 +4642,11 @@ export class WindlineAgent {
     if (result.changes === 0) return;
     const run = getRunRow(this.store.db, runId);
     const session = run ? this.store.getSession(run.session_id) : null;
-    if (run && session) void this.emitRunEnded(run, session, outcome, errorCode, endedAt).catch(() => {});
+    if (run && session) {
+      void this.emitRunEnded(run, session, outcome, errorCode, endedAt).catch(() => this.warn(`RunEnded preparation failed run=${runId}`));
+    } else if (outcome === "failed") {
+      this.warn(`Queued run failed run=${runId} code=${failureCode(errorCode)}`);
+    }
     safeCallback(this.callbacks.get(runId), {
       type: "finish",
       outcome,
@@ -4534,7 +4664,11 @@ export class WindlineAgent {
     `).run(errorCode, error, endedAt, runId);
     const run = getRunRow(this.store.db, runId);
     const session = run ? this.store.getSession(run.session_id) : null;
-    if (run && session) void this.emitRunEnded(run, session, "failed", errorCode, endedAt).catch(() => {});
+    if (run && session) {
+      void this.emitRunEnded(run, session, "failed", errorCode, endedAt).catch(() => this.warn(`RunEnded preparation failed run=${runId}`));
+    } else {
+      this.warn(`Run failed run=${runId} code=${failureCode(errorCode)}`);
+    }
     for (const [sessionId, active] of this.activeRuns) {
       if (active.runId === runId) this.activeRuns.delete(sessionId);
     }
@@ -4548,6 +4682,7 @@ export class WindlineAgent {
       kind: "turn" | "tool";
       payload_json: string;
     }>;
+    if (rows.length) this.warn(`Cancelling ${rows.length} stale queued runs during startup.`);
     for (const row of rows) {
       if (row.kind === "tool") {
         this.finishQueuedToolRun(row.run_id, JSON.parse(row.payload_json) as ToolPayload, "Queued tool run cancelled during startup.");

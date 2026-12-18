@@ -41,6 +41,7 @@ test("migrates legacy compactions to owner/provider metadata and nullable summar
     db.close();
 
     const migrated = await AgentStore.open(dataDir);
+    expect(migrated.getSession("s")?.approvalMode).toBe("manual");
     expect(migrated.db.query("PRAGMA table_info(sessions)").all()).toContainEqual(
       expect.objectContaining({ name: "parent_run_id" }),
     );
@@ -153,6 +154,28 @@ test("forks and rewinds the canonical message transcript", async () => {
   });
 });
 
+test("updates parent links, checks write access, and rejects cycles", async () => {
+  await withAgent(async ({ scope }) => {
+    const { project, session: root } = await createSession(scope);
+    const child = await scope.createSession(surface, { projectId: project.id, delegation: ownerProof.delegation });
+    const leaf = await scope.createSession(surface, { projectId: project.id, parentSessionId: child.id, delegation: ownerProof.delegation });
+    const change = async (id: string, parentSessionId: string | null) =>
+      scope.updateSession(surface, id, { parentSessionId }, ownerProof);
+    expect((await change(child.id, root.id)).parentSessionId).toBe(root.id);
+    await expect(change(root.id, leaf.id)).rejects.toThrow("ancestor");
+    await expect(change(child.id, child.id)).rejects.toThrow("ancestor");
+    await expect(change(child.id, "missing")).rejects.toThrow("not found");
+    const other = await createSession(scope);
+    await expect(change(child.id, other.session.id)).rejects.toThrow("same project");
+    const privateSession = await createSession(scope, { proof: otherProof });
+    await expect(change(child.id, privateSession.session.id)).rejects.toThrow("write");
+    expect((await scope.getSession(surface, child.id, ownerProof))?.parentSessionId).toBe(root.id);
+    expect((await change(leaf.id, root.id)).parentSessionId).toBe(root.id);
+    expect((await change(child.id, null)).parentSessionId).toBeUndefined();
+    expect((await scope.getSession(surface, child.id, ownerProof))?.parentSessionId).toBeUndefined();
+  });
+});
+
 test("moves idle sessions between projects without changing their parent links", async () => {
   await withAgent(async ({ scope }) => {
     const { project: sourceProject, session: parent } = await createSession(scope);
@@ -179,10 +202,13 @@ test("session moves require destination project permission and reject busy sessi
     const destination = await scope.createProject(surface, {
       name: "Destination", workspaceDir: process.cwd(), delegation: ownerProof.delegation,
     });
+    const parent = await scope.createSession(surface, { projectId: session.projectId, delegation: ownerProof.delegation });
     const active = await send(scope, session.id, [{ type: "text", text: "busy" }]);
     const call = await controlled.waitForCall(0);
     await expect(Promise.resolve().then(() => scope.updateSession(surface, session.id, { projectId: destination.id }, ownerProof)))
       .rejects.toThrow("busy session");
+    await expect(Promise.resolve().then(() => scope.updateSession(surface, session.id, { parentSessionId: parent.id }, ownerProof)))
+      .rejects.toThrow("before changing the parent");
     call.finish({ reason: "stop", text: "done" });
     await active.done;
     await expect(Promise.resolve().then(() => scope.updateSession(surface, session.id, { projectId: destination.id }, otherProof)))

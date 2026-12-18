@@ -36,6 +36,7 @@ function unexpected(): never {
 }
 
 interface FixtureOptions {
+  log?: (message: string) => void;
   approveTools?: boolean;
   config?: PluginContext["config"];
   userGrants?: Readonly<Record<string, readonly string[]>>;
@@ -56,7 +57,7 @@ const defaultPrincipalGrants = {
 function context(
   dataDir: string,
   providers: Readonly<Record<string, InferenceScopeProvider>>,
-  { tools = {}, config = {}, userGrants = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent }: FixtureOptions,
+  { log, tools = {}, config = {}, userGrants = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent }: FixtureOptions,
 ): PluginContext {
   const proofs = new Map([[ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
   const check = ({ permission, delegation, userId, principal, caller }: PermissionCheckInput) => {
@@ -137,7 +138,7 @@ function context(
     config,
     scopes,
     scope: unexpected,
-    log() {},
+    log: log ?? (() => {}),
     async emit(ref, event, data, run, options) {
       const envelope = { scope: ref, event, data: structuredClone(data), emitter: pluginName };
       const cancelled = (await beforeEvent?.(envelope, options)) === false;

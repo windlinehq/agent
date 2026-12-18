@@ -318,10 +318,6 @@ export class AgentSettings {
           },
         ],
       },
-      {
-        kind: "display", id: "settingsLifetime", label: "Settings lifetime", type: "notice", tone: "info",
-        text: "Saved settings persist across Agent restarts. Startup config seeds the initial values; clearing an override restores the startup value.",
-      },
     ];
   }
 

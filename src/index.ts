@@ -104,7 +104,7 @@ const eventSchemas = {
     },
     required: ["sessionId", "runId", "delta", "ownerUserId", "caller"],
     additionalProperties: false,
-    $defs: { usage: { type: "object", properties: { inputTokens: { type: "number" }, outputTokens: { type: "number" }, reasoningTokens: { type: "number" }, cacheReadTokens: { type: "number" }, cacheWriteTokens: { type: "number" }, contextTokens: { type: "number" } }, required: ["inputTokens", "outputTokens"], additionalProperties: false } },
+    $defs: { usage: { type: "object", properties: { inputTokens: { type: "number" }, outputTokens: { type: "number" }, reasoningTokens: { type: "number" }, cacheReadTokens: { type: "number" }, cacheWriteTokens: { type: "number" }, contextTokens: { type: "number" }, contextWindow: { type: "number" } }, required: ["inputTokens", "outputTokens"], additionalProperties: false } },
   },
   "agent@1:ToolRun": {
     type: "object",

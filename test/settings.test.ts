@@ -80,6 +80,7 @@ test("saves the default model and clear falls back to startup config", async () 
     const opened = await settings.open(surface, ownerProof);
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
+    expect(opened.snapshot.items.some(item => item.id === "settingsLifetime")).toBe(false);
     const initial = findInput(opened.snapshot, "defaultModel");
     expect(initial.mode).toBe("configured");
     expect(initial.default).toEqual({ provider: model.provider, model: model.model } as SettingValue);

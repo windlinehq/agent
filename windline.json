@@ -92,6 +92,21 @@
         "items": { "type": "string", "minLength": 1 },
         "uniqueItems": true
       },
+      "autoApproveTools": {
+        "description": "Exact operations Auto mode may approve. All other approvals remain interactive.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "object",
+          "properties": {
+            "source": { "enum": ["native", "windline"] },
+            "provider": { "type": "string", "minLength": 1 },
+            "tool": { "type": "string", "minLength": 1 }
+          },
+          "required": ["source", "provider", "tool"],
+          "additionalProperties": false
+        }
+      },
       "allowUnmediatedNativeTools": {
         "type": "boolean"
       },
