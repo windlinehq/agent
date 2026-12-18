@@ -66,6 +66,14 @@ Patterns match a bare name, an exact `provider/tool` pair or `provider/*`. `alwa
 
 Search accepts up to 512 characters. Agent estimates the result budget at four UTF-8 bytes per token and skips schemas that would exceed it. A result with `truncated: true` means the count or size limit omitted matches. Narrow the query or raise the budget if needed.
 
+## Background tool completion
+
+A provider such as `windline-shell` can return a successful result with an extra `backgroundJobId` string when a tool yields. Use a unique ID of 1 to 128 letters, digits, underscores or hyphens. Agent records the ID and the provider alongside the original result. This is an optional convention between plugins using SDK 0.2.0.
+
+When the job ends, the same provider emits `tools@1:ToolJobFinished` with `{jobId, status, exitCode}`. Valid statuses are `exited`, `timed_out`, `killed` and `lost`. The exit code can be null. Keep output and command text out of the event.
+
+Agent consumes the registration once and sends an internal completion message to the original session with interrupt delivery. An idle session starts a turn. A busy one stops its current turn first. The message is untrusted, retains any trigger restrictions, and never inherits automatic approval. Agent ignores unmatched jobs and results that were reverted, archived or deleted.
+
 ## Tool approvals
 
 Choose a mode in the composer, set `--approval-mode` on session creation, or run `windline plugin agent session approvals SESSION_ID auto`. Only the owner can change a session's mode, and only while it is idle. Existing sessions and forks start in Manual. The mode persists across restarts.

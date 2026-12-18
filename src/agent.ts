@@ -1270,9 +1270,6 @@ export class WindlineAgent {
       throw new TypeError("Message headers must be a record of strings.");
     }
 
-    const runId = newId();
-    const inputId = newId();
-    const messageId = newId();
     const parts: MessagePart[] = [];
     for (const part of input.parts) {
       if (!part || typeof part !== "object") throw new TypeError("Each message part must be an object.");
@@ -1285,6 +1282,44 @@ export class WindlineAgent {
         throw new TypeError("Message part type must be text or file.");
       }
     }
+    return this.enqueueTurn(call, session, effectiveUserId, ownerInitiated, { ...input, delivery, kind }, parts, opts);
+  }
+
+  // A provider can finish only a job returned by its own successful tool call.
+  // The event carries no command text, output, caller identity or destination.
+  handleToolJobFinished(emitter: string, data: unknown): void {
+    if (this.closing || !isRecord(data) || typeof data.jobId !== "string" ||
+        !(data.exitCode === null || Number.isSafeInteger(data.exitCode)) ||
+        typeof data.status !== "string" || !["exited", "timed_out", "lost", "killed"].includes(data.status)) return;
+    const jobId = data.jobId;
+    const status = data.status === "exited" ? `exit code ${data.exitCode}` : data.status;
+    this.store.db.transaction(() => {
+      const job = this.store.db.query(`
+        SELECT b.*, m.session_id, m.caller, m.reverted FROM background_tools b
+        JOIN messages m ON m.id = b.result_id WHERE b.provider = ? AND b.job_id = ?
+      `).get(emitter, jobId) as {
+        result_id: string; session_id: string; caller: string; tool_name: string; trigger_json: string | null; reverted: number;
+      } | null;
+      if (!job) return;
+      this.store.db.query("DELETE FROM background_tools WHERE result_id = ?").run(job.result_id);
+      const session = this.store.getSession(job.session_id);
+      if (!session || session.status !== "active" || job.reverted) return;
+      const triggerContext = job.trigger_json ? JSON.parse(job.trigger_json) as TriggerExecutionContext : undefined;
+      const parts = [{ type: "text" as const, text: `Background ${job.tool_name} job ${jobId} finished (${status}).` }];
+      this.enqueueTurn({ caller: job.caller }, session, triggerContext?.triggerOwnerUserId ?? session.ownerUserId, false,
+        { sessionId: session.id, parts, triggerContext, untrusted: true, delivery: "interrupt", kind: "internal" }, parts);
+    })();
+  }
+
+  private enqueueTurn(
+    call: CallInfo, session: Session, effectiveUserId: string, ownerInitiated: boolean,
+    input: SendMessageInput & { delivery: "queue" | "interrupt"; kind: "user" | "internal" },
+    parts: MessagePart[], opts?: SendMessageOptions,
+  ): SendMessageResult {
+    const { delivery, kind } = input;
+    const runId = newId();
+    const inputId = newId();
+    const messageId = newId();
     const runCreatedAt = nowIso();
     const triggerOwnerUserId = input.triggerContext?.triggerOwnerUserId;
     const inputMessage = this.store.insertMessage({
@@ -3266,7 +3301,7 @@ export class WindlineAgent {
       this.persistToolCall(session, queue, payload, resolved?.spec.name ?? payload.toolName, resolved?.provider);
     }
 
-    this.persistToolResult(session, queue, payload, result, resolved?.spec.name ?? payload.toolName);
+    this.persistToolResult(session, queue, payload, result, resolved?.spec.name ?? payload.toolName, resolved?.provider);
     const outcome = result.errorCode === "TOOL_TIMEOUT"
       ? "failed"
       : controller.signal.aborted
@@ -3609,6 +3644,7 @@ export class WindlineAgent {
     payload: ToolPayload,
     result: ToolResult,
     name: string,
+    provider?: string,
   ): void {
     const resultMessage = this.store.insertMessage({
       sessionId: session.id,
@@ -3629,6 +3665,14 @@ export class WindlineAgent {
       }],
       aborted: result.cancelled === true,
     });
+    const jobId = (result as ToolResult & { backgroundJobId?: unknown }).backgroundJobId;
+    if (provider && !result.isError && typeof jobId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
+      const trigger = this.activeRuns.get(session.id)?.triggerContext;
+      this.store.db.query(`
+        INSERT OR IGNORE INTO background_tools(result_id, provider, job_id, tool_name, trigger_json)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(resultMessage.id, `plugin:${provider}`, jobId, name, trigger ? JSON.stringify(trigger) : null);
+    }
     this.scheduleMessageReindex(resultMessage);
   }
 
@@ -4127,7 +4171,7 @@ export class WindlineAgent {
       if (!resolved) return failedToolResult("TOOL_NOT_FOUND", "Unknown tool.");
       toolActive.tool = { provider: resolved.provider, callId, idempotency: resolved.spec.idempotency };
       const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive, discovery);
-      this.persistToolResult(session, queue, payload, result, resolved.spec.name);
+      this.persistToolResult(session, queue, payload, result, resolved.spec.name, resolved.provider);
       const projected = await this.transformHandoffParts("tool", [{
         type: "tool_result",
         callId,

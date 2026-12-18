@@ -266,6 +266,11 @@ export default {
     "core:PluginKIA": lifecycleHook("core:PluginKIA"),
     "core:PluginMIA": lifecycleHook("core:PluginMIA"),
     "core:PluginUnloaded": lifecycleHook("core:PluginUnloaded"),
+    "tools@1:ToolJobFinished": {
+      end(end: EventEnd) {
+        if (!end.cancelled && !end.runError) agent?.handleToolJobFinished(end.envelope.emitter, end.envelope.data);
+      },
+    },
     "tools@1:ToolsChanged": {
       end() { agent?.invalidateToolIndex(); },
     },

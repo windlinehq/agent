@@ -13,6 +13,7 @@
     "core:PluginMIA",
     "core:PluginUnloaded",
     "tools@1:ToolsChanged",
+    "tools@1:ToolJobFinished",
     "context@1:TransformRulesChanged",
     "agent@1:AgentInteraction"
   ],
