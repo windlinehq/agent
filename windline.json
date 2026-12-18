@@ -52,6 +52,34 @@
         },
         "required": ["provider", "id", "label", "supportsTools"],
         "additionalProperties": false
+      },
+      "discoveryPattern": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[^/\\s*]+(?:/(?:[^/\\s*]+|\\*))?$"
+      },
+      "discoverySettings": {
+        "type": "object",
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "defaultLimit": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "maxLimit": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "maxResultTokens": { "type": "integer", "minimum": 1, "maximum": 16384 },
+          "alwaysExpose": {
+            "type": "array",
+            "maxItems": 20,
+            "uniqueItems": true,
+            "items": { "$ref": "#/$defs/discoveryPattern" }
+          },
+          "alwaysDefer": {
+            "type": "array",
+            "maxItems": 20,
+            "uniqueItems": true,
+            "items": { "$ref": "#/$defs/discoveryPattern" }
+          }
+        },
+        "additionalProperties": false
       }
     },
     "properties": {
@@ -91,6 +119,9 @@
         "type": "array",
         "items": { "type": "string", "minLength": 1 },
         "uniqueItems": true
+      },
+      "discovery": {
+        "$ref": "#/$defs/discoverySettings"
       },
       "autoApproveTools": {
         "description": "Exact operations Auto mode may approve. All other approvals remain interactive.",

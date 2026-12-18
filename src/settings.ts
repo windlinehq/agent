@@ -20,13 +20,37 @@ import type {
 const DEFAULT_INTERACTION_TIMEOUT_MS = 5 * 60_000;
 const MAX_INTERACTION_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_COMPACTION_THRESHOLD = 0.8;
+const DEFAULT_DISCOVERY_SETTINGS = {
+  enabled: true,
+  defaultLimit: 8,
+  maxLimit: 20,
+  maxResultTokens: 4_096,
+  alwaysExpose: [],
+  alwaysDefer: [],
+} satisfies DiscoverySettings;
+const MAX_DISCOVERY_LIMIT = 20;
+const MAX_DISCOVERY_RESULT_TOKENS = 16_384;
+const MAX_DISCOVERY_PATTERNS = 20;
+const MAX_DISCOVERY_PATTERN_LENGTH = 128;
+const MAX_DISCOVERY_PATTERN_TEXT_LENGTH = MAX_DISCOVERY_PATTERNS * (MAX_DISCOVERY_PATTERN_LENGTH + 1);
+const DISCOVERY_PATTERN = /^[^/\s*]+(?:\/(?:[^/\s*]+|\*))?$/;
 const REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+export type DiscoverySettings = {
+  enabled: boolean;
+  defaultLimit: number;
+  maxLimit: number;
+  maxResultTokens: number;
+  alwaysExpose: string[];
+  alwaysDefer: string[];
+};
 
 export type AgentSettingValues = {
   defaultModel?: ModelRef;
   queueMode: "queue" | "interrupt";
   interactionTimeoutMs: number;
   compactionThreshold: number;
+  discovery: DiscoverySettings;
 };
 
 type RuntimeOverrides = Partial<AgentSettingValues>;
@@ -58,6 +82,71 @@ function parseModelRef(value: unknown): ModelRef | undefined {
   };
 }
 
+function parseDiscoverySettings(value: unknown, allowPartial = false): DiscoverySettings | undefined {
+  if (!isRecord(value)) return undefined;
+  const fields = ["enabled", "defaultLimit", "maxLimit", "maxResultTokens", "alwaysExpose", "alwaysDefer"] as const;
+  if (Object.keys(value).some((key) => !fields.includes(key as typeof fields[number]))) return undefined;
+  if (!allowPartial && fields.some((key) => !Object.hasOwn(value, key))) return undefined;
+
+  const enabled = Object.hasOwn(value, "enabled") ? value.enabled : DEFAULT_DISCOVERY_SETTINGS.enabled;
+  const defaultLimit = Object.hasOwn(value, "defaultLimit") ? value.defaultLimit : DEFAULT_DISCOVERY_SETTINGS.defaultLimit;
+  const maxLimit = Object.hasOwn(value, "maxLimit") ? value.maxLimit : DEFAULT_DISCOVERY_SETTINGS.maxLimit;
+  const maxResultTokens = Object.hasOwn(value, "maxResultTokens") ? value.maxResultTokens : DEFAULT_DISCOVERY_SETTINGS.maxResultTokens;
+  const alwaysExpose = Object.hasOwn(value, "alwaysExpose") ? value.alwaysExpose : DEFAULT_DISCOVERY_SETTINGS.alwaysExpose;
+  const alwaysDefer = Object.hasOwn(value, "alwaysDefer") ? value.alwaysDefer : DEFAULT_DISCOVERY_SETTINGS.alwaysDefer;
+
+  if (typeof enabled !== "boolean" || typeof defaultLimit !== "number" || !Number.isSafeInteger(defaultLimit)
+      || defaultLimit < 1 || defaultLimit > MAX_DISCOVERY_LIMIT
+      || typeof maxLimit !== "number" || !Number.isSafeInteger(maxLimit) || maxLimit < 1 || maxLimit > MAX_DISCOVERY_LIMIT
+      || typeof maxResultTokens !== "number" || !Number.isSafeInteger(maxResultTokens)
+      || maxResultTokens < 1 || maxResultTokens > MAX_DISCOVERY_RESULT_TOKENS) return undefined;
+  const parsePatterns = (patterns: unknown): string[] | undefined => {
+    if (!Array.isArray(patterns) || patterns.length > MAX_DISCOVERY_PATTERNS) return undefined;
+    if (patterns.some((pattern) => typeof pattern !== "string" || pattern.length < 1
+        || pattern.length > MAX_DISCOVERY_PATTERN_LENGTH || Buffer.byteLength(pattern, "utf8") > MAX_DISCOVERY_PATTERN_LENGTH * 4
+        || !DISCOVERY_PATTERN.test(pattern))) return undefined;
+    const strings = patterns as string[];
+    return new Set(strings).size === strings.length ? [...strings] : undefined;
+  };
+  const expose = parsePatterns(alwaysExpose);
+  const defer = parsePatterns(alwaysDefer);
+  if (!expose || !defer) return undefined;
+  return { enabled, defaultLimit: Math.min(defaultLimit, maxLimit), maxLimit, maxResultTokens, alwaysExpose: expose, alwaysDefer: defer };
+}
+
+function configuredDiscoverySettings(value: unknown): DiscoverySettings {
+  if (value === undefined) return { ...DEFAULT_DISCOVERY_SETTINGS, alwaysExpose: [], alwaysDefer: [] };
+  const parsed = parseDiscoverySettings(value, true);
+  if (!parsed) throw new Error("Invalid Agent discovery config.");
+  return parsed;
+}
+
+function parseDiscoverySettingsInput(value: unknown): DiscoverySettings | undefined {
+  if (!isRecord(value)) return undefined;
+  const toPatterns = (patterns: unknown): unknown => {
+    if (typeof patterns !== "string") return patterns;
+    if (patterns.length > MAX_DISCOVERY_PATTERN_TEXT_LENGTH) return undefined;
+    return patterns.split(/\r?\n/).map((pattern) => pattern.trim()).filter(Boolean);
+  };
+  return parseDiscoverySettings({
+    ...value,
+    alwaysExpose: toPatterns(value.alwaysExpose),
+    alwaysDefer: toPatterns(value.alwaysDefer),
+  });
+}
+
+function discoverySettingsInputValue(value: DiscoverySettings): SettingValue {
+  return {
+    ...value,
+    alwaysExpose: value.alwaysExpose.join("\n"),
+    alwaysDefer: value.alwaysDefer.join("\n"),
+  };
+}
+
+function cloneDiscoverySettings(value: DiscoverySettings): DiscoverySettings {
+  return { ...value, alwaysExpose: [...value.alwaysExpose], alwaysDefer: [...value.alwaysDefer] };
+}
+
 function modelCatalog(context: PluginContext): ModelCatalogConfig {
   const value = context.config.modelCatalog;
   if (!isRecord(value)) return {};
@@ -86,6 +175,7 @@ export class AgentSettings {
     const configuredModel = parseModelRef(context.config.defaultModel);
     const configuredTimeout = context.config.interactionTimeoutMs;
     const configuredThreshold = context.config.compactionThreshold;
+    const configuredDiscovery = configuredDiscoverySettings(context.config.discovery);
     this.startup = {
       ...(configuredModel ? { defaultModel: configuredModel } : {}),
       queueMode: context.config.queueMode === "interrupt" ? "interrupt" : "queue",
@@ -97,6 +187,7 @@ export class AgentSettings {
         && configuredThreshold > 0 && configuredThreshold <= 1
         ? configuredThreshold
         : DEFAULT_COMPACTION_THRESHOLD,
+      discovery: configuredDiscovery,
     };
     this.provider = createSettingsProvider(context, {
       title: "Windline Agent",
@@ -118,6 +209,7 @@ export class AgentSettings {
       queueMode: this.overrides.queueMode ?? this.startup.queueMode,
       interactionTimeoutMs: this.overrides.interactionTimeoutMs ?? this.startup.interactionTimeoutMs,
       compactionThreshold: this.overrides.compactionThreshold ?? this.startup.compactionThreshold,
+      discovery: cloneDiscoverySettings(this.overrides.discovery ?? this.startup.discovery),
     };
   }
 
@@ -280,6 +372,8 @@ export class AgentSettings {
     const queueMode = this.overrides.queueMode;
     const interactionTimeoutMs = this.overrides.interactionTimeoutMs;
     const compactionThreshold = this.overrides.compactionThreshold;
+    const discovery = this.overrides.discovery === undefined ? undefined : discoverySettingsInputValue(this.overrides.discovery);
+    const discoveryDefault = discoverySettingsInputValue(this.startup.discovery);
 
     return [
       {
@@ -318,6 +412,30 @@ export class AgentSettings {
           },
         ],
       },
+      {
+        kind: "group", id: "tool-discovery-settings", label: "Tool discovery", items: [
+          {
+            kind: "input", id: "discovery", label: "Tool discovery settings", type: "object", mode: "live",
+            description: "Control which tools Agent discovers and how much discovery output it can return.",
+            ...(discovery === undefined ? {} : { value: discovery }),
+            default: discoveryDefault,
+            fields: [
+              { id: "enabled", label: "Enabled", type: "boolean", required: true },
+              { id: "defaultLimit", label: "Default tool limit", type: "number", min: 1, max: MAX_DISCOVERY_LIMIT, step: 1, unit: "tools", required: true },
+              { id: "maxLimit", label: "Maximum tool limit", type: "number", min: 1, max: MAX_DISCOVERY_LIMIT, step: 1, unit: "tools", required: true },
+              { id: "maxResultTokens", label: "Maximum result tokens", type: "number", min: 1, max: MAX_DISCOVERY_RESULT_TOKENS, step: 1, unit: "tokens", required: true },
+              {
+                id: "alwaysExpose", label: "Always expose patterns", type: "multiline", maxLength: MAX_DISCOVERY_PATTERN_TEXT_LENGTH,
+                description: "Enter one exact tool name or provider/tool pattern per line. Use provider/* for every tool from a provider.",
+              },
+              {
+                id: "alwaysDefer", label: "Always defer patterns", type: "multiline", maxLength: MAX_DISCOVERY_PATTERN_TEXT_LENGTH,
+                description: "Enter one exact tool name or provider/tool pattern per line. Use provider/* for every tool from a provider.",
+              },
+            ],
+          },
+        ],
+      },
     ];
   }
 
@@ -342,6 +460,9 @@ export class AgentSettings {
         }
       }
     }
+    if (Object.hasOwn(patch, "discovery") && patch.discovery !== undefined && !parseDiscoverySettingsInput(patch.discovery)) {
+      issues.push({ inputId: "discovery", message: "Enter valid tool discovery settings and patterns." });
+    }
     return issues;
   }
 
@@ -363,6 +484,13 @@ export class AgentSettings {
         if (typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 1) {
           next.compactionThreshold = value;
         } else delete next.compactionThreshold;
+      } else if (key === "discovery") {
+        if (value === undefined) delete next.discovery;
+        else {
+          const discovery = parseDiscoverySettingsInput(value);
+          if (!discovery) throw new Error("Invalid Agent discovery settings.");
+          next.discovery = discovery;
+        }
       }
     }
     await this.writeOverrides(next);
@@ -381,7 +509,7 @@ export class AgentSettings {
       const parsed: unknown = JSON.parse(await handle.readFile({ encoding: "utf8" }));
       if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.values)) throw new Error("Invalid Agent settings file.");
       const values = parsed.values;
-      if (Object.keys(values).some((key) => !["defaultModel", "queueMode", "interactionTimeoutMs", "compactionThreshold"].includes(key))) {
+      if (Object.keys(values).some((key) => !["defaultModel", "queueMode", "interactionTimeoutMs", "compactionThreshold", "discovery"].includes(key))) {
         throw new Error("Invalid Agent settings file.");
       }
       const result: RuntimeOverrides = {};
@@ -403,6 +531,11 @@ export class AgentSettings {
         if (typeof values.compactionThreshold !== "number" || !Number.isFinite(values.compactionThreshold)
             || values.compactionThreshold <= 0 || values.compactionThreshold > 1) throw new Error("Invalid Agent settings file.");
         result.compactionThreshold = values.compactionThreshold;
+      }
+      if (Object.hasOwn(values, "discovery")) {
+        const discovery = parseDiscoverySettings(values.discovery);
+        if (!discovery) throw new Error("Invalid Agent settings file.");
+        result.discovery = discovery;
       }
       return result;
     } catch (error) {

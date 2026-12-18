@@ -1,6 +1,24 @@
 import { expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { ModelInfo, SettingValue, SettingsItem, SettingsSnapshot } from "@windline/sdk";
+import { AgentSettings } from "../src/settings.js";
 import { controlledInference, createSession, inference, model, ownerProof, send, surface, withAgent } from "./fixture";
+
+function currentSettings(agent: unknown): AgentSettings {
+  return (agent as { runtimeSettings: AgentSettings }).runtimeSettings;
+}
+
+function discoveryInputValue(value: {
+  enabled: boolean;
+  defaultLimit: number;
+  maxLimit: number;
+  maxResultTokens: number;
+  alwaysExpose: string[];
+  alwaysDefer: string[];
+}): SettingValue {
+  return { ...value, alwaysExpose: value.alwaysExpose.join("\n"), alwaysDefer: value.alwaysDefer.join("\n") };
+}
 
 function findInput(snapshot: SettingsSnapshot, id: string): Extract<SettingsItem, { kind: "input" }> {
   const visit = (items: SettingsItem[]): Extract<SettingsItem, { kind: "input" }> | undefined => {
@@ -307,5 +325,88 @@ test("default model selection stays disabled without Agent inference permissions
   }, { [model.provider]: settingsInference([]) }, {
     config: { defaultModel: { provider: model.provider, model: model.model } },
     userGrants: { "owner-user": settingsOnlyGrants },
+  });
+});
+
+test("discovery config is complete and live settings persist alongside existing Agent settings", async () => {
+  const configured = {
+    enabled: false,
+    defaultLimit: 5,
+    alwaysExpose: ["search", "test-tools/lookup"],
+    alwaysDefer: ["test-tools/*"],
+  };
+  const configuredComplete = {
+    enabled: false,
+    defaultLimit: 5,
+    maxLimit: 20,
+    maxResultTokens: 4_096,
+    alwaysExpose: configured.alwaysExpose,
+    alwaysDefer: configured.alwaysDefer,
+  };
+  const changed = {
+    enabled: true,
+    defaultLimit: 9,
+    maxLimit: 18,
+    maxResultTokens: 6_000,
+    alwaysExpose: ["provider/tool"],
+    alwaysDefer: [],
+  };
+
+  await withAgent(async ({ agent, dataDir, reopenAgent }) => {
+    expect(currentSettings(agent).current().discovery).toEqual(configuredComplete);
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    expect(findInput(opened.snapshot, "discovery").default).toEqual(discoveryInputValue(configuredComplete));
+
+    const invalid = await settings.change(surface, {
+      sessionId: opened.snapshot.sessionId,
+      revision: opened.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "discovery",
+      mode: "live",
+      op: "set",
+      value: discoveryInputValue({ ...changed, alwaysExpose: ["test-tools/bad*pattern"] }),
+    });
+    expect(invalid).toMatchObject({ ok: false, code: "INVALID" });
+    if (invalid.ok || !("snapshot" in invalid)) return;
+
+    const savedDiscovery = await settings.change(surface, {
+      sessionId: invalid.snapshot.sessionId,
+      revision: invalid.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "discovery",
+      mode: "live",
+      op: "set",
+      value: discoveryInputValue(changed),
+    });
+    expect(savedDiscovery.ok).toBe(true);
+    if (!savedDiscovery.ok) return;
+    expect(currentSettings(agent).current().discovery).toEqual(changed);
+
+    const savedQueueMode = await settings.change(surface, {
+      sessionId: savedDiscovery.snapshot.sessionId,
+      revision: savedDiscovery.snapshot.revision,
+      delegation: ownerProof.delegation,
+      inputId: "queueMode",
+      mode: "live",
+      op: "set",
+      value: "interrupt",
+    });
+    expect(savedQueueMode.ok).toBe(true);
+    const persisted = JSON.parse(await readFile(join(dataDir, "settings.json"), "utf8")) as {
+      version: number;
+      values: Record<string, unknown>;
+    };
+    expect(persisted.version).toBe(1);
+    expect(persisted.values).toMatchObject({ discovery: changed, queueMode: "interrupt" });
+
+    await settings.close(surface, { sessionId: opened.snapshot.sessionId, delegation: ownerProof.delegation });
+    const restarted = await reopenAgent();
+    expect(currentSettings(restarted).current()).toMatchObject({ discovery: changed, queueMode: "interrupt" });
+  }, {}, {
+    config: { discovery: configured },
+    userGrants: { "owner-user": userSettingsGrants() },
   });
 });
