@@ -266,6 +266,9 @@ export default {
     "core:PluginKIA": lifecycleHook("core:PluginKIA"),
     "core:PluginMIA": lifecycleHook("core:PluginMIA"),
     "core:PluginUnloaded": lifecycleHook("core:PluginUnloaded"),
+    "tools@1:ToolsChanged": {
+      end() { agent?.invalidateToolIndex(); },
+    },
     "context@1:TransformRulesChanged": {
       async end(end: EventEnd) {
         const event = end.envelope.data as ContextTransformRulesChangedEvent;

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -34,7 +35,6 @@ import type {
   GetSessionMessagesOptions,
   HandoffEntry,
   HandoffEntryPart,
-  InferenceToolSpec,
   InferenceRunOptions,
   InferenceRunRequest,
   InferenceRunResult,
@@ -86,6 +86,8 @@ import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, inferencePermissions, type Plu
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
 import { AgentSettings } from "./settings.js";
+import { ToolSearchIndex } from "./tool-search.js";
+import { buildToolCatalog, isDeferred, searchTools, validToolArguments, type ResolvedTool, type TurnToolCatalog } from "./tool-discovery.js";
 
 type QueueRow = {
   id: string;
@@ -116,7 +118,12 @@ type ToolPayload = {
   triggerContext?: TriggerExecutionContext;
   effectiveUserId?: string;
 };
-type ResolvedTool = { provider: string; spec: ToolSpec };
+type ToolAccess = {
+  session: Session;
+  caller: string;
+  effectiveUserId: string;
+  triggerContext?: TriggerExecutionContext;
+};
 type ModelCatalogOverride = {
   provider: string;
   id: string;
@@ -149,10 +156,6 @@ type HandoffMessageRow = {
   origin_session_id: string | null;
   origin_provider: string | null;
   origin_model_json: string | null;
-};
-type TurnToolCatalog = {
-  specs: InferenceToolSpec[];
-  routes: Map<string, ResolvedTool>;
 };
 type ActiveRun = {
   approvalMode: ApprovalMode;
@@ -345,6 +348,7 @@ function failureCode(code?: string): string {
 export class WindlineAgent {
   readonly store: AgentStore;
   private readonly runtimeSettings: AgentSettings;
+  private toolIndex?: ToolSearchIndex;
   private readonly context: PluginContext;
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
   private readonly workers = new Map<string, Promise<void>>();
@@ -410,6 +414,7 @@ export class WindlineAgent {
     this.closePromise = (async () => {
       await Promise.allSettled([...this.workers.values(), ...this.manualCompactions.values()]);
       this.callbacks.clear();
+      this.invalidateToolIndex();
       this.runtimeSettings.dispose();
       this.store.close();
     })();
@@ -2209,7 +2214,7 @@ export class WindlineAgent {
         modelInfo = undefined;
       }
       if (modelInfo?.contextWindow && modelInfo.contextWindow >= 1) {
-        const toolCatalog = await this.discoverTurnTools();
+        const toolCatalog = await this.discoverTurnTools(input);
         const attachmentRefs = history.rows.flatMap((row) =>
           (JSON.parse(row.parts_json) as MessagePart[]).flatMap((part) => part.type === "file" ? [{
             mimeType: part.mimeType,
@@ -2335,7 +2340,7 @@ export class WindlineAgent {
             if (handoffRows.length > 0) {
               this.ensureCompactionActive(input.signal);
               if (this.compactionControllers.has(input.session.id)) this.compactionProviders.set(input.session.id, selectedModel.provider);
-              const handoff = await this.buildCompactionHandoff(input.session, selectedModel, input.runId, handoffRows);
+              const handoff = await this.buildCompactionHandoff(input, selectedModel, input.runId, handoffRows);
               delete (handoff as { input?: unknown }).input;
               this.ensureCompactionActive(input.signal);
               const response = await this.awaitAbortable(this.context.scopes.call("inference@1", selectedModel.provider, "compact", {
@@ -2584,13 +2589,14 @@ export class WindlineAgent {
   }
 
   private async buildCompactionHandoff(
-    session: Session,
+    access: ToolAccess,
     model: ModelRef,
     runId: string | undefined,
     rows: HandoffMessageRow[],
   ): Promise<ContextHandoff> {
     const entries: HandoffEntry[] = [];
-    const toolCatalog = await this.discoverTurnTools();
+    const { session } = access;
+    const toolCatalog = await this.discoverTurnTools(access);
     let contextProvider: string | undefined;
     for (const candidate of this.context.scopes.providers("context@1")) {
       if (await this.providerAvailable("context@1", candidate)) { contextProvider = candidate; break; }
@@ -2926,6 +2932,11 @@ export class WindlineAgent {
     this.warn(`Inference provider ${JSON.stringify(provider)} compacts without exposing boundaries; transcript continuity may be degraded.`);
   }
 
+  invalidateToolIndex(): void {
+    this.toolIndex?.close();
+    this.toolIndex = undefined;
+  }
+
   handleProviderLifecycle(
     eventName: "core:PluginKIA" | "core:PluginMIA" | "core:PluginUnloaded",
     event: { plugin: string; scopes: readonly string[]; severity?: "fatal" | "minor"; reason: string },
@@ -2939,6 +2950,7 @@ export class WindlineAgent {
         ? "TOOL_PROVIDER_UNLOADED"
         : "TOOL_PROVIDER_KIA";
     this.providerModelsCache.delete(event.plugin);
+    if (affectsTools) this.invalidateToolIndex();
     if (affectsInference) void this.runtimeSettings.changed().catch(() => this.warn("Settings change notification failed."));
     if (eventName === "core:PluginUnloaded") this.quarantinedProviders.delete(event.plugin);
     else if (affectsInference || affectsTools || affectsContext) this.quarantinedProviders.add(event.plugin);
@@ -3321,6 +3333,7 @@ export class WindlineAgent {
     payload: ToolPayload,
     resolved: ResolvedTool,
     active: ActiveRun,
+    recheckDeferred = false,
   ): Promise<ToolResult> {
     if (!await this.providerAvailable("tools@1", resolved.provider)) {
       return failedToolResult("TOOL_PROVIDER_MIA", `Tool provider ${JSON.stringify(resolved.provider)} is unavailable.`);
@@ -3394,6 +3407,15 @@ export class WindlineAgent {
             }, active.controller.signal, { source: "windline", provider: resolved.provider, tool: resolved.spec.name });
             if (response.status !== "responded" || response.approved !== true) {
               throw new PermissionDeniedError("Tool approval was declined or expired.");
+            }
+            if (recheckDeferred) {
+              // A dynamic provider can replace a tool while its approval dialog is open.
+              const tools = await this.listProviderTools(resolved.provider);
+              const matches = tools.filter(tool => tool.name === resolved.spec.name);
+              if (matches.length !== 1 || !isDeepStrictEqual(matches[0], resolved.spec) ||
+                  !isDeferred(resolved.spec, this.runtimeSettings.current().discovery)) {
+                throw new PermissionDeniedError("The deferred tool changed during approval. Search for it again.");
+              }
             }
             checkPermission();
           } catch (error) {
@@ -3663,43 +3685,42 @@ export class WindlineAgent {
     this.finishQueuedRun(runId, "cancelled", message, errorCode);
   }
 
-  private async discoverTurnTools(): Promise<TurnToolCatalog> {
-    const providers = [...this.context.scopes.providers("tools@1")].sort();
-    const available = (await Promise.all(providers.map(async (provider) => {
-      if (!await this.providerAvailable("tools@1", provider)) return [];
-      let specs: ToolSpec[];
-      try {
-        specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
-      } catch {
-        this.warn(`Tool discovery failed for ${provider}. Omitting its tools.`);
-        return [];
-      }
-      if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
-      return specs.map((spec) => {
-        if (!spec || typeof spec !== "object" || typeof spec.name !== "string" || !spec.name ||
-            typeof spec.description !== "string" || !isRecord(spec.inputSchema)) {
-          throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool specification.`);
-        }
-        return { provider, spec: { ...spec, provider } as ToolSpec };
-      });
-    }))).flat().sort((left, right) => {
-      if (left.provider !== right.provider) return left.provider < right.provider ? -1 : 1;
-      return left.spec.name < right.spec.name ? -1 : left.spec.name > right.spec.name ? 1 : 0;
-    });
-    const exposed = available.filter(({ provider, spec }) => this.isToolExposed(provider, spec.name));
-    const counts = new Map<string, number>();
-    for (const { spec } of exposed) counts.set(spec.name, (counts.get(spec.name) ?? 0) + 1);
-    const routes = new Map<string, ResolvedTool>();
-    const specs: InferenceToolSpec[] = [];
-    for (const resolved of exposed) {
-      const name = counts.get(resolved.spec.name) === 1
-        ? resolved.spec.name
-        : `${resolved.provider}_${resolved.spec.name}`;
-      if (routes.has(name)) throw new TypeError(`Tool name ${JSON.stringify(name)} is ambiguous after provider qualification.`);
-      routes.set(name, resolved);
-      specs.push({ name, description: resolved.spec.description, inputSchema: resolved.spec.inputSchema });
+  private async listProviderTools(provider: string): Promise<ToolSpec[]> {
+    if (!await this.providerAvailable("tools@1", provider)) return [];
+    let specs: ToolSpec[];
+    try {
+      specs = await this.context.scopes.call("tools@1", provider, "listTools") as ToolSpec[];
+    } catch {
+      this.warn(`Tool discovery failed for ${provider}. Omitting its tools.`);
+      return [];
     }
-    return { specs, routes };
+    if (!Array.isArray(specs)) throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool list.`);
+    return specs.flatMap(spec => {
+      if (!spec || typeof spec.name !== "string" || !spec.name ||
+          typeof spec.description !== "string" || !isRecord(spec.inputSchema) ||
+          (spec.deferred !== undefined && typeof spec.deferred !== "boolean")) {
+        throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool specification.`);
+      }
+      if (!this.isToolExposed(provider, spec.name)) return [];
+      return [{ ...spec, provider }];
+    }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  }
+
+  private async discoverTurnTools(access: ToolAccess): Promise<TurnToolCatalog> {
+    const providers = [...this.context.scopes.providers("tools@1")].sort();
+    const lists = await Promise.all(providers.map(provider => this.listProviderTools(provider)));
+    // Filter before counting sources, disambiguating names or ranking any results.
+    const eligible = lists.flat().filter(spec => {
+      if (!spec.permission) return true;
+      try {
+        this.requireEffectivePermission(access.session, access.effectiveUserId, access.caller, access.triggerContext, spec.permission);
+        return true;
+      } catch (error) {
+        if (error instanceof PermissionDeniedError) return false;
+        throw error;
+      }
+    });
+    return buildToolCatalog(eligible, this.runtimeSettings.current().discovery);
   }
 
   private async buildTurnHandoff(
@@ -3709,8 +3730,10 @@ export class WindlineAgent {
     project: Project | undefined,
     model: ModelRef,
     triggerMessageId: string,
+    payload: TurnPayload,
   ): Promise<{
     handoff: ContextHandoff;
+    toolCatalog: TurnToolCatalog;
     systemPrompt?: string;
     readAttachment: (attachmentId: string, signal: AbortSignal) => Promise<{ data: string; mimeType: string }>;
     toolBridge?: InferenceToolBridge;
@@ -3742,7 +3765,10 @@ export class WindlineAgent {
     }
     rows = rows.slice(0, inputIndex + 1);
 
-    const toolCatalog = await this.discoverTurnTools();
+    const toolCatalog = await this.discoverTurnTools({
+      session, caller: runRow.caller, effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
+      triggerContext: payload.triggerContext,
+    });
     let contextProvider: string | undefined;
     for (const provider of this.context.scopes.providers("context@1")) {
       if (await this.providerAvailable("context@1", provider)) { contextProvider = provider; break; }
@@ -3827,7 +3853,7 @@ export class WindlineAgent {
           runRow,
           session,
           project?.workspaceDir,
-          toolCatalog.routes,
+          toolCatalog,
           callId,
           name,
           input,
@@ -3879,6 +3905,7 @@ export class WindlineAgent {
 
     return {
       handoff,
+      toolCatalog,
       ...(systemPrompt === undefined ? {} : { systemPrompt }),
       ...(contextProvider ? { contextProvider } : {}),
       ...(modelInfo ? { modelInfo } : {}),
@@ -4033,7 +4060,7 @@ export class WindlineAgent {
     runRow: NonNullable<ReturnType<typeof getRunRow>>,
     session: Session,
     workspaceDir: string | undefined,
-    routes: Map<string, ResolvedTool>,
+    catalog: TurnToolCatalog,
     callId: string,
     name: string,
     input: unknown,
@@ -4041,8 +4068,9 @@ export class WindlineAgent {
   ): Promise<ToolResult> {
     if (signal.aborted) return failedToolResult("TOOL_ABORTED", "Tool call was cancelled.", true);
     if (!isRecord(input)) return failedToolResult("TOOL_INVALID_INPUT", "Tool input must be an object.");
-    const resolved = routes.get(name);
-    if (!resolved) return failedToolResult("TOOL_NOT_FOUND", `Tool ${JSON.stringify(name)} was not found.`);
+    let resolved = catalog.routes.get(name);
+    const discovery = !resolved && (name === "tool_search" || name === "tool_call") && catalog.specs.some(spec => spec.name === name);
+    if (!resolved && !discovery) return failedToolResult("TOOL_NOT_FOUND", `Tool ${JSON.stringify(name)} was not found.`);
     const active = this.activeRuns.get(session.id);
     if (!active || active.runId !== queue.run_id || active.controller.signal.aborted) {
       return failedToolResult("TOOL_ABORTED", "The parent turn is no longer active.", true);
@@ -4051,7 +4079,7 @@ export class WindlineAgent {
     if (toolCalls.has(callId)) return failedToolResult("TOOL_INVALID_INPUT", "Tool call id is already active.");
     let payload: ToolPayload;
     try {
-      payload = { callId, toolName: resolved.spec.name, input: structuredClone(input) };
+      payload = { callId, toolName: resolved?.spec.name ?? name, input: structuredClone(input) };
     } catch {
       return failedToolResult("TOOL_INVALID_INPUT", "Tool input could not be copied for approval.");
     }
@@ -4059,7 +4087,6 @@ export class WindlineAgent {
       approvalMode: active.approvalMode,
       runId: queue.run_id,
       controller: new AbortController(),
-      tool: { provider: resolved.provider, callId, idempotency: resolved.spec.idempotency },
     };
     toolCalls.set(callId, toolActive);
     const abortTool = () => {
@@ -4070,7 +4097,36 @@ export class WindlineAgent {
     signal.addEventListener("abort", abortTool, { once: true });
     if (active.controller.signal.aborted || signal.aborted) abortTool();
     try {
-      const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive);
+      if (discovery) {
+        const args = payload.input;
+        // Refresh grants and tool definitions even when a caller already knows the name.
+        const access = {
+          session, caller: runRow.caller, effectiveUserId: active.effectiveUserId ?? session.ownerUserId,
+          triggerContext: active.triggerContext,
+        };
+        const current = await this.awaitAbortable(this.discoverTurnTools(access), toolActive.controller.signal);
+        if (toolActive.controller.signal.aborted) return failedToolResult("TOOL_ABORTED", "Tool call was cancelled.", true);
+        // Update the mapping for live tool events without changing the advertised schemas.
+        catalog.deferred = current.deferred;
+        if (name === "tool_search") {
+          const tools = [...current.deferred.values()].map(tool => tool.spec);
+          return searchTools(this.toolIndex ??= new ToolSearchIndex(), tools, args, current.settings);
+        }
+        if (typeof args.name !== "string" || !isRecord(args.arguments) ||
+            Object.keys(args).some(key => key !== "name" && key !== "arguments")) {
+          return failedToolResult("TOOL_INVALID_INPUT", "Provide an exact provider/tool name and an arguments object.");
+        }
+        const target = current.deferred.get(args.name);
+        if (!target) return failedToolResult("TOOL_NOT_FOUND", "Unknown or unavailable deferred tool.");
+        resolved = structuredClone(target);
+        payload = { callId, toolName: resolved.spec.name, input: args.arguments };
+        if (!validToolArguments(resolved.spec, payload.input)) {
+          return failedToolResult("TOOL_INVALID_INPUT", "Arguments do not match the tool schema. Use tool_search to check the current schema.");
+        }
+      }
+      if (!resolved) return failedToolResult("TOOL_NOT_FOUND", "Unknown tool.");
+      toolActive.tool = { provider: resolved.provider, callId, idempotency: resolved.spec.idempotency };
+      const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive, discovery);
       this.persistToolResult(session, queue, payload, result, resolved.spec.name);
       const projected = await this.transformHandoffParts("tool", [{
         type: "tool_result",
@@ -4083,6 +4139,11 @@ export class WindlineAgent {
       }], this.transformSnapshot);
       const transformedResult = projected.find((part) => part.type === "tool_result");
       return transformedResult?.type === "tool_result" ? { ...result, content: transformedResult.content } : result;
+    } catch (error) {
+      if (!discovery || toolActive.tool) throw error;
+      if (toolActive.controller.signal.aborted) return failedToolResult("TOOL_ABORTED", "Tool call was cancelled.", true);
+      this.warn(`Tool discovery failed run=${queue.run_id}`);
+      return failedToolResult("TOOL_EXECUTION_ERROR", "Tool discovery failed.");
     } finally {
       active.controller.signal.removeEventListener("abort", abortTool);
       signal.removeEventListener("abort", abortTool);
@@ -4294,11 +4355,11 @@ export class WindlineAgent {
       }
       let retriedOverflow = false;
       while (true) {
-        let built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
+        let built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id, payload);
         if (!retriedOverflow && await this.maybeAutoCompact(
           queue, session, project ?? undefined, model, built, payload, runRow.caller, controller.signal, capabilities,
         )) {
-          built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id);
+          built = await this.buildTurnHandoff(queue, runRow, session, project ?? undefined, model, message.id, payload);
         }
         this.requireEffectivePermission(
           session,
@@ -4335,6 +4396,7 @@ export class WindlineAgent {
         let inferenceResult: InferenceRunResult | undefined;
         const attempt = new AbortController();
         const bridge = built.toolBridge;
+        const wrappedCalls = new Map<string, ResolvedTool>();
         try {
           inferenceResult = await this.callInference(model.provider, request, {
             signal: controller.signal,
@@ -4352,7 +4414,27 @@ export class WindlineAgent {
               if (event.type === "usage") streamedUsage = true;
               if (event.type === "compaction") reports.push(event.report);
               this.persistNativeToolDelta(session, runRow, event);
-              this.onInferenceEvent(queue, event, session, runRow.caller, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
+              let toolProvider: string | undefined;
+              if ((event.type === "tool_call_start" || event.type === "tool_call_end") &&
+                  event.mediation === "windline" && event.name === "tool_call") {
+                // Keep the transport envelope out of the live transcript and public deltas.
+                if (event.type === "tool_call_start" && isRecord(event.input) && typeof event.input.name === "string") {
+                  const target = built.toolCatalog.deferred.get(event.input.name);
+                  if (target) {
+                    wrappedCalls.set(event.callId, target);
+                    toolProvider = target.provider;
+                    event = { ...event, name: target.spec.name, input: event.input.arguments };
+                  }
+                } else if (event.type === "tool_call_end") {
+                  const target = wrappedCalls.get(event.callId);
+                  wrappedCalls.delete(event.callId);
+                  if (target) {
+                    toolProvider = target.provider;
+                    event = { ...event, name: target.spec.name };
+                  }
+                }
+              }
+              this.onInferenceEvent(queue, event, session, runRow.caller, toolProvider, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
             },
           });
           result = inferenceResult;
@@ -4563,6 +4645,7 @@ export class WindlineAgent {
     event: InferenceStreamEvent,
     session: Session,
     caller: string,
+    toolProvider: string | undefined,
     addText: (text: string) => void,
     addReasoning: (text: string) => void,
   ): void {
@@ -4583,12 +4666,14 @@ export class WindlineAgent {
         type: "tool_call_started",
         callId: event.callId,
         toolName: event.name,
+        ...(toolProvider ? { toolProvider } : {}),
         mediation: event.mediation ?? "windline",
       });
       safeCallback(callback, {
         type: "tool_call_start",
         callId: event.callId,
         toolName: event.name,
+        ...(toolProvider ? { toolProvider } : {}),
         mediation: event.mediation,
         input: event.input,
       });
@@ -4600,6 +4685,7 @@ export class WindlineAgent {
         type: "tool_call_finished",
         callId: event.callId,
         toolName: event.name,
+        ...(toolProvider ? { toolProvider } : {}),
         mediation: event.mediation ?? "windline",
         isError: event.result.isError === true,
         ...(event.result.errorCode ? { errorCode: event.result.errorCode } : {}),
@@ -4609,6 +4695,7 @@ export class WindlineAgent {
         type: "tool_call_end",
         callId: event.callId,
         toolName: event.name,
+        ...(toolProvider ? { toolProvider } : {}),
         mediation: event.mediation,
         result: event.result,
       });

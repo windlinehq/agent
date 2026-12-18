@@ -12,6 +12,7 @@
     "core:PluginKIA",
     "core:PluginMIA",
     "core:PluginUnloaded",
+    "tools@1:ToolsChanged",
     "context@1:TransformRulesChanged",
     "agent@1:AgentInteraction"
   ],

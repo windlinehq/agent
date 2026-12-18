@@ -41,6 +41,31 @@ For native tools, review the provider settings and grant `inference.native_tools
 
 Agent sessions created from this CLI belong to `root`. The Agent CLI does not accept a user ID or token from arguments or environment variables.
 
+## Tool discovery
+
+A `tools@1` provider can set `deferred: true` on a tool to keep its schema out of the initial model request. Other tools stay available as usual. When at least one deferred tool is visible, Agent adds two tools to the inference bridge for the turn.
+
+1. `tool_search({"query":"calendar event","limit":3})` returns JSON with `tools` and `truncated`. Each match includes its exact `provider/tool` name, description and input schema. An in-memory SQLite FTS5 index ranks keywords with BM25 across tool names, tags, provider names, descriptions and input fields. Exact qualified names come first.
+2. `tool_call({"name":"calendar/create_event","arguments":{"title":"Planning"}})` invokes the selected tool in the same turn. A model that knows the exact name and arguments can call it directly. The provider controls the argument schema.
+
+Agent filters the catalog by `exposedTools` and the effective user's permissions before advertising sources or returning results. Search runs locally without approval and its schemas stay out of stored history. Calls go through normal validation, hooks, approvals and transcript storage under the actual provider and tool name. Approval rules should name that operation. A provider tool that shares a helper name gets a provider prefix while the helpers are active.
+
+The first four values below are the defaults. Both pattern lists default to empty. The example defers a provider's whole catalog except for one frequently used tool.
+
+```toml
+[windline-agent.discovery]
+enabled = true
+defaultLimit = 8
+maxLimit = 20
+maxResultTokens = 4096
+alwaysExpose = ["calendar/today"]
+alwaysDefer = ["calendar/*"]
+```
+
+Patterns match a bare name, an exact `provider/tool` pair or `provider/*`. `alwaysExpose` takes precedence over `alwaysDefer`, which takes precedence over the provider hint. Neither list grants access. With `enabled = false`, Agent includes every eligible tool up front. The direct `runToolInSession` API is unchanged.
+
+Search accepts up to 512 characters. Agent estimates the result budget at four UTF-8 bytes per token and skips schemas that would exceed it. A result with `truncated: true` means the count or size limit omitted matches. Narrow the query or raise the budget if needed.
+
 ## Tool approvals
 
 Choose a mode in the composer, set `--approval-mode` on session creation, or run `windline plugin agent session approvals SESSION_ID auto`. Only the owner can change a session's mode, and only while it is idle. Existing sessions and forks start in Manual. The mode persists across restarts.
@@ -104,7 +129,7 @@ Use `updateSession` with `parentSessionId` to nest an idle session, or pass `nul
 
 The plugin also provides `settings@1`. A client can open `windline-agent` settings with a delegated call. The calling user needs `settings.providers.windline-agent.read` to view settings and `settings.providers.windline-agent.write` to change or save them. The plugin manifest declares the provider, but Core permissions still need to grant access to the calling user.
 
-The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout and the automatic compaction threshold. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
+The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout, the automatic compaction threshold and tool discovery. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
 
 Saved settings persist across Agent and Core restarts in `data/windline-agent/settings.json`; the directory is mode `0700` and the file is mode `0600`. The values in `[windline-agent]` in `config.toml` seed the settings and remain the fallback when an override is cleared. The settings provider does not rewrite `config.toml`. Saving the default model applies it to later turns without a session or project model; live controls apply immediately to later operations and persist across restarts.
 

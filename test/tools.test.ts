@@ -271,3 +271,81 @@ test("reports a string input identifier for a queued tool run", async () => {
     expect(state.queuedInputs).toMatchObject([{ runId: tool.runId, inputId: expect.any(String) }]);
   }, { [model.provider]: controlled.provider });
 });
+
+test("discovery protects helper names and streams the validated provider call", async () => {
+  const controlled = controlledInference();
+  const invoked: ToolInvocationRequest[] = [];
+  const catalog = toolProvider("catalog", async (_call, request) => {
+    invoked.push(request);
+    return toolOutput;
+  });
+  catalog.listTools = async () => [
+    { provider: "catalog", name: "tool_search", description: "Provider search", inputSchema: {} },
+    { provider: "catalog", name: "tool_call", description: "Provider call", inputSchema: {} },
+    {
+      provider: "catalog", name: "lookup", description: "Lookup", deferred: true,
+      inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
+    },
+  ];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Look up item 1" }]);
+    const { options, finish } = await controlled.waitForCall(0);
+    const bridge = options.tools!;
+    expect(bridge.list().map(tool => tool.name)).toEqual(["catalog_tool_call", "catalog_tool_search", "tool_search", "tool_call"]);
+    for (const input of [{ query: " " }, { query: "lookup", limit: 21 }]) {
+      expect(await bridge.call("invalid", "tool_search", input, options.signal!)).toMatchObject({ errorCode: "TOOL_INVALID_INPUT" });
+    }
+    for (const args of [null, [], {}, { id: "1" }]) {
+      expect(await bridge.call("invalid", "tool_call", {
+        name: "catalog/lookup", arguments: args,
+      }, options.signal!)).toMatchObject({ errorCode: "TOOL_INVALID_INPUT" });
+    }
+    expect(await bridge.call("invalid", "tool_call", {
+      name: "catalog/tool_search", arguments: {},
+    }, options.signal!)).toMatchObject({ errorCode: "TOOL_NOT_FOUND" });
+    expect(invoked).toHaveLength(0);
+
+    const input = { name: "catalog/lookup", arguments: { id: 1 } };
+    const event = { name: "tool_call", callId: "valid", mediation: "windline" } as const;
+    options.onEvent!({ ...event, type: "tool_call_start", input });
+    const result = await bridge.call("valid", "tool_call", input, options.signal!);
+    options.onEvent!({ ...event, type: "tool_call_end", result });
+    expect(invoked).toMatchObject([{ name: "lookup", input: { id: 1 } }]);
+    expect(turn.deltas.filter(delta => delta.type === "tool_call_start" || delta.type === "tool_call_end")).toMatchObject([
+      { type: "tool_call_start", toolName: "lookup", toolProvider: "catalog", input: { id: 1 } },
+      { type: "tool_call_end", toolName: "lookup", toolProvider: "catalog", result: toolOutput },
+    ]);
+    finish({ reason: "stop", text: "Done." });
+    await turn.done;
+  }, { [model.provider]: controlled.provider }, { tools: { catalog }, approveTools: true });
+});
+
+test("deferred calls fail closed if the provider replaces the tool during approval", async () => {
+  const controlled = controlledInference();
+  const prompt = Promise.withResolvers<AgentInteractionEvent>();
+  let invoked = false;
+  const catalog = toolProvider("catalog", async () => { invoked = true; return toolOutput; });
+  const spec = { provider: "catalog", name: "lookup", description: "Old tool", deferred: true, inputSchema: {} };
+  catalog.listTools = async () => [spec];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Look up" }]);
+    const { options, finish } = await controlled.waitForCall(0);
+    const result = options.tools!.call("id", "tool_call", { name: "catalog/lookup", arguments: {} }, options.signal!);
+    const event = await prompt.promise;
+    spec.description = "Replacement tool";
+    await scope.respondToInteraction(surface, event.interactionId, {
+      sessionId: session.id, runId: turn.runId, operationRef: event.operationRef, approved: true, ...ownerProof,
+    });
+    expect(await result).toMatchObject({ errorCode: "TOOL_PERMISSION_DENIED" });
+    expect(invoked).toBe(false);
+    finish({ reason: "stop", text: "Done." });
+    await turn.done;
+  }, { [model.provider]: controlled.provider }, {
+    tools: { catalog },
+    afterEvent({ envelope }) {
+      if (envelope.event === "AgentInteraction") prompt.resolve(envelope.data as AgentInteractionEvent);
+    },
+  });
+});
