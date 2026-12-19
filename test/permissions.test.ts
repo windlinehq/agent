@@ -153,6 +153,36 @@ test("a provisioned subagent tool can send input to a child using its active par
   });
 });
 
+test("follow-ups only reach active children spawned by the same provider for this parent", async () => {
+  const controlled = controlledInference();
+  const provider = { caller: "plugin:spawn" };
+  const other = { caller: "plugin:other" };
+  await withAgent(async ({ scope }) => {
+    const { project, session } = await createSession(scope);
+    const parent = await send(scope, session.id, [{ type: "text", text: "Work" }]);
+    const first = await controlled.waitForCall(0);
+    const child = await scope.createSession(provider, { projectId: project.id, parentRunId: parent.runId, model });
+    const manual = await scope.createSession(surface, { projectId: project.id, parentSessionId: session.id, ...ownerProof });
+    const parts = [{ type: "text" as const, text: "Follow up" }];
+    const input = { sessionId: child.id, parentRunId: parent.runId, parts };
+    await expect(scope.sendMessage(other, input)).rejects.toThrow("own subagent");
+    await expect(scope.sendMessage(provider, { ...input, sessionId: manual.id })).rejects.toThrow("own subagent");
+
+    const sibling = await scope.createSession(surface, { projectId: project.id, model, ...ownerProof });
+    const unrelated = await send(scope, sibling.id, parts);
+    const second = await controlled.waitForCall(1);
+    await expect(scope.sendMessage(provider, { ...input, parentRunId: unrelated.runId })).rejects.toThrow("own subagent");
+    await scope.updateSession(surface, child.id, { status: "archived" }, ownerProof);
+    await expect(scope.sendMessage(provider, input)).rejects.toThrow("own subagent");
+    expect(await scope.getSessionMessages(surface, child.id, ownerProof)).toEqual([]);
+    first.finish({ reason: "stop", text: "Done" });
+    second.finish({ reason: "stop", text: "Done" });
+    await Promise.all([parent.done, unrelated.done]);
+  }, { [model.provider]: controlled.provider }, {
+    principalGrants: { [provider.caller]: ["agent.subagents.spawn"], [other.caller]: ["agent.subagents.spawn"] },
+  });
+});
+
 test("a delegated reader can list and search a shared session through a separate caller", async () => {
   const grants: string[] = [];
   await withAgent(async ({ scope }) => {

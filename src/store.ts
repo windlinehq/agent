@@ -65,6 +65,7 @@ type MessageRow = {
 type RunRow = {
   id: string;
   session_id: string;
+  parent_run_id: string | null;
   kind: RunRecord["kind"];
   inference_provider: string | null;
   model_json: string | null;
@@ -191,6 +192,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    parent_run_id TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('turn', 'tool')),
     inference_provider TEXT,
     model_json TEXT,
@@ -265,6 +267,9 @@ export class AgentStore {
       db.exec(schema);
       AgentStore.migrateCompactions(db);
       AgentStore.migrateSessions(db);
+      if (!db.query("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'parent_run_id'").get()) {
+        db.exec("ALTER TABLE runs ADD COLUMN parent_run_id TEXT");
+      }
       if (!db.query("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'icon_json'").get()) {
         db.exec("ALTER TABLE projects ADD COLUMN icon_json TEXT");
       }
@@ -577,7 +582,7 @@ export class AgentStore {
 
   getLastTurnRun(sessionId: string): RunRecord | null {
     const row = this.db.query(`
-      SELECT id, session_id, kind, inference_provider, model_json, owner_user_id, trigger_owner_user_id,
+      SELECT id, session_id, parent_run_id, kind, inference_provider, model_json, owner_user_id, trigger_owner_user_id,
         trigger_id, grant_id, caller, untrusted, message_id, call_id, status, outcome, usage_json,
         effort_used, error_code, error, created_at, started_at, ended_at
       FROM runs WHERE session_id = ? AND kind = 'turn' ORDER BY created_at DESC, id DESC LIMIT 1

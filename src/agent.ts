@@ -1224,6 +1224,7 @@ export class WindlineAgent {
     let session: Session;
     let effectiveUserId: string;
     let ownerInitiated = false;
+    let parentRunId: string | undefined;
     if (input.triggerContext) {
       session = this.store.getSession(input.sessionId)!;
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
@@ -1236,10 +1237,14 @@ export class WindlineAgent {
     } else if (input.parentRunId) {
       this.requirePrincipalPermission(call, "agent.subagents.spawn");
       const parentRun = getRunRow(this.store.db, input.parentRunId);
+      const parent = parentRun && this.store.getSession(parentRun.session_id);
       session = this.store.getSession(input.sessionId)!;
-      if (!parentRun || parentRun.status !== "running" || !session || session.parentSessionId !== parentRun.session_id) {
-        throw new Error("parentRunId must identify an active run on this session's parent.");
+      if (!parentRun || parentRun.status !== "running" || !parent || !session || session.status !== "active" ||
+          session.parentSessionId !== parent.id || !session.parentRunId || session.caller !== call.caller ||
+          session.ownerUserId !== parent.ownerUserId || session.projectId !== parent.projectId) {
+        throw new PermissionDeniedError("Only an active parent run can message its own subagent in this project.");
       }
+      parentRunId = parentRun.id;
       effectiveUserId = session.ownerUserId;
     } else {
       throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
@@ -1267,7 +1272,7 @@ export class WindlineAgent {
       }
     }
     return this.enqueueTurn(call, session, effectiveUserId, runApprovalMode(session.approvalMode, ownerInitiated),
-      { ...input, delivery, kind }, parts, opts);
+      { ...input, parentRunId, delivery, kind }, parts, opts);
   }
 
   // A provider can finish only a job returned by its own successful tool call.
@@ -1282,7 +1287,7 @@ export class WindlineAgent {
   }
 
   private finishChildJob(child: Session, run: NonNullable<ReturnType<typeof getRunRow>>): void {
-    if (!child.parentRunId || run.kind !== "turn" || !run.outcome || run.caller !== child.caller) return;
+    if (!run.parent_run_id || run.kind !== "turn" || !run.outcome || run.caller !== child.caller) return;
     try {
       this.finishBackgroundJob(run.caller, run.id, { child, run });
     } catch {
@@ -1304,7 +1309,7 @@ export class WindlineAgent {
       } | null;
       if (!job) return;
       if (typeof result !== "string" &&
-          (result.child.parentSessionId !== job.session_id || result.child.parentRunId !== job.run_id)) return;
+          (result.child.parentSessionId !== job.session_id || result.run.parent_run_id !== job.run_id)) return;
       this.store.db.query("DELETE FROM background_tools WHERE intent_id = ?").run(job.intent_id);
       const session = this.store.getSession(job.session_id);
       if (this.closing || !session || session.status !== "active" || job.reverted) return;
@@ -1378,13 +1383,14 @@ export class WindlineAgent {
     if (input.headers) this.store.setMessageHeaders(messageId, input.headers);
     this.store.db.query(`
       INSERT INTO runs (
-        id, session_id, kind, inference_provider, model_json, owner_user_id,
+        id, session_id, parent_run_id, kind, inference_provider, model_json, owner_user_id,
         trigger_owner_user_id, trigger_id, grant_id, caller, untrusted, message_id,
         status, outcome, created_at
-      ) VALUES (?, ?, 'turn', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?)
+      ) VALUES (?, ?, ?, 'turn', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?)
     `).run(
       runId,
       input.sessionId,
+      input.parentRunId ?? null,
       session.ownerUserId,
       triggerOwnerUserId ?? null,
       input.triggerContext?.triggerId ?? null,

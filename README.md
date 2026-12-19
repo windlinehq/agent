@@ -72,7 +72,7 @@ A provider such as `windline-shell` can return a successful result with an extra
 
 For shell jobs, the same provider emits `tools@1:ToolJobFinished` with `{jobId, status, exitCode}` when the job ends. Valid statuses are `exited`, `timed_out`, `killed` and `lost`. The exit code can be null. Keep output and command text out of the event.
 
-For a child session, the spawning provider returns the child's initial run ID as `backgroundJobId`. Agent checks the provider, parent session and originating run, then delivers the child's final text or failure details directly to the parent. Cancelled runs clear the registration silently. Later turns in the child session stay separate.
+For a child session, the spawning provider returns the child's run ID as `backgroundJobId` for each prompt or follow-up. Agent checks the provider, parent session and sending parent run, then delivers the child's final text or failure details directly to the parent. Cancelled runs clear the registration silently. User messages sent directly in the child session stay separate.
 
 If a tool explicitly stops a job, the provider can return `stoppedBackgroundJobId` in the successful tool result and skip the completion event. Agent clears the matching registration for that provider and session without interrupting the turn.
 
