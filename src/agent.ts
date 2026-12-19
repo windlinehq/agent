@@ -647,17 +647,6 @@ export class WindlineAgent {
     return { overrides, custom };
   }
 
-  private isToolExposed(provider: string, toolName: string): boolean {
-    const configured = this.context.config.exposedTools;
-    if (configured === undefined) return true;
-    if (!Array.isArray(configured) || configured.some((name) => typeof name !== "string")) {
-      throw new TypeError("exposedTools config must be an array of tool names.");
-    }
-    return configured.includes(toolName)
-      || configured.includes(`${provider}/${toolName}`)
-      || configured.includes(`${provider}_${toolName}`);
-  }
-
   private requireSessionPermission(
     call: CallInfo,
     sessionId: string,
@@ -1505,7 +1494,7 @@ export class WindlineAgent {
     // Never infer consent from a prompt or mutable interaction metadata.
     const mode = this.activeRuns.get(session.id)?.approvalMode ?? "manual";
     const decision = input.kind === "approval" && input.runId
-      ? approvalDecision(mode, target, this.context.config.autoApproveTools) : "ask";
+      ? approvalDecision(mode, target, this.runtimeSettings.autoApproveTools()) : "ask";
     const defaultTimeout = this.configuredInteractionTimeoutMs();
     const requestedTimeout = input.timeoutMs ?? defaultTimeout;
     validateOptionalTimeout(requestedTimeout, "Interaction timeout", maxInteractionTimeoutMs);
@@ -2981,7 +2970,7 @@ export class WindlineAgent {
         : "TOOL_PROVIDER_KIA";
     this.providerModelsCache.delete(event.plugin);
     if (affectsTools) this.invalidateToolIndex();
-    if (affectsInference || affectsContext) void this.runtimeSettings.changed().catch(() => this.warn("Settings change notification failed."));
+    if (affectsInference || affectsContext || affectsTools) void this.runtimeSettings.changed().catch(() => this.warn("Settings change notification failed."));
     if (eventName === "core:PluginUnloaded") this.quarantinedProviders.delete(event.plugin);
     else if (affectsInference || affectsTools || affectsContext) this.quarantinedProviders.add(event.plugin);
     if (affectsInference || affectsTools) {
@@ -3337,7 +3326,7 @@ export class WindlineAgent {
         if (!spec || typeof spec !== "object" || typeof spec.name !== "string") {
           throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool specification.`);
         }
-        return this.isToolExposed(provider, spec.name) ? [{ provider, spec }] : [];
+        return this.runtimeSettings.isToolExposed(provider, spec.name) ? [{ provider, spec }] : [];
       });
     }))).flat();
 
@@ -3387,6 +3376,9 @@ export class WindlineAgent {
       caller: runRow.caller,
     };
     const checkPermission = () => {
+      if (!this.runtimeSettings.isToolExposed(resolved.provider, resolved.spec.name)) {
+        throw new PermissionDeniedError("This tool is no longer exposed by Agent.");
+      }
       if (!resolved.spec.permission) return;
       const parent = this.activeRuns.get(session.id);
       this.requireEffectivePermission(
@@ -3739,7 +3731,7 @@ export class WindlineAgent {
           (spec.deferred !== undefined && typeof spec.deferred !== "boolean")) {
         throw new TypeError(`Tool provider ${JSON.stringify(provider)} returned an invalid tool specification.`);
       }
-      if (!this.isToolExposed(provider, spec.name)) return [];
+      if (!this.runtimeSettings.isToolExposed(provider, spec.name)) return [];
       return [{ ...spec, provider }];
     }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   }

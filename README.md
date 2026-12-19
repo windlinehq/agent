@@ -139,6 +139,8 @@ The plugin also provides `settings@1`. A client can open `windline-agent` settin
 
 The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout, the automatic compaction threshold and tool discovery. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
 
+Under **Tools and approvals**, select Windline tools to hide from discovery and direct calls. The choices come from the installed providers after applying the operator's `exposedTools` filter. Changes also apply when Agent rechecks access after a prompt. In Auto mode, select which exact operations from the operator's `autoApproveTools` list to approve automatically. Selecting none makes Auto ask for every approval. These choices never grant permissions or add operations to the startup list.
+
 Under **Model catalog**, add custom model IDs for an installed inference provider or hide models from pickers. Custom entries supply missing models. Provider results and startup catalog overrides take precedence. Hiding preserves model information for existing sessions and does not revoke access. In **Compaction**, choose a summarizer provider and model, or leave the selection unset to use the session model. Explicit manual compaction requests can override this choice.
 
 With a Context provider installed, change the automatic compaction threshold there. Agent displays its own threshold as a disabled fallback. Providers that manage their own compaction, including Codex and Devin, choose when to compact independently.

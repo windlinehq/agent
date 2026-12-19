@@ -5,6 +5,7 @@ import {
 import { constants as fsConstants } from "node:fs";
 import { chmod, mkdir, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import type { ApprovalTarget } from "./approvals.js";
 import { customModelInput, modelKey, REASONING_EFFORTS, validCustomModels } from "./model-settings.js";
 import type {
   ModelInfo,
@@ -58,6 +59,8 @@ export type AgentSettingValues = {
 type RuntimeOverrides = Partial<AgentSettingValues> & {
   customModels?: ModelInfo[];
   hiddenModels?: string[];
+  hiddenTools?: string[];
+  autoApproveTools?: string[];
 };
 type ModelCatalogConfig = {
   overrides?: Array<{ provider: string; id: string; show?: boolean; efforts?: ModelInfo["efforts"] }>;
@@ -159,6 +162,10 @@ function modelCatalog(context: PluginContext): ModelCatalogConfig {
     ...(Array.isArray(value.overrides) ? { overrides: value.overrides as ModelCatalogConfig["overrides"] } : {}),
     ...(Array.isArray(value.custom) ? { custom: value.custom as ModelInfo[] } : {}),
   };
+}
+
+function approvalKey(rule: ApprovalTarget): string {
+  return JSON.stringify([rule.source, rule.provider, rule.tool]);
 }
 
 function stringList(value: unknown): value is string[] {
@@ -376,6 +383,63 @@ export class AgentSettings {
     };
   }
 
+  private allowedByConfig(provider: string, name: string): boolean {
+    const configured = this.context.config.exposedTools;
+    if (configured === undefined) return true;
+    if (!Array.isArray(configured) || configured.some(value => typeof value !== "string")) {
+      throw new TypeError("exposedTools config must be an array of tool names.");
+    }
+    return configured.includes(name) || configured.includes(`${provider}/${name}`) || configured.includes(`${provider}_${name}`);
+  }
+
+  isToolExposed(provider: string, name: string): boolean {
+    return this.allowedByConfig(provider, name) && !this.overrides.hiddenTools?.includes(`${provider}/${name}`);
+  }
+
+  private configuredApprovals(): ApprovalTarget[] {
+    const rules = this.context.config.autoApproveTools;
+    return Array.isArray(rules) ? rules.filter(rule => rule && typeof rule.tool === "string") : [];
+  }
+
+  autoApproveTools(): ApprovalTarget[] {
+    const selected = this.overrides.autoApproveTools;
+    return this.configuredApprovals().filter(rule => !selected || selected.includes(approvalKey(rule)));
+  }
+
+  private async toolInputs(): Promise<SettingsItem[]> {
+    const lists = await Promise.all(this.context.scopes.providers("tools@1").map(async provider => {
+      try {
+        const tools = await this.context.scopes.call("tools@1", provider, "listTools");
+        if (!Array.isArray(tools)) return [];
+        return tools.flatMap(tool => typeof tool?.name === "string" && this.allowedByConfig(provider, tool.name)
+          ? [`${provider}/${tool.name}`] : []);
+      } catch {
+        // An unavailable provider must not prevent editing the other settings.
+        return [];
+      }
+    }));
+    const tools = [...new Set([...lists.flat(), ...(this.overrides.hiddenTools ?? [])])].sort();
+    const rules = this.configuredApprovals().map(rule => ({
+      value: approvalKey(rule), label: `${rule.provider}/${rule.tool} (${rule.source})`,
+    }));
+    return [
+      {
+        kind: "input", id: "hiddenTools", label: "Hide Windline tools", type: "multiselect", mode: "configured",
+        description: "Exclude selected tools from discovery and direct calls. Startup exclusions still apply.",
+        options: tools.map(value => ({ value, label: value })), default: [],
+        ...(this.overrides.hiddenTools ? { value: this.overrides.hiddenTools } : {}),
+        ...(!tools.length ? { disabled: true, disabledReason: "No Windline tools are available." } : {}),
+      },
+      {
+        kind: "input", id: "autoApproveTools", label: "Approve automatically in Auto mode", type: "multiselect", mode: "configured",
+        description: "Selected operations are approved for all arguments in trusted owner runs. Other operations prompt for approval.",
+        options: rules, default: rules.map(rule => rule.value),
+        ...(this.overrides.autoApproveTools ? { value: this.autoApproveTools().map(approvalKey) } : {}),
+        ...(!rules.length ? { disabled: true, disabledReason: "The operator has not enabled any operations in autoApproveTools." } : {}),
+      },
+    ];
+  }
+
   private async items(draft: SettingsPatch): Promise<SettingsItem[]> {
     const { models: catalog, providers } = await this.modelCatalogItems(draft);
     const modelAccess = await this.canReadModels();
@@ -449,7 +513,8 @@ export class AgentSettings {
         ],
       },
       {
-        kind: "group", id: "tool-discovery-settings", label: "Tool discovery", items: [
+        kind: "group", id: "tool-discovery-settings", label: "Tools and approvals", items: [
+          ...await this.toolInputs(),
           {
             kind: "input", id: "discovery", label: "Tool discovery settings", type: "object", mode: "live",
             description: "Control which tools Agent discovers and how much discovery output it can return.",
@@ -517,10 +582,10 @@ export class AgentSettings {
         if (value === undefined) delete next.customModels;
         else if (validCustomModels(value)) next.customModels = value;
         else throw new Error("Invalid custom models.");
-      } else if (key === "hiddenModels") {
+      } else if (key === "hiddenModels" || key === "hiddenTools" || key === "autoApproveTools") {
         if (value === undefined) delete next[key];
         else if (stringList(value)) next[key] = value;
-        else throw new Error("Invalid model list.");
+        else throw new Error("Invalid settings list.");
       } else if (key === "queueMode") {
         if (value === "queue" || value === "interrupt") next.queueMode = value;
         else delete next.queueMode;
@@ -557,7 +622,7 @@ export class AgentSettings {
       const parsed: unknown = JSON.parse(await handle.readFile({ encoding: "utf8" }));
       if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.values)) throw new Error("Invalid Agent settings file.");
       const values = parsed.values;
-      if (Object.keys(values).some((key) => !["defaultModel", "summarizerModel", "customModels", "hiddenModels", "queueMode", "interactionTimeoutMs", "compactionThreshold", "discovery"].includes(key))) {
+      if (Object.keys(values).some((key) => !["defaultModel", "summarizerModel", "customModels", "hiddenModels", "hiddenTools", "autoApproveTools", "queueMode", "interactionTimeoutMs", "compactionThreshold", "discovery"].includes(key))) {
         throw new Error("Invalid Agent settings file.");
       }
       const result: RuntimeOverrides = {};
@@ -571,9 +636,10 @@ export class AgentSettings {
         if (!validCustomModels(values.customModels)) throw new Error("Invalid custom models.");
         result.customModels = values.customModels;
       }
-      if (values.hiddenModels !== undefined) {
-        if (!stringList(values.hiddenModels)) throw new Error("Invalid model list.");
-        result.hiddenModels = values.hiddenModels;
+      for (const key of ["hiddenModels", "hiddenTools", "autoApproveTools"] as const) {
+        if (values[key] === undefined) continue;
+        if (!stringList(values[key])) throw new Error("Invalid settings list.");
+        result[key] = values[key];
       }
       if (Object.hasOwn(values, "queueMode")) {
         if (values.queueMode !== "queue" && values.queueMode !== "interrupt") throw new Error("Invalid Agent settings file.");

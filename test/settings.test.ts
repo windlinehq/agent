@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ModelInfo, SettingValue, SettingsItem, SettingsSnapshot } from "@windline/sdk";
 import { AgentSettings } from "../src/settings.js";
-import { controlledInference, createSession, inference, model, ownerProof, send, surface, withAgent } from "./fixture";
+import { controlledInference, createSession, inference, model, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
 
 function currentSettings(agent: unknown): AgentSettings {
   return (agent as { runtimeSettings: AgentSettings }).runtimeSettings;
@@ -468,5 +468,56 @@ test("stages a custom summarizer and hides picker entries without losing session
     expect(requests.at(-1)).toMatchObject({ model: custom.id });
   }, { [model.provider]: settingsInference(requests) }, {
     userGrants: { "owner-user": userSettingsGrants() }, principalGrants,
+  });
+});
+
+test("restricts Auto approvals and tool exposure without widening startup permissions", async () => {
+  const controlled = controlledInference();
+  let invoked = 0;
+  let prompts = 0;
+  const tools = Object.fromEntries(["allowed", "other", "excluded"].map(name => [
+    name, toolProvider(name, async () => { invoked++; return { content: [] }; }),
+  ]));
+  await withAgent(async ({ agent, scope, reopenAgent }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    if (!opened.ok) throw new Error(opened.code);
+    let { snapshot } = opened;
+    const proof = () => ({ sessionId: snapshot.sessionId, revision: snapshot.revision, ...ownerProof });
+    const visibility = findInput(snapshot, "hiddenTools");
+    expect(visibility.type === "multiselect" && visibility.options.map(option => option.value))
+      .toEqual(["allowed/lookup", "other/lookup"]);
+    const approvals = findInput(snapshot, "autoApproveTools");
+    expect(approvals.type === "multiselect" && approvals.options.length).toBe(1);
+    const { session } = await createSession(scope);
+    await scope.updateSession(surface, session.id, { approvalMode: "auto" }, ownerProof);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Test tools" }]);
+    const call = await controlled.waitForCall(0);
+    const invoke = (id: string, name: string) => call.options.tools!.call(id, name, {}, call.options.signal!);
+    await invoke("first", "allowed_lookup");
+    expect(invoked).toBe(1);
+    expect(prompts).toBe(0);
+    for (const [inputId, value] of [["autoApproveTools", []], ["hiddenTools", ["other/lookup"]]] as const) {
+      const result = await settings.change(surface, { ...proof(), inputId, mode: "configured", op: "set", value: [...value] });
+      if (!result.ok) throw new Error(result.code);
+      snapshot = result.snapshot;
+    }
+    expect((await settings.save(surface, proof())).ok).toBe(true);
+    expect((await invoke("blocked", "other_lookup")).errorCode).toBe("TOOL_PERMISSION_DENIED");
+    await invoke("second", "allowed_lookup");
+    expect(prompts).toBe(1);
+    expect(invoked).toBe(2);
+    call.finish({ reason: "stop", text: "done" });
+    await turn.done;
+    const restarted = await reopenAgent();
+    const saved = currentSettings(restarted);
+    expect(saved.autoApproveTools()).toEqual([]);
+    expect(saved.isToolExposed("other", "lookup")).toBe(false);
+    expect(saved.isToolExposed("excluded", "lookup")).toBe(false);
+  }, { [model.provider]: controlled.provider }, {
+    tools, approveTools: true, userGrants: { "owner-user": userSettingsGrants() }, principalGrants,
+    config: { exposedTools: ["allowed/lookup", "other/lookup"],
+      autoApproveTools: [{ source: "windline", provider: "allowed", tool: "lookup" }] },
+    afterEvent({ envelope }) { if (envelope.event === "AgentInteraction") prompts++; },
   });
 });
