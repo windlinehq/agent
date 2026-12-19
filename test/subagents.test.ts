@@ -9,7 +9,7 @@ const principalGrants = {
   [surface.caller]: ["agent.sessions.*"],
 };
 
-test("inspection is scoped to the provider, parent session and active parent run", async () => {
+test("inspection and stop are scoped to the provider, parent session and active parent run", async () => {
   const controlled = controlledInference();
   await withAgent(async ({ agent, scope }) => {
     const { session, project } = await createSession(scope);
@@ -30,12 +30,58 @@ test("inspection is scoped to the provider, parent session and active parent run
     expect(children.map(child => child.status)).toEqual(["idle", "idle"]);
     for (const sessionId of [foreign.id, manual.id, session.id]) {
       await expect(agent.readSubagent(provider, { ...query, sessionId })).rejects.toThrow("not a subagent");
+      await expect(agent.stopSubagent(provider, { ...query, sessionId })).rejects.toThrow("not a subagent");
     }
     expect(() => agent.listSubagents(provider, { ...query, parentSessionId: a.id })).toThrow("active run");
     expect(() => agent.listSubagents({ caller: "plugin:no-grant" }, query)).toThrow();
     parent.finish({ reason: "stop", text: "Done" });
     await turn.done;
     await expect(agent.readSubagent(provider, { ...query, sessionId: a.id })).rejects.toThrow("active run");
+    await expect(agent.stopSubagent(provider, { ...query, sessionId: a.id })).rejects.toThrow("active run");
+  }, { [model.provider]: controlled.provider }, { principalGrants });
+});
+
+test("stop cancels only the selected subagent and its own workers and allows follow-ups", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ agent, scope }) => {
+    const { session, project } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Delegate" }]);
+    const parent = await controlled.waitForCall(0);
+    const child = await scope.createSession(provider, { projectId: project.id, parentRunId: turn.runId, model });
+    const query = { parentSessionId: session.id, parentRunId: turn.runId, sessionId: child.id };
+    const work = await send(scope, child.id, [{ type: "text", text: "Original task" }]);
+    await controlled.waitForCall(1);
+    const input = { projectId: project.id, parentRunId: work.runId, model };
+    const nested = await scope.createSession(provider, input);
+    const foreign = await scope.createSession(other, input);
+    const nestedWork = await send(scope, nested.id, [{ type: "text", text: "Nested task" }]);
+    await controlled.waitForCall(2);
+    const foreignWork = await send(scope, foreign.id, [{ type: "text", text: "Independent" }]);
+    const independent = await controlled.waitForCall(3);
+
+    expect(await agent.stopSubagent(provider, query)).toEqual({
+      sessionId: child.id, cancelledRunId: work.runId, droppedRunIds: [], cancelledSubagentIds: [nested.id],
+    });
+    expect((await work.done).outcome).toBe("cancelled");
+    expect((await nestedWork.done).outcome).toBe("cancelled");
+    expect(parent.options.signal?.aborted).toBe(false);
+    expect(independent.options.signal?.aborted).toBe(false);
+    expect(await agent.stopSubagent(provider, query)).toEqual({
+      sessionId: child.id, droppedRunIds: [], cancelledSubagentIds: [],
+    });
+    const transcript = await agent.readSubagent(provider, query);
+    expect(transcript.status).toBe("cancelled");
+    expect(transcript.messages[0].parts).toEqual([{ type: "text", text: "Original task" }]);
+    const next = await scope.sendMessage(provider, {
+      sessionId: child.id, parentRunId: turn.runId, parts: [{ type: "text", text: "Resume" }],
+    });
+    const resumed = await controlled.waitForCall(4);
+    expect(resumed.request.runId).toBe(next.runId);
+    resumed.finish({ reason: "stop", text: "Resumed" });
+    independent.finish({ reason: "stop", text: "Independent" });
+    await foreignWork.done;
+    parent.finish({ reason: "stop", text: "Done" });
+    await turn.done;
   }, { [model.provider]: controlled.provider }, { principalGrants });
 });
 

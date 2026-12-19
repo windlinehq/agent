@@ -206,6 +206,7 @@ const methodNames = [
   "listSessions",
   "listSubagents",
   "readSubagent",
+  "stopSubagent",
   "getSession",
   "getSessionOwner",
   "updateSession",

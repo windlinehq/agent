@@ -411,7 +411,7 @@ export class WindlineAgent {
     return this.closePromise;
   }
 
-  scope(): AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent"> {
+  scope(): AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent" | "stopSubagent"> {
     return {
       createProject: (call, input) => {
         this.requireDelegatedPermission(call, input.delegation, "agent.projects.write");
@@ -437,6 +437,7 @@ export class WindlineAgent {
       listSessions: (call, filter) => this.listSessions(call, filter),
       listSubagents: (call, query) => this.listSubagents(call, query),
       readSubagent: (call, query) => this.readSubagent(call, query),
+      stopSubagent: (call, query) => this.stopSubagent(call, query),
       getSession: (call, sessionId, opts) => {
         this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
         return this.getSession(sessionId, opts);
@@ -786,7 +787,7 @@ export class WindlineAgent {
   }
 
   private detachJobNotifications(id: string) {
-    // Jobs remain pollable, but an old completion must never start a turn in a new directory.
+    // Jobs remain pollable, but their completions must not restart a stopped or relocated session.
     this.store.db.query("DELETE FROM background_tools WHERE intent_id IN (SELECT id FROM messages WHERE session_id = ?)").run(id);
   }
 
@@ -1226,7 +1227,7 @@ export class WindlineAgent {
     };
   }
 
-  private subagentAccess(call: CallInfo, query: SubagentQuery) {
+  private subagentAccess(call: CallInfo, query: SubagentQuery, mode: "read" | "write" = "read") {
     this.requirePrincipalPermission(call, "agent.subagents.spawn");
     const parent = this.store.getSession(query.parentSessionId);
     const active = this.activeRuns.get(query.parentSessionId);
@@ -1238,13 +1239,21 @@ export class WindlineAgent {
     if (query.limit !== undefined && (!Number.isInteger(query.limit) || query.limit < 1 || query.limit > 100)) {
       throw new RangeError("Limit must be between 1 and 100.");
     }
-    const checkRead = (child: Session) => {
+    const checkAccess = (child: Session) => {
       if (active.triggerContext) {
         this.requireEffectivePermission(parent, active.triggerContext.triggerOwnerUserId, run.caller,
-          active.triggerContext, `agent.sessions.${child.id}.read`);
+          active.triggerContext, `agent.sessions.${child.id}.${mode}`);
       }
     };
-    return { parent, checkRead };
+    const getChild = (id: string) => {
+      const child = this.store.getSession(id);
+      if (!child || !this.isSubagent(call, parent, child)) {
+        throw new PermissionDeniedError("This session is not a subagent of the calling session.");
+      }
+      checkAccess(child);
+      return child;
+    };
+    return { parent, checkAccess, getChild };
   }
 
   private subagentStatus(child: Session) {
@@ -1263,12 +1272,12 @@ export class WindlineAgent {
   }
 
   listSubagents(call: CallInfo, query: SubagentQuery & { cursor?: string }) {
-    const { parent, checkRead } = this.subagentAccess(call, query);
+    const { parent, checkAccess } = this.subagentAccess(call, query);
     const page = this.store.listSessions({
       parentSessionId: parent.id, ownerUserId: parent.ownerUserId, projectId: parent.projectId,
       spawnedBy: call.caller, limit: query.limit ?? 25, cursor: parseCursor(query.cursor),
     });
-    page.sessions.forEach(checkRead);
+    page.sessions.forEach(checkAccess);
     return {
       subagents: page.sessions.map(child => this.subagentStatus(child)),
       ...(page.nextCursor && { nextCursor: formatCursor(page.nextCursor) }),
@@ -1276,12 +1285,7 @@ export class WindlineAgent {
   }
 
   async readSubagent(call: CallInfo, query: SubagentQuery & { sessionId: string; beforeSeq?: number; afterSeq?: number }) {
-    const { parent, checkRead } = this.subagentAccess(call, query);
-    const child = this.store.getSession(query.sessionId);
-    if (!child || !this.isSubagent(call, parent, child)) {
-      throw new PermissionDeniedError("This session is not a subagent of the calling session.");
-    }
-    checkRead(child);
+    const child = this.subagentAccess(call, query).getChild(query.sessionId);
     const { beforeSeq, afterSeq, limit = 20 } = query;
     if ((beforeSeq !== undefined && (!Number.isSafeInteger(beforeSeq) || beforeSeq < 1 || afterSeq !== undefined)) ||
         (afterSeq !== undefined && (!Number.isSafeInteger(afterSeq) || afterSeq < 0))) {
@@ -1315,6 +1319,25 @@ export class WindlineAgent {
       };
     }));
     return { ...status, messages, ...next };
+  }
+
+  async stopSubagent(call: CallInfo, query: SubagentQuery & { sessionId: string }) {
+    const { getChild, checkAccess } = this.subagentAccess(call, query, "write");
+    const child = getChild(query.sessionId);
+    const result = await this.interruptSessionInternal(child.id, (parentId, childId) => {
+      // A manually linked session or another provider's child is outside this grant.
+      const parent = this.store.getSession(parentId);
+      const nested = this.store.getSession(childId);
+      if (!parent || !nested || !this.isSubagent(call, parent, nested)) return false;
+      try {
+        checkAccess(nested);
+        return true;
+      } catch (error) {
+        if (error instanceof PermissionDeniedError) return false;
+        throw error;
+      }
+    });
+    return { sessionId: child.id, ...result };
   }
 
   private isSubagent(call: CallInfo, parent: Session, child: Session): boolean {
@@ -2007,11 +2030,14 @@ export class WindlineAgent {
     return this.interruptSessionInternal(sessionId);
   }
 
-  private async interruptSessionInternal(sessionId: string): Promise<{
+  private async interruptSessionInternal(
+    sessionId: string, canStopChild?: (parentId: string, childId: string) => boolean,
+  ): Promise<{
     cancelledRunId?: string;
     droppedRunIds: string[];
     cancelledSubagentIds: string[];
   }> {
+    if (canStopChild) this.detachJobNotifications(sessionId);
     const active = this.activeRuns.get(sessionId);
     active?.controller.abort();
     this.compactionControllers.get(sessionId)?.abort();
@@ -2041,7 +2067,8 @@ export class WindlineAgent {
     `).all(sessionId) as Array<{ id: string }>;
     const cancelledSubagentIds: string[] = [];
     for (const child of children) {
-      const result = await this.interruptSessionInternal(child.id);
+      if (canStopChild && !canStopChild(sessionId, child.id)) continue;
+      const result = await this.interruptSessionInternal(child.id, canStopChild);
       if (result.cancelledRunId || result.droppedRunIds.length > 0 || result.cancelledSubagentIds.length > 0) {
         cancelledSubagentIds.push(child.id, ...result.cancelledSubagentIds);
       }
