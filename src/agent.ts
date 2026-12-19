@@ -4180,21 +4180,32 @@ export class WindlineAgent {
     active.controller.signal.addEventListener("abort", abortTool, { once: true });
     signal.addEventListener("abort", abortTool, { once: true });
     if (active.controller.signal.aborted || signal.aborted) abortTool();
+    const search = discovery && name === "tool_search";
     try {
       if (discovery) {
         const args = payload.input;
+        if (search) {
+          // Reserve the search's place before catalog refresh can race another call.
+          const input = {
+            ...(typeof args.query === "string" ? { query: args.query.slice(0, 512) } : {}),
+            ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+          };
+          this.persistToolCall(session, queue, { ...payload, input }, name);
+        }
         // Refresh grants and tool definitions even when a caller already knows the name.
         const access = {
           session, caller: runRow.caller, effectiveUserId: active.effectiveUserId ?? session.ownerUserId,
           triggerContext: active.triggerContext,
         };
         const current = await this.awaitAbortable(this.discoverTurnTools(access), toolActive.controller.signal);
-        if (toolActive.controller.signal.aborted) return failedToolResult("TOOL_ABORTED", "Tool call was cancelled.", true);
+        toolActive.controller.signal.throwIfAborted();
         // Update the mapping for live tool events without changing the advertised schemas.
         catalog.deferred = current.deferred;
-        if (name === "tool_search") {
+        if (search) {
           const tools = [...current.deferred.values()].map(tool => tool.spec);
-          return searchTools(this.toolIndex ??= new ToolSearchIndex(), tools, args, current.settings);
+          const { result, history } = searchTools(this.toolIndex ??= new ToolSearchIndex(), tools, args, current.settings);
+          this.persistToolResult(session, queue, payload, history, name);
+          return result;
         }
         if (typeof args.name !== "string" || !isRecord(args.arguments) ||
             Object.keys(args).some(key => key !== "name" && key !== "arguments")) {
@@ -4225,9 +4236,13 @@ export class WindlineAgent {
       return transformedResult?.type === "tool_result" ? { ...result, content: transformedResult.content } : result;
     } catch (error) {
       if (!discovery || toolActive.tool) throw error;
-      if (toolActive.controller.signal.aborted) return failedToolResult("TOOL_ABORTED", "Tool call was cancelled.", true);
-      this.warn(`Tool discovery failed run=${queue.run_id}`);
-      return failedToolResult("TOOL_EXECUTION_ERROR", "Tool discovery failed.");
+      const cancelled = toolActive.controller.signal.aborted;
+      if (!cancelled) this.warn(`Tool discovery failed run=${queue.run_id}`);
+      const result = cancelled
+        ? failedToolResult("TOOL_ABORTED", "Tool call was cancelled.", true)
+        : failedToolResult("TOOL_EXECUTION_ERROR", "Tool discovery failed.");
+      if (search) this.persistToolResult(session, queue, payload, result, name);
+      return result;
     } finally {
       active.controller.signal.removeEventListener("abort", abortTool);
       signal.removeEventListener("abort", abortTool);

@@ -82,18 +82,24 @@ export function buildToolCatalog(eligible: ToolSpec[], settings: DiscoverySettin
 
 export function searchTools(
   index: ToolSearchIndex, tools: ToolSpec[], input: Record<string, unknown>, settings: DiscoverySettings,
-): ToolResult {
+): { result: ToolResult; history: ToolResult } {
   const { query, limit = settings.defaultLimit } = input;
   if (typeof query !== "string" || !query.trim() || query.length > 512 ||
       typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > settings.maxLimit ||
       Object.keys(input).some(key => key !== "query" && key !== "limit")) {
-    return {
+    const error: ToolResult = {
       isError: true, errorCode: "TOOL_INVALID_INPUT",
       content: [{ type: "text", text: `Provide a nonempty query of up to 512 characters and an optional limit from 1 to ${settings.maxLimit}.` }],
     };
+    return { result: error, history: error };
   }
-  const result = index.search(tools, query.trim(), limit, settings.maxResultTokens);
-  return { content: [{ type: "text", text: JSON.stringify(result) }] };
+  const matches = index.search(tools, query.trim(), limit, settings.maxResultTokens);
+  // Keep deferred schemas in the current inference request only.
+  const summary = { tools: matches.tools.map(({ name }) => ({ name })), truncated: matches.truncated };
+  return {
+    result: { content: [{ type: "text", text: JSON.stringify(matches) }] },
+    history: { content: [{ type: "text", text: JSON.stringify(summary) }] },
+  };
 }
 
 // The inference adapter can validate only the outer tool_call envelope.

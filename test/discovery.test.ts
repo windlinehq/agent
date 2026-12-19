@@ -44,7 +44,7 @@ test("searches and calls a deferred tool in the same turn through the real ToolR
     spec("calendar", "weather_alerts", { deferred: true, description: "Weather alerts lookup", inputSchema: schema }),
   ];
 
-  await withAgent(async ({ scope }) => {
+  await withAgent(async ({ scope, reopen }) => {
     const { session } = await createSession(scope);
     const turn = await send(scope, session.id, [{ type: "text", text: "Find the weather forecast." }]);
     const call = await controlled.waitForCall(0);
@@ -81,7 +81,16 @@ test("searches and calls a deferred tool in the same turn through the real ToolR
     expect(toolRun?.envelope.data).toMatchObject({ callId: "deferred-call", toolProvider: "calendar", toolName: "forecast" });
     expect(toolRun?.result).toMatchObject({ toolProvider: "calendar", toolName: "forecast", isError: false });
     const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
-    expect(JSON.stringify(messages)).not.toContain("search-call");
+    const calls = messages.flatMap(({ parts }) => parts).filter(part => part.type === "tool_call");
+    expect(calls.map(part => part.callId)).toEqual(["search-call", "deferred-call"]);
+    expect(calls[0]).toMatchObject({
+      name: "tool_search", mediation: "windline", input: { query: "calendar/forecast", limit: 1 },
+    });
+    expect(messages.flatMap(({ parts }) => parts)).toContainEqual(expect.objectContaining({
+      type: "tool_result", callId: "search-call", name: "tool_search",
+      content: [{ type: "text", text: JSON.stringify({ tools: [{ name: "calendar/forecast" }], truncated: true }) }],
+    }));
+    expect(JSON.stringify(messages)).not.toContain("inputSchema");
     expect(messages.flatMap(({ parts }) => parts)).toContainEqual(expect.objectContaining({
       type: "tool_call", provider: "calendar", name: "forecast", input: { query: "Boston" },
     }));
@@ -91,6 +100,8 @@ test("searches and calls a deferred tool in the same turn through the real ToolR
 
     call.finish({ reason: "stop", text: "Done." });
     await turn.done;
+    const history = await (await reopen()).getSessionMessages(surface, session.id, ownerProof);
+    expect(history.slice(0, messages.length)).toEqual(messages);
   }, { [model.provider]: controlled.provider }, {
     approveTools: true,
     tools: {
@@ -102,6 +113,34 @@ test("searches and calls a deferred tool in the same turn through the real ToolR
     afterEvent(end) {
       if (end.envelope.event === "AgentInteraction" || end.envelope.event === "ToolRun") events.push(end);
     },
+  });
+});
+
+test("a cancelled search keeps its start position ahead of an overlapping tool", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Check the weather." }]);
+    const { options, finish } = await controlled.waitForCall(0);
+    const controller = new AbortController();
+    const search = options.tools!.call("search", "tool_search", { query: "weather" }, controller.signal);
+    const native = { callId: "read", name: "read", mediation: "native" } as const;
+    options.onEvent!({ ...native, type: "tool_call_start", input: {} });
+    controller.abort();
+    expect(await search).toMatchObject({ cancelled: true });
+    options.onEvent!({ ...native, type: "tool_call_end", result: output });
+    finish({ reason: "stop", text: "Done." });
+    await turn.done;
+
+    const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+    expect(messages.flatMap(m => m.parts).filter(p => "callId" in p)).toMatchObject([
+      { type: "tool_call", callId: "search" },
+      { type: "tool_call", callId: "read" },
+      { type: "tool_result", callId: "search", cancelled: true },
+      { type: "tool_result", callId: "read" },
+    ]);
+  }, { [model.provider]: controlled.provider }, {
+    tools: { calendar: providerWithTools("calendar", [spec("calendar", "forecast", { deferred: true })], async () => output) },
   });
 });
 
