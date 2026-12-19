@@ -176,6 +176,13 @@
         "default": { "enabled": true, "defaultLimit": 8, "maxLimit": 20, "maxResultTokens": 4096, "alwaysExpose": [], "alwaysDefer": [] },
         "x-windline": { "editable": true, "live": true, "group": "Tools and approvals", "control": "json" }
       },
+      "defaultApprovalMode": {
+        "title": "Default approval mode",
+        "description": "Applies to new sessions for all users. Bypass approves all permitted tool requests.",
+        "enum": ["manual", "auto", "bypass", "restricted"],
+        "default": "manual",
+        "x-windline": { "editable": true, "live": true, "group": "Tools and approvals", "control": "select" }
+      },
       "autoApproveTools": {
         "title": "Automatic approval rules",
         "description": "Exact operations Auto mode may approve. All other approvals remain interactive.",

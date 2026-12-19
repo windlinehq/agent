@@ -1,5 +1,6 @@
 import {
   inferencePermissions,
+  type ApprovalMode,
   type ConfigDetails,
   type ConfigOption,
   type ConfigRecord,
@@ -9,7 +10,7 @@ import {
   type PluginContext,
   type ToolSpec,
 } from "@windline/sdk";
-import type { ApprovalTarget } from "./approvals.js";
+import { isApprovalMode, type ApprovalTarget } from "./approvals.js";
 
 export const REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
@@ -48,6 +49,7 @@ export type AgentConfigValues = {
   hiddenModels: string[];
   hiddenTools: string[];
   exposedTools?: string[];
+  defaultApprovalMode: ApprovalMode;
   autoApproveTools: ApprovalTarget[];
   allowUnmediatedNativeTools: boolean;
   queueMode: "queue" | "interrupt";
@@ -217,6 +219,8 @@ function parseQueueMode(value: unknown): "queue" | "interrupt" {
 }
 
 export function readAgentConfig(values: ConfigRecord): AgentConfigValues {
+  const { defaultApprovalMode = "manual" } = values;
+  if (!isApprovalMode(defaultApprovalMode)) throw new Error("Invalid Agent default approval mode.");
   const timeout = values.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT_MS;
   const threshold = values.compactionThreshold ?? DEFAULT_COMPACTION_THRESHOLD;
   const utilityModelEnabled = values.utilityModelEnabled ?? false;
@@ -242,6 +246,7 @@ export function readAgentConfig(values: ConfigRecord): AgentConfigValues {
     hiddenModels: parseStringList(values.hiddenModels, "hidden model list"),
     hiddenTools: parseStringList(values.hiddenTools, "hidden tool list"),
     ...(values.exposedTools === undefined ? {} : { exposedTools: parseStringList(values.exposedTools, "exposed tool list") }),
+    defaultApprovalMode,
     autoApproveTools: parseApprovalTargets(values.autoApproveTools),
     allowUnmediatedNativeTools: values.allowUnmediatedNativeTools === true,
     queueMode: parseQueueMode(values.queueMode),

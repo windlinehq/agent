@@ -27,7 +27,8 @@ Usage
   windline plugin agent project list [--json]
   windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--approval-mode MODE] [--json]
   windline plugin agent session approvals SESSION_ID MODE [--json]
-    MODE is manual (default), auto, bypass or restricted. Bypass accepts all permitted tool prompts.
+    MODE is manual, auto, bypass or restricted. Bypass accepts all permitted tool prompts.
+    New sessions use windline-agent.defaultApprovalMode (manual if unset) unless --approval-mode is given.
   windline plugin agent session list [--project ID] [--json]
   windline plugin agent session send <SESSION_ID> <MESSAGE> [--json]
   windline plugin agent session resume <SESSION_ID> [--json]
@@ -281,8 +282,8 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
     if (group === "session" && subcommand === "create") {
       const parsed = parseOptions(args.slice(2), new Set(["--project", "--title", "--provider", "--model", "--approval-mode", "--json"]));
       expectPositionals(parsed, 0, "session create [options]");
-      const approvalMode = flag(parsed, "--approval-mode") ?? "manual";
-      if (!isApprovalMode(approvalMode)) throw new UsageError("Expected manual, auto, bypass or restricted.");
+      const approvalMode = flag(parsed, "--approval-mode");
+      if (approvalMode !== undefined && !isApprovalMode(approvalMode)) throw new UsageError("Expected manual, auto, bypass or restricted.");
       const requestedModel = modelRef(parsed);
       const projects = await call<Project[]>("listProjects", auth);
       let project: Project | undefined;
@@ -304,7 +305,7 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
         } satisfies CreateProjectInput);
       }
       const input: CreateSessionInput = {
-        approvalMode,
+        ...(approvalMode === undefined ? {} : { approvalMode }),
         projectId: project.id,
         ...(flag(parsed, "--title") ? { title: flag(parsed, "--title")! } : {}),
         ...(requestedModel ? { model: requestedModel } : {}),

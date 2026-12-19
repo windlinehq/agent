@@ -106,7 +106,8 @@ test("active turns keep their committed config snapshot and later turns use new 
   });
 });
 
-test("config validation rejects invalid delivery, discovery and duplicate custom models", () => {
+test("config validation rejects invalid approval modes, delivery, discovery and duplicate custom models", () => {
+  expect(() => validateAgentConfig({ defaultApprovalMode: "always" })).toThrow("default approval mode");
   expect(() => validateAgentConfig({ queueMode: "steer" } as unknown as ConfigRecord)).toThrow("queue mode");
   expect(() => validateAgentConfig({ discovery: { alwaysExpose: ["provider/bad*name"] } })).toThrow("discovery patterns");
   expect(() => validateAgentConfig({ modelCatalog: { custom: [catalogModel, catalogModel] } })).toThrow("Duplicate Agent custom model");

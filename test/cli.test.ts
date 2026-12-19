@@ -311,6 +311,8 @@ test("session create makes a default project and model from the current director
   const env = await createCliHome({ projectWrite: true });
   const cli = { fakeLog: env.fakeLog, root: env.root, cwd: env.root };
   try {
+    const configured = await runCli(env.home, ["config", "set", "windline-agent", "defaultApprovalMode", '"auto"'], cli);
+    expect(configured.code).toBe(0);
     const created = await runCli(env.home, [
       "plugin", "agent", "session", "create", "--provider", providerName, "--model", modelName, "--approval-mode", "restricted", "--json",
     ], cli);
@@ -318,6 +320,9 @@ test("session create makes a default project and model from the current director
     const session = JSON.parse(created.stdout) as Session;
     expect(session.ownerUserId).toBe("root");
     expect(session.approvalMode).toBe("restricted");
+    const inherited = await runCli(env.home, ["plugin", "agent", "session", "create", "--json"], cli);
+    expect(inherited.code).toBe(0);
+    expect(JSON.parse(inherited.stdout).approvalMode).toBe("auto");
     const changed = await runCli(env.home, [
       "plugin", "agent", "session", "approvals", session.id, "auto", "--json",
     ], cli);

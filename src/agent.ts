@@ -49,6 +49,7 @@ import type {
   JsonSchema,
   ListModelsFilter,
   ListSessionsFilter,
+  ListSessionsResult,
   Message,
   MessageDecoratorMetadata,
   MessagePart,
@@ -756,7 +757,9 @@ export class WindlineAgent {
     const project = this.store.getProject(input.projectId);
     if (!project) throw new Error(`Project ${JSON.stringify(input.projectId)} was not found.`);
 
-    const approvalMode = input.approvalMode === undefined ? "manual" : input.approvalMode;
+    const approvalMode = input.approvalMode === undefined
+      ? runApprovalMode(this.runtimeConfig.current().defaultApprovalMode, !!input.delegation)
+      : input.approvalMode;
     if (!isApprovalMode(approvalMode)) throw new TypeError("Invalid approval mode.");
     if (!input.delegation && (approvalMode === "bypass" || approvalMode === "auto")) {
       throw new PermissionDeniedError("Only the owner can enable automatic approvals.");
@@ -831,7 +834,7 @@ export class WindlineAgent {
     return created;
   }
 
-  private listSessions(call: CallInfo, filter: ListSessionsFilter): Promise<{ sessions: Session[]; nextCursor?: string }> {
+  private listSessions(call: CallInfo, filter: ListSessionsFilter): Promise<ListSessionsResult> {
     const userId = this.verify(filter?.delegation);
     const limit = filter.limit ?? defaultPageSize;
     if (!Number.isInteger(limit) || limit < 1 || limit > maxPageSize) {
@@ -864,6 +867,7 @@ export class WindlineAgent {
     const last = page.at(-1);
     return Promise.resolve({
       sessions: page,
+      defaultApprovalMode: this.runtimeConfig.current().defaultApprovalMode,
       ...(hasNext && last ? { nextCursor: formatCursor({ createdAt: last.createdAt, id: last.id }) } : {}),
     });
   }

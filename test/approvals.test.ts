@@ -24,6 +24,51 @@ test("queued work never gains new automatic permissions", () => {
   expect(queuedApprovalMode("bypass", "restricted")).toBe("restricted");
 });
 
+test("the live approval default applies only when creating a session without an override", async () => {
+  await withAgent(async ({ scope, updateConfig, reopen }) => {
+    expect((await scope.listSessions(surface, ownerProof)).defaultApprovalMode).toBe("auto");
+    const { session, project } = await createSession(scope);
+    expect(session.approvalMode).toBe("auto");
+    const input = { projectId: project.id, ...ownerProof };
+    const manual = await scope.createSession(surface, { ...input, approvalMode: "manual" });
+    expect(manual.approvalMode).toBe("manual");
+
+    await updateConfig({ defaultApprovalMode: "restricted" });
+    expect((await scope.listSessions(surface, ownerProof)).defaultApprovalMode).toBe("restricted");
+    expect((await scope.createSession(surface, input)).approvalMode).toBe("restricted");
+    expect((await scope.forkSession(surface, session.id, ownerProof)).approvalMode).toBe("manual");
+    const next = await reopen();
+    expect((await next.getSession(surface, session.id, ownerProof))?.approvalMode).toBe("auto");
+    expect((await next.getSession(surface, manual.id, ownerProof))?.approvalMode).toBe("manual");
+    await updateConfig({});
+    expect((await next.createSession(surface, input)).approvalMode).toBe("manual");
+  }, {}, { config: { defaultApprovalMode: "auto" } });
+});
+
+test("undelegated subagents cannot inherit or request automatic approvals", async () => {
+  const controlled = controlledInference();
+  const provider = { caller: "plugin:subagent" };
+  await withAgent(async ({ scope, updateConfig }) => {
+    const { session, project } = await createSession(scope);
+    expect(session.approvalMode).toBe("bypass");
+    const turn = await send(scope, session.id, input);
+    const parent = await controlled.waitForCall(0);
+    const child = { projectId: project.id, parentRunId: turn.runId };
+    for (const approvalMode of ["bypass", "auto"] as const) {
+      await updateConfig({ defaultApprovalMode: approvalMode });
+      expect((await scope.createSession(provider, child)).approvalMode).toBe("manual");
+      await expect(scope.createSession(provider, { ...child, approvalMode })).rejects.toThrow("owner");
+    }
+    await updateConfig({ defaultApprovalMode: "restricted" });
+    expect((await scope.createSession(provider, child)).approvalMode).toBe("restricted");
+    parent.finish({ reason: "stop", text: "done" });
+    await turn.done;
+  }, { [model.provider]: controlled.provider }, {
+    config: { defaultApprovalMode: "bypass" },
+    principalGrants: { [provider.caller]: ["agent.subagents.spawn"] },
+  });
+});
+
 test("approval mode belongs to the owner, persists separately from metadata and resets on forks", async () => {
   const controlled = controlledInference();
   await withAgent(async ({ scope, reopen }) => {

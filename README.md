@@ -105,7 +105,15 @@ The completion message stays untrusted and retains any trigger restrictions. If 
 
 ## Tool approvals
 
-Choose a mode in the composer, set `--approval-mode` on session creation, or run `windline plugin agent session approvals SESSION_ID auto`. Only the owner can change a session's mode, and only while it is idle. Existing sessions and forks start in Manual. The mode persists across restarts.
+New sessions start in Manual by default. Change **Default approval mode** under **Settings → Windline Agent → Tools and approvals**, or set `defaultApprovalMode` in `$WINDLINE_HOME/config.toml`. For example, this command sets Auto for new sessions across all users.
+
+```sh
+windline config set windline-agent defaultApprovalMode '"auto"'
+```
+
+The change takes effect without a restart. Existing sessions keep their saved mode, and forks always start in Manual.
+
+Choose a mode in the composer, pass `--approval-mode` to `session create`, or supply `approvalMode` to `createSession` to override the default for one session. Clients can read `defaultApprovalMode` from `listSessions` before creating a session. Only the owner can change a saved mode, and only while the session is idle. For example, run `windline plugin agent session approvals SESSION_ID auto`.
 
 | Mode | How Agent handles tool approvals |
 | --- | --- |
@@ -122,6 +130,7 @@ Configure Auto under `[windline-agent]`. Matches are case-sensitive and apply to
 
 ```toml
 [windline-agent]
+defaultApprovalMode = "auto"
 autoApproveTools = [
   { source = "windline", provider = "catalog", tool = "lookup" },
   { source = "native", provider = "windline-claudecode", tool = "Read" },
@@ -176,7 +185,7 @@ Use `updateSession` with `parentSessionId` to nest an idle session, or pass `nul
 
 Agent uses Core's `config.toml` as its configuration store. Clients that show Agent's editable configuration need `config.plugins.windline-agent.read`; clients that save it also need `config.plugins.windline-agent.write`. Only fields marked editable in the plugin schema are returned to clients. Model and tool choices come from live `describe` results and are filtered by the user's and Agent's permissions. A save commits a complete top-level field. Fields marked live apply after the commit; active turns keep the config snapshot from when they started.
 
-The editable fields cover the default model, utility and summarizer models, title generation, model catalog, hidden models and tools, queue delivery, interaction timeout, compaction threshold and tool discovery. Session and project model selections continue to take precedence over the Agent default. The defaults in the schema are display hints; Agent supplies its own fallback values when a field is absent.
+The editable fields cover the default model and approval mode, utility and summarizer models, title generation, model catalog, hidden models and tools, queue delivery, interaction timeout, compaction threshold and tool discovery. Session and project model selections continue to take precedence over the Agent default. The defaults in the schema are display hints. Agent supplies its own fallback values when a field is absent.
 
 To name new chats automatically, configure a utility model and enable title generation:
 
