@@ -12,6 +12,7 @@
     "core:PluginKIA",
     "core:PluginMIA",
     "core:PluginUnloaded",
+    "settings@1:Changed",
     "tools@1:ToolsChanged",
     "tools@1:ToolJobFinished",
     "context@1:TransformRulesChanged",

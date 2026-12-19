@@ -521,3 +521,29 @@ test("restricts Auto approvals and tool exposure without widening startup permis
     afterEvent({ envelope }) { if (envelope.event === "AgentInteraction") prompts++; },
   });
 });
+
+test("an old discovery response cannot repopulate the model cache after a provider change", async () => {
+  const started = Promise.withResolvers<void>();
+  const previous = Promise.withResolvers<ModelInfo[]>();
+  let calls = 0;
+  const provider = {
+    ...settingsInference([]),
+    async listModels() {
+      calls++;
+      if (calls !== 1) return [alternateModel];
+      started.resolve();
+      return previous.promise;
+    },
+  };
+  await withAgent(async ({ agent, scope }) => {
+    const initial = scope.listModels(surface, ownerProof);
+    await started.promise;
+    agent.invalidateProviderModels(model.provider);
+    const ids = async () => (await scope.listModels(surface, ownerProof)).map(m => m.id);
+    expect(await ids()).toEqual([alternateModel.id]);
+    previous.resolve([initialModel]);
+    await initial;
+    expect(await ids()).toEqual([alternateModel.id]);
+    expect(calls).toBe(2);
+  }, { [model.provider]: provider }, { userGrants: { "owner-user": userSettingsGrants() }, principalGrants });
+});

@@ -271,6 +271,11 @@ export default {
         if (!end.cancelled && !end.runError) agent?.handleToolJobFinished(end.envelope.emitter, end.envelope.data);
       },
     },
+    "settings@1:Changed": {
+      end(end: EventEnd) {
+        agent?.invalidateProviderModels(end.envelope.emitter.replace(/^plugin:/, ""));
+      },
+    },
     "tools@1:ToolsChanged": {
       end() { agent?.invalidateToolIndex(); },
     },

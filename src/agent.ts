@@ -1937,6 +1937,11 @@ export class WindlineAgent {
     }));
   }
 
+  invalidateProviderModels(provider: string): void {
+    this.providerModelsCache.delete(provider);
+    this.providerModelsInFlight.delete(provider);
+  }
+
   private listModelsForProvider(provider: string): Promise<ModelInfo[]> {
     const now = Date.now();
     const cached = this.providerModelsCache.get(provider);
@@ -1945,12 +1950,16 @@ export class WindlineAgent {
     }
     const inflight = this.providerModelsInFlight.get(provider);
     if (inflight) return inflight;
-    const job = (async (): Promise<ModelInfo[]> => {
+    let job!: Promise<ModelInfo[]>;
+    job = (async (): Promise<ModelInfo[]> => {
       if (!await this.providerAvailable("inference@1", provider)) return [];
       try {
         const models = await this.context.scopes.call("inference@1", provider, "listModels") as ModelInfo[];
         const tagged = models.map((model) => ({ ...model, provider }));
-        this.providerModelsCache.set(provider, { models: tagged, expiresAt: Date.now() + modelsCacheTtlMs });
+        // A settings change may have retired this request while discovery was running.
+        if (this.providerModelsInFlight.get(provider) === job) {
+          this.providerModelsCache.set(provider, { models: tagged, expiresAt: Date.now() + modelsCacheTtlMs });
+        }
         return tagged;
       } catch {
         this.warn(`Model discovery failed for ${provider}. Omitting its models.`);
@@ -2968,7 +2977,7 @@ export class WindlineAgent {
       : eventName === "core:PluginUnloaded"
         ? "TOOL_PROVIDER_UNLOADED"
         : "TOOL_PROVIDER_KIA";
-    this.providerModelsCache.delete(event.plugin);
+    this.invalidateProviderModels(event.plugin);
     if (affectsTools) this.invalidateToolIndex();
     if (affectsInference || affectsContext || affectsTools) void this.runtimeSettings.changed().catch(() => this.warn("Settings change notification failed."));
     if (eventName === "core:PluginUnloaded") this.quarantinedProviders.delete(event.plugin);
