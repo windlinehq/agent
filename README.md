@@ -139,6 +139,8 @@ The plugin also provides `settings@1`. A client can open `windline-agent` settin
 
 The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout, the automatic compaction threshold and tool discovery. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
 
+Under **Model catalog**, add custom model IDs for an installed inference provider or hide models from pickers. Custom entries supply missing models. Provider results and startup catalog overrides take precedence. Hiding preserves model information for existing sessions and does not revoke access. In **Compaction**, choose a summarizer provider and model, or leave the selection unset to use the session model. Explicit manual compaction requests can override this choice.
+
 With a Context provider installed, change the automatic compaction threshold there. Agent displays its own threshold as a disabled fallback. Providers that manage their own compaction, including Codex and Devin, choose when to compact independently.
 
 Saved settings persist across Agent and Core restarts in `data/windline-agent/settings.json`; the directory is mode `0700` and the file is mode `0600`. The values in `[windline-agent]` in `config.toml` seed the settings and remain the fallback when an override is cleared. The settings provider does not rewrite `config.toml`. Saving the default model applies it to later turns without a session or project model; live controls apply immediately to later operations and persist across restarts.

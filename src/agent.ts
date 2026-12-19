@@ -317,23 +317,6 @@ function pathIsWithin(root: string, candidate: string): boolean {
   return relativePath === "" || (relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath));
 }
 
-function resolveConfiguredModel(value: unknown): ModelRef | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (!isRecord(value)) throw new TypeError("defaultModel config must be an object.");
-  const { provider, model, effort, fast } = value;
-  validateModel({ provider: provider as string, model: model as string });
-  if (effort !== undefined && !["low", "medium", "high", "xhigh", "max"].includes(effort as string)) {
-    throw new TypeError("defaultModel.effort is invalid.");
-  }
-  if (fast !== undefined && typeof fast !== "boolean") throw new TypeError("defaultModel.fast must be a boolean.");
-  return {
-    provider: provider as string,
-    model: model as string,
-    ...(effort === undefined ? {} : { effort: effort as ModelRef["effort"] }),
-    ...(fast === undefined ? {} : { fast }),
-  };
-}
-
 // Provider-supplied codes are not necessarily valid SDK values. Never log arbitrary errors.
 const failureCodes = new Set<string>([
   ...Object.values(INFERENCE_ERROR_CODES), ...Object.values(TOOL_ERROR_CODES),
@@ -556,7 +539,7 @@ export class WindlineAgent {
   }
 
   private configuredSummarizerModel(): ModelRef | undefined {
-    return resolveConfiguredModel(this.context.config.summarizerModel);
+    return this.runtimeSettings.current().summarizerModel;
   }
 
   private async canonicalWorkspacePath(path: string): Promise<string> {
@@ -2006,6 +1989,13 @@ export class WindlineAgent {
       if (providerFilter && model.provider !== providerFilter) continue;
       byKey.set(`${model.provider}/${model.id}`, model);
     }
+    const installed = new Set(this.context.scopes.providers("inference@1"));
+    for (const model of this.runtimeSettings.customModels()) {
+      if (!installed.has(model.provider)) continue;
+      if (providerFilter && model.provider !== providerFilter) continue;
+      const key = `${model.provider}/${model.id}`;
+      if (!byKey.has(key)) byKey.set(key, { ...model });
+    }
     for (const model of configured.custom) {
       if (providerFilter && model.provider !== providerFilter) continue;
       byKey.set(`${model.provider}/${model.id}`, model);
@@ -2024,6 +2014,11 @@ export class WindlineAgent {
         ...(override.contextWindow === undefined ? {} : { contextWindow: override.contextWindow }),
         ...(override.efforts === undefined ? {} : { efforts: [...override.efforts] }),
       });
+    }
+    for (const [key, model] of byKey) {
+      if (this.runtimeSettings.isModelHidden(model.provider, model.id)) {
+        byKey.set(key, { ...model, metadata: { ...model.metadata, hidden: true } });
+      }
     }
     return [...byKey.values()].sort((left, right) => {
       const leftKey = `${left.provider}/${left.id}`;

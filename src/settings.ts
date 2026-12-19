@@ -5,6 +5,7 @@ import {
 import { constants as fsConstants } from "node:fs";
 import { chmod, mkdir, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { customModelInput, modelKey, REASONING_EFFORTS, validCustomModels } from "./model-settings.js";
 import type {
   ModelInfo,
   ModelRef,
@@ -34,7 +35,7 @@ const MAX_DISCOVERY_PATTERNS = 20;
 const MAX_DISCOVERY_PATTERN_LENGTH = 128;
 const MAX_DISCOVERY_PATTERN_TEXT_LENGTH = MAX_DISCOVERY_PATTERNS * (MAX_DISCOVERY_PATTERN_LENGTH + 1);
 const DISCOVERY_PATTERN = /^[^/\s*]+(?:\/(?:[^/\s*]+|\*))?$/;
-const REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+const MAX_SETTINGS_BYTES = 512 * 1024;
 
 export type DiscoverySettings = {
   enabled: boolean;
@@ -47,13 +48,17 @@ export type DiscoverySettings = {
 
 export type AgentSettingValues = {
   defaultModel?: ModelRef;
+  summarizerModel?: ModelRef;
   queueMode: "queue" | "interrupt";
   interactionTimeoutMs: number;
   compactionThreshold: number;
   discovery: DiscoverySettings;
 };
 
-type RuntimeOverrides = Partial<AgentSettingValues>;
+type RuntimeOverrides = Partial<AgentSettingValues> & {
+  customModels?: ModelInfo[];
+  hiddenModels?: string[];
+};
 type ModelCatalogConfig = {
   overrides?: Array<{ provider: string; id: string; show?: boolean; efforts?: ModelInfo["efforts"] }>;
   custom?: ModelInfo[];
@@ -156,8 +161,9 @@ function modelCatalog(context: PluginContext): ModelCatalogConfig {
   };
 }
 
-function modelKey(provider: string, model: string): string {
-  return `${provider}/${model}`;
+function stringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === "string" && item.length > 0)
+    && new Set(value).size === value.length;
 }
 
 export class AgentSettings {
@@ -177,6 +183,7 @@ export class AgentSettings {
     const configuredThreshold = context.config.compactionThreshold;
     const configuredDiscovery = configuredDiscoverySettings(context.config.discovery);
     this.startup = {
+      summarizerModel: parseModelRef(context.config.summarizerModel),
       ...(configuredModel ? { defaultModel: configuredModel } : {}),
       queueMode: context.config.queueMode === "interrupt" ? "interrupt" : "queue",
       interactionTimeoutMs: typeof configuredTimeout === "number" && Number.isSafeInteger(configuredTimeout)
@@ -205,6 +212,7 @@ export class AgentSettings {
 
   current(): AgentSettingValues {
     return {
+      summarizerModel: this.overrides.summarizerModel ?? this.startup.summarizerModel,
       defaultModel: this.overrides.defaultModel ?? this.startup.defaultModel,
       queueMode: this.overrides.queueMode ?? this.startup.queueMode,
       interactionTimeoutMs: this.overrides.interactionTimeoutMs ?? this.startup.interactionTimeoutMs,
@@ -265,7 +273,16 @@ export class AgentSettings {
     }));
   }
 
-  private async modelCatalogItems(): Promise<{ models: ModelInfo[]; providers: ProviderModels[] }> {
+  customModels(draft: SettingsPatch = {}): ModelInfo[] {
+    if (!Object.hasOwn(draft, "customModels")) return this.overrides.customModels ?? [];
+    return validCustomModels(draft.customModels) ? draft.customModels : [];
+  }
+
+  isModelHidden(provider: string, model: string): boolean {
+    return this.overrides.hiddenModels?.includes(modelKey(provider, model)) ?? false;
+  }
+
+  private async modelCatalogItems(draft: SettingsPatch): Promise<{ models: ModelInfo[]; providers: ProviderModels[] }> {
     const providers = await this.listModels();
     const knownProviders = new Set(this.context.scopes.providers("inference@1"));
     const byKey = new Map<string, ModelInfo>();
@@ -275,6 +292,10 @@ export class AgentSettings {
       }
     }
     const catalog = modelCatalog(this.context);
+    for (const model of this.customModels(draft)) {
+      const key = modelKey(model.provider, model.id);
+      if (!byKey.has(key) && knownProviders.has(model.provider) && this.canRunModel(model.provider)) byKey.set(key, model);
+    }
     for (const model of catalog.custom ?? []) {
       if (knownProviders.has(model.provider) && this.canRunModel(model.provider)) {
         byKey.set(modelKey(model.provider, model.id), model);
@@ -295,31 +316,15 @@ export class AgentSettings {
     };
   }
 
-  private configuredModelForOptions(draft: SettingsPatch): ModelRef | undefined {
-    if (Object.hasOwn(draft, "defaultModel")) {
-      if (draft.defaultModel === undefined) return this.startup.defaultModel;
-      const value = draft.defaultModel;
-      if (isRecord(value) && typeof value.provider === "string") {
-        return {
-          provider: value.provider,
-          model: typeof value.model === "string" ? value.model : "",
-          ...(REASONING_EFFORTS.includes(value.effort as typeof REASONING_EFFORTS[number]) ? { effort: value.effort as ModelRef["effort"] } : {}),
-          ...(typeof value.fast === "boolean" ? { fast: value.fast } : {}),
-        };
-      }
-      return this.startup.defaultModel;
-    }
-    return this.overrides.defaultModel ?? this.startup.defaultModel;
-  }
-
-  private async items(draft: SettingsPatch): Promise<SettingsItem[]> {
-    const { models: catalog, providers } = await this.modelCatalogItems();
-    const selected = this.configuredModelForOptions(draft);
+  private modelInput(
+    id: "defaultModel" | "summarizerModel", draft: SettingsPatch, catalog: ModelInfo[], providers: ProviderModels[], modelAccess: boolean,
+  ): SettingsItem {
+    const override = Object.hasOwn(draft, id) ? draft[id] : this.overrides[id];
+    const selected = (override ?? this.startup[id]) as Partial<ModelRef> | undefined;
     // Retain a configured model even if its provider later hides it from pickers.
     const models = catalog.filter(({ provider, id, metadata }) =>
       (selected?.provider === provider && selected.model === id) ||
       (metadata?.hidden !== true && (metadata?.visibility === undefined || metadata.visibility === "list")));
-    const modelAccess = await this.canReadModels();
     const modelProviders = [...new Set(models.map(({ provider }) => provider))];
     if (selected?.provider && !modelProviders.includes(selected.provider)) modelProviders.push(selected.provider);
     modelProviders.sort();
@@ -345,13 +350,13 @@ export class AgentSettings {
         disabledReason: "The configured model is not currently available to the Agent plugin.",
       });
     }
-    const defaultModel = this.startup.defaultModel as unknown as SettingValue | undefined;
-    const modelValue = this.overrides.defaultModel as unknown as SettingValue | undefined;
-    const modelInput: SettingsItem = {
-      kind: "input",
-      id: "defaultModel",
-      label: "Default model",
-      description: "Used for new turns when a session or project has no model override.",
+    const defaultModel = this.startup[id] as unknown as SettingValue | undefined;
+    const modelValue = this.overrides[id] as unknown as SettingValue | undefined;
+    return {
+      kind: "input", id,
+      label: id === "defaultModel" ? "Default model" : "Summarizer model",
+      description: id === "defaultModel" ? "Used for new turns when a session or project has no model override."
+        : "Use this model to summarize older messages. When unset, Agent uses the session model.",
       mode: "configured",
       type: "object",
       ...(!modelAccess ? {
@@ -369,6 +374,19 @@ export class AgentSettings {
       ...(modelValue === undefined ? {} : { value: modelValue }),
       ...(defaultModel === undefined ? {} : { default: defaultModel }),
     };
+  }
+
+  private async items(draft: SettingsPatch): Promise<SettingsItem[]> {
+    const { models: catalog, providers } = await this.modelCatalogItems(draft);
+    const modelAccess = await this.canReadModels();
+    const hidden = Object.hasOwn(draft, "hiddenModels") ? draft.hiddenModels : this.overrides.hiddenModels;
+    const hiddenKeys = new Set(Array.isArray(hidden) ? hidden : []);
+    const visible = catalog.map(model => hiddenKeys.has(modelKey(model.provider, model.id))
+      ? { ...model, metadata: { ...model.metadata, hidden: true } } : model);
+    const choices = catalog.filter(({ metadata }) => metadata?.hidden !== true &&
+      (metadata?.visibility === undefined || metadata.visibility === "list")).map(({ provider, id }) => modelKey(provider, id));
+    const runnable = providers.map(p => p.provider).filter(provider => this.canRunModel(provider));
+    const customProviders = [...new Set([...runnable, ...this.customModels().map(model => model.provider)])];
     const queueMode = this.overrides.queueMode;
     const interactionTimeoutMs = this.overrides.interactionTimeoutMs;
     const compactionThreshold = this.overrides.compactionThreshold;
@@ -379,7 +397,7 @@ export class AgentSettings {
     return [
       {
         kind: "group", id: "requests", label: "Requests", items: [
-          modelInput,
+          this.modelInput("defaultModel", draft, visible, providers, modelAccess),
           {
             kind: "input", id: "queueMode", label: "Queued messages", type: "select", mode: "live",
             description: "Choose whether a new message waits for the current turn or interrupts it.",
@@ -401,7 +419,20 @@ export class AgentSettings {
         ],
       },
       {
+        kind: "group", id: "catalog", label: "Model catalog", items: [
+          {
+            kind: "input", id: "hiddenModels", label: "Hide from model pickers", mode: "configured",
+            description: "Existing sessions can still use hidden models.", type: "multiselect",
+            options: [...new Set([...choices, ...(this.overrides.hiddenModels ?? [])])].sort().map(value => ({ value, label: value })),
+            default: [], ...(this.overrides.hiddenModels ? { value: this.overrides.hiddenModels } : {}),
+            ...(!modelAccess ? { disabled: true, disabledReason: "Agent cannot list models." } : {}),
+          },
+          customModelInput(modelAccess ? customProviders : [], this.overrides.customModels),
+        ],
+      },
+      {
         kind: "group", id: "compaction", label: "Compaction", items: [
+          this.modelInput("summarizerModel", draft, visible, providers, modelAccess),
           {
             kind: "input", id: "compactionThreshold", label: "Context window threshold", type: "number", mode: "live",
             description: "Fallback fraction of the model window for automatic compaction. Providers that compact their own history ignore this setting.",
@@ -446,21 +477,25 @@ export class AgentSettings {
 
   private async validate(patch: SettingsPatch): Promise<SettingsIssue[]> {
     const issues: SettingsIssue[] = [];
-    if (Object.hasOwn(patch, "defaultModel") && patch.defaultModel !== undefined) {
-      const selected = parseModelRef(patch.defaultModel);
+    if (patch.customModels !== undefined && !validCustomModels(patch.customModels)) {
+      issues.push({ inputId: "customModels", message: "Enter a provider, unique model ID and display name for each model." });
+    }
+    for (const inputId of ["defaultModel", "summarizerModel"] as const) {
+      if (patch[inputId] === undefined) continue;
+      const selected = parseModelRef(patch[inputId]);
       if (!selected) {
-        issues.push({ inputId: "defaultModel", message: "Choose a provider and model." });
+        issues.push({ inputId, message: "Choose a provider and model." });
       } else {
-        const { models } = await this.modelCatalogItems();
+        const { models } = await this.modelCatalogItems(patch);
         const model = models.find(({ provider, id }) => provider === selected.provider && id === selected.model);
         if (!model || !this.canRunModel(selected.provider)) {
-          issues.push({ inputId: "defaultModel", message: "Choose a model available to the Agent plugin." });
+          issues.push({ inputId, message: "Choose a model available to the Agent plugin." });
         } else {
           if (selected.effort && model.efforts && !model.efforts.includes(selected.effort)) {
-            issues.push({ inputId: "defaultModel", path: "/effort", message: "This model does not support the selected reasoning effort." });
+            issues.push({ inputId, path: "/effort", message: "This model does not support the selected reasoning effort." });
           }
           if (selected.fast === true && model.supportsFast === false) {
-            issues.push({ inputId: "defaultModel", path: "/fast", message: "This model does not support fast mode." });
+            issues.push({ inputId, path: "/fast", message: "This model does not support fast mode." });
           }
         }
       }
@@ -474,10 +509,18 @@ export class AgentSettings {
   private async commit(patch: SettingsPatch): Promise<void> {
     const next: RuntimeOverrides = { ...this.overrides };
     for (const [key, value] of Object.entries(patch)) {
-      if (key === "defaultModel") {
+      if (key === "defaultModel" || key === "summarizerModel") {
         const model = parseModelRef(value);
-        if (model) next.defaultModel = model;
-        else delete next.defaultModel;
+        if (model) next[key] = model;
+        else delete next[key];
+      } else if (key === "customModels") {
+        if (value === undefined) delete next.customModels;
+        else if (validCustomModels(value)) next.customModels = value;
+        else throw new Error("Invalid custom models.");
+      } else if (key === "hiddenModels") {
+        if (value === undefined) delete next[key];
+        else if (stringList(value)) next[key] = value;
+        else throw new Error("Invalid model list.");
       } else if (key === "queueMode") {
         if (value === "queue" || value === "interrupt") next.queueMode = value;
         else delete next.queueMode;
@@ -510,18 +553,27 @@ export class AgentSettings {
     try {
       handle = await open(this.settingsFile, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0));
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size > 32_768) throw new Error("Invalid Agent settings file.");
+      if (!stat.isFile() || stat.size > MAX_SETTINGS_BYTES) throw new Error("Invalid Agent settings file.");
       const parsed: unknown = JSON.parse(await handle.readFile({ encoding: "utf8" }));
       if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.values)) throw new Error("Invalid Agent settings file.");
       const values = parsed.values;
-      if (Object.keys(values).some((key) => !["defaultModel", "queueMode", "interactionTimeoutMs", "compactionThreshold", "discovery"].includes(key))) {
+      if (Object.keys(values).some((key) => !["defaultModel", "summarizerModel", "customModels", "hiddenModels", "queueMode", "interactionTimeoutMs", "compactionThreshold", "discovery"].includes(key))) {
         throw new Error("Invalid Agent settings file.");
       }
       const result: RuntimeOverrides = {};
-      if (Object.hasOwn(values, "defaultModel")) {
-        const model = parseModelRef(values.defaultModel);
+      for (const key of ["defaultModel", "summarizerModel"] as const) {
+        if (!Object.hasOwn(values, key)) continue;
+        const model = parseModelRef(values[key]);
         if (!model) throw new Error("Invalid Agent settings file.");
-        result.defaultModel = model;
+        result[key] = model;
+      }
+      if (values.customModels !== undefined) {
+        if (!validCustomModels(values.customModels)) throw new Error("Invalid custom models.");
+        result.customModels = values.customModels;
+      }
+      if (values.hiddenModels !== undefined) {
+        if (!stringList(values.hiddenModels)) throw new Error("Invalid model list.");
+        result.hiddenModels = values.hiddenModels;
       }
       if (Object.hasOwn(values, "queueMode")) {
         if (values.queueMode !== "queue" && values.queueMode !== "interrupt") throw new Error("Invalid Agent settings file.");
@@ -556,7 +608,9 @@ export class AgentSettings {
     let handle;
     try {
       handle = await open(temp, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-      await handle.writeFile(JSON.stringify({ version: 1, values }), "utf8");
+      const contents = JSON.stringify({ version: 1, values });
+      if (Buffer.byteLength(contents) > MAX_SETTINGS_BYTES) throw new Error("Agent settings exceed the size limit.");
+      await handle.writeFile(contents, "utf8");
       await handle.sync();
       await handle.close();
       handle = undefined;

@@ -433,3 +433,40 @@ test("directs threshold changes to the active Context provider", async () => {
     },
   });
 });
+
+test("stages a custom summarizer and hides picker entries without losing session model information", async () => {
+  const requests: unknown[] = [];
+  const custom = { ...initialModel, id: "custom-summary", label: "Summary model", contextWindow: 20000 };
+  await withAgent(async ({ agent, scope, reopen }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    if (!opened.ok) throw new Error(opened.code);
+    let { snapshot } = opened;
+    const proof = () => ({ sessionId: snapshot.sessionId, revision: snapshot.revision, ...ownerProof });
+    const stage = async (inputId: string, value: SettingValue) => {
+      const result = await settings.change(surface, { ...proof(), inputId, value, mode: "configured", op: "set" });
+      if (!result.ok) throw new Error(result.code);
+      snapshot = result.snapshot;
+    };
+    await stage("customModels", [custom, custom]);
+    expect(snapshot.issues[0]?.inputId).toBe("customModels");
+    await stage("customModels", [custom]);
+    await stage("summarizerModel", { provider: model.provider });
+    await stage("summarizerModel", { provider: model.provider, model: custom.id });
+    await stage("hiddenModels", [`${model.provider}/${alternateModel.id}`]);
+    expect(snapshot.issues).toEqual([]);
+    expect(await scope.listModels(surface, ownerProof)).not.toContainEqual(custom);
+    expect((await settings.save(surface, proof())).ok).toBe(true);
+
+    const restarted = await reopen();
+    const catalog = await restarted.listModels(surface, ownerProof);
+    expect(catalog).toContainEqual(custom);
+    expect(catalog.find(m => m.id === alternateModel.id)?.metadata?.hidden).toBe(true);
+    const { session } = await createSession(restarted);
+    await (await send(restarted, session.id, [{ type: "text", text: "Background details. ".repeat(300) }])).done;
+    await restarted.compactSession(surface, session.id, ownerProof);
+    expect(requests.at(-1)).toMatchObject({ model: custom.id });
+  }, { [model.provider]: settingsInference(requests) }, {
+    userGrants: { "owner-user": userSettingsGrants() }, principalGrants,
+  });
+});
