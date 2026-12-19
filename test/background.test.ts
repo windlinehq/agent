@@ -107,6 +107,25 @@ test("only the provider that yielded can interrupt the originating session, once
   }, { [model.provider]: controlled.provider }, { tools, approveTools: true });
 });
 
+test("stopping a background job retires its registration without interrupting the turn", async () => {
+  const controlled = controlledInference();
+  const tools = { catalog: toolProvider("catalog", async (_call, req) => ({
+    ...(req.callId === "stop" ? { stoppedBackgroundJobId: "one" } : { backgroundJobId: req.callId }),
+    content: [{ type: "text", text: "OK" }],
+  })) };
+  await withAgent(async ({ scope, agent }) => {
+    const { session } = await createSession(scope);
+    await send(scope, session.id, [{ type: "text", text: "Start jobs" }]);
+    const call = await controlled.waitForCall(0);
+    for (const id of ["one", "two", "stop"]) {
+      await call.options.tools!.call(id, "lookup", {}, call.options.signal!);
+    }
+    expect(agent.store.db.query("SELECT job_id FROM background_tools").all()).toEqual([{ job_id: "two" }]);
+    expect(call.options.signal!.aborted).toBe(false);
+    call.finish({ reason: "stop", text: "Done." });
+  }, { [model.provider]: controlled.provider }, { tools, approveTools: true });
+});
+
 test("a background tool can wake its idle session after Agent restarts", async () => {
   const controlled = controlledInference();
   const tools = { catalog: toolProvider("catalog", async () => ({

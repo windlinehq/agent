@@ -3495,7 +3495,15 @@ export class WindlineAgent {
             active,
           );
           // Register before ToolRun end hooks, which can outlast a short background job.
-          const jobId = (toolResult as ToolResult & { backgroundJobId?: unknown }).backgroundJobId;
+          const { backgroundJobId: jobId, stoppedBackgroundJobId } = toolResult as ToolResult & {
+            backgroundJobId?: unknown; stoppedBackgroundJobId?: unknown;
+          };
+          if (!toolResult.isError && !toolResult.cancelled && typeof stoppedBackgroundJobId === "string") {
+            this.store.db.query(`
+              DELETE FROM background_tools WHERE provider = ? AND job_id = ?
+                AND EXISTS (SELECT 1 FROM messages WHERE id = background_tools.intent_id AND session_id = ?)
+            `).run(`plugin:${resolved.provider}`, stoppedBackgroundJobId, session.id);
+          }
           if (!abandoned && intentId && !toolResult.isError && typeof jobId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
             const trigger = this.activeRuns.get(session.id)?.triggerContext;
             this.store.db.query(`

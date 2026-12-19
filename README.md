@@ -72,6 +72,8 @@ A provider such as `windline-shell` can return a successful result with an extra
 
 When the job ends, the same provider emits `tools@1:ToolJobFinished` with `{jobId, status, exitCode}`. Valid statuses are `exited`, `timed_out`, `killed` and `lost`. The exit code can be null. Keep output and command text out of the event.
 
+If a tool explicitly stops a job, the provider can return `stoppedBackgroundJobId` in the successful tool result and skip the completion event. Agent clears the matching registration for that provider and session without interrupting the turn.
+
 Agent consumes the registration once and sends an internal completion message to the original session with interrupt delivery. An idle session starts a turn. A busy one stops its current turn first. Agent ignores unmatched jobs and results that were reverted, archived or deleted.
 
 The completion message stays untrusted and retains any trigger restrictions. If a job interrupts the owner's active Bypass turn, its replacement run keeps Bypass. This also covers other jobs from the same turn that finish while a replacement is queued or running. A job that wakes an idle session, arrives after a restart or interrupts an unrelated turn uses Manual unless the session is Restricted.
