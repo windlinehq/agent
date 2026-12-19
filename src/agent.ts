@@ -730,7 +730,7 @@ export class WindlineAgent {
     return session;
   }
 
-  private async createProject(input: CreateProjectInput & { icon?: unknown }): Promise<Project> {
+  private async createProject(input: CreateProjectInput): Promise<Project> {
     this.verify(input.delegation);
     validateString(input.name, "Project name");
     const workspaceDir = await this.validateWorkspaceDir(input.workspaceDir);
@@ -755,7 +755,7 @@ export class WindlineAgent {
     return Promise.resolve(this.store.getProject(projectId));
   }
 
-  private async updateProject(projectId: string, patch: UpdateProjectPatch & { icon?: unknown }, opts: AgentAuthOptions): Promise<Project> {
+  private async updateProject(projectId: string, patch: UpdateProjectPatch, opts: AgentAuthOptions): Promise<Project> {
     this.verify(opts?.delegation);
     if (patch.name !== undefined) validateString(patch.name, "Project name");
     const normalizedPatch = {
@@ -3601,8 +3601,7 @@ export class WindlineAgent {
       return this.context.scopes.call("tools@1", resolved.provider, "invokeTool", request) as Promise<ToolResult>;
     }).then(async (value) => {
       if (!value || !Array.isArray(value.content)) return failedToolResult("TOOL_EXECUTION_ERROR", "Tool provider returned an invalid result.");
-      // Accept the optional SDK extension with providers built against 0.2.0 too.
-      const { attachments, ...result } = value as ToolResult & { attachments?: unknown };
+      const { attachments, ...result } = value;
       if (attachments !== undefined && !result.isError && !result.errorCode && !result.cancelled) {
         try {
           active.outputFiles = await writeToolAttachments(this.store.blobsDir, attachments, active.controller.signal);

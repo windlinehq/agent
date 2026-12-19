@@ -4,6 +4,7 @@ import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type {
   ApprovalMode,
+  IconData,
   Message,
   MessagePart,
   ModelRef,
@@ -13,10 +14,8 @@ import type {
   SessionStatus,
   TokenUsage,
   ToolResult,
+  UpdateProjectPatch,
 } from "@windline/sdk";
-import type { ProjectIcon } from "./project-icon.js";
-
-type StoredProject = Project & { icon?: ProjectIcon };
 
 type ProjectRow = {
   id: string;
@@ -346,24 +345,17 @@ export class AgentStore {
     this.db.close();
   }
 
-  getProject(id: string): StoredProject | null {
+  getProject(id: string): Project | null {
     const row = this.db.query("SELECT * FROM projects WHERE id = ?").get(id) as ProjectRow | null;
     return row ? this.projectFromRow(row) : null;
   }
 
-  listProjects(): StoredProject[] {
+  listProjects(): Project[] {
     const rows = this.db.query("SELECT * FROM projects ORDER BY created_at, id").all() as ProjectRow[];
     return rows.map((row) => this.projectFromRow(row));
   }
 
-  createProject(input: {
-    id: string;
-    name: string;
-    workspaceDir: string;
-    icon?: ProjectIcon;
-    defaultModel?: ModelRef;
-    metadata?: Record<string, unknown>;
-  }): StoredProject {
+  createProject(input: Omit<Project, "createdAt" | "updatedAt">): Project {
     const now = nowIso();
     this.db.query(`
       INSERT INTO projects (id, name, workspace_dir, icon_json, default_model_json, metadata_json, created_at, updated_at)
@@ -381,13 +373,7 @@ export class AgentStore {
     return this.getProject(input.id)!;
   }
 
-  updateProject(id: string, patch: {
-    name?: string;
-    workspaceDir?: string;
-    icon?: ProjectIcon | null;
-    defaultModel?: ModelRef;
-    metadata?: Record<string, unknown>;
-  }): StoredProject {
+  updateProject(id: string, patch: UpdateProjectPatch): Project {
     const current = this.getProject(id);
     if (!current) throw new Error(`Project ${JSON.stringify(id)} was not found.`);
     const updated = nowIso();
@@ -735,8 +721,8 @@ export class AgentStore {
     `).run(id, sessionId, projectId, content);
   }
 
-  private projectFromRow(row: ProjectRow): StoredProject {
-    const icon = parseJson<ProjectIcon>(row.icon_json);
+  private projectFromRow(row: ProjectRow): Project {
+    const icon = parseJson<IconData>(row.icon_json);
     const defaultModel = parseJson<ModelRef>(row.default_model_json);
     const metadata = parseJson<Record<string, unknown>>(row.metadata_json);
     return {

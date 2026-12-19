@@ -68,7 +68,7 @@ Search accepts up to 512 characters. Agent estimates the result budget at four U
 
 ## Background tool completion
 
-A provider such as `windline-shell` can return a successful result with an extra `backgroundJobId` string when a tool yields. Use a unique ID of 1 to 128 letters, digits, underscores or hyphens. Agent records the ID and the provider alongside the original result. This is an optional convention between plugins using SDK 0.2.0.
+A provider such as `windline-shell` can return a successful result with an extra `backgroundJobId` string when a tool yields. Use a unique ID of 1 to 128 letters, digits, underscores or hyphens. Agent records the ID and the provider alongside the original result. This is an optional convention between plugins using SDK 0.2.1.
 
 When the job ends, the same provider emits `tools@1:ToolJobFinished` with `{jobId, status, exitCode}`. Valid statuses are `exited`, `timed_out`, `killed` and `lost`. The exit code can be null. Keep output and command text out of the event.
 

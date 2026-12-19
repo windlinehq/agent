@@ -1,13 +1,9 @@
+import type { IconData } from "@windline/sdk";
+
 const maxBytes = 65_536;
 
-export interface ProjectIcon {
-  mimeType: "image/svg+xml" | "image/png" | "image/webp";
-  data: string;
-  monochrome?: boolean;
-}
-
 // Scope inputs can come from untyped plugins. Copy only the image fields.
-export function projectIcon(value: unknown): ProjectIcon {
+export function projectIcon(value: unknown): IconData {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Invalid project icon.");
   const { mimeType, data, monochrome } = value as Record<string, unknown>;
   if ((mimeType !== "image/svg+xml" && mimeType !== "image/png" && mimeType !== "image/webp") ||
