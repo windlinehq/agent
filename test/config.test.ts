@@ -85,7 +85,7 @@ test("uses configured interrupt delivery and the default interaction deadline", 
   });
 });
 
-test("confines project workspace creation and updates to canonical allowed roots", async () => {
+test("project creation and updates resolve symlinks across directories", async () => {
   const parent = await mkdtemp(join(tmpdir(), "windline-agent-roots-"));
   try {
     const allowed = join(parent, "allowed");
@@ -97,11 +97,10 @@ test("confines project workspace creation and updates to canonical allowed roots
     await withAgent(async ({ scope }) => {
       const project = await scope.createProject(surface, { name: "Allowed project", workspaceDir: allowed, ...ownerProof });
       expect(project.workspaceDir).toBe(allowed);
-      const create = async () => scope.createProject(surface, { name: "Denied project", workspaceDir: alias, ...ownerProof });
-      const update = async () => scope.updateProject(surface, project.id, { workspaceDir: alias }, ownerProof);
-      const outcomes = await Promise.allSettled([create(), update()]);
-      expect(outcomes.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
-    }, {}, { config: { allowedWorkspaceRoots: [allowed] } });
+      const second = await scope.createProject(surface, { name: "Second", workspaceDir: alias, ...ownerProof });
+      expect(second.workspaceDir).toBe(outside);
+      expect((await scope.updateProject(surface, project.id, { workspaceDir: alias }, ownerProof)).workspaceDir).toBe(outside);
+    });
   } finally {
     discardTemporaryDirectory(parent);
   }
@@ -229,7 +228,7 @@ test("a configured tool-free summarizer cannot run on a provider with unavoidabl
   }, { config: { summarizerModel: summarizer } });
 });
 
-test.each(["default", "configured"])("rechecks %s workspace confinement when a missing directory becomes a symlink", async (policy) => {
+test("detects a changed cwd when a missing directory becomes a symlink", async () => {
   const parent = await mkdtemp(join(tmpdir(), "windline-agent-dispatch-"));
   try {
     const allowed = join(parent, "allowed");
@@ -250,7 +249,7 @@ test.each(["default", "configured"])("rechecks %s workspace confinement when a m
       const result = await turn.done;
       expect(requests).toHaveLength(0);
       expect(result.outcome).toBe("failed");
-    }, { [model.provider]: provider }, { config: policy === "configured" ? { allowedWorkspaceRoots: [allowed] } : {} });
+    }, { [model.provider]: provider });
   } finally {
     discardTemporaryDirectory(parent);
   }

@@ -149,3 +149,32 @@ test("a job can finish during ToolRun end hooks without losing its wakeup", asyn
     afterEvent({ envelope }) { if (envelope.event === "ToolRun") complete?.(); },
   });
 });
+
+test("moving a session keeps search together and suppresses old job wakeups", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ agent, scope, dataDir }) => {
+    const { session, project } = await createSession(scope);
+    const destination = await scope.createProject(surface, { name: "New", workspaceDir: dataDir, ...ownerProof });
+    const turn = await send(scope, session.id, [{ type: "text", text: "migrationneedle" }]);
+    const first = await controlled.waitForCall(0);
+    await expect(scope.updateProject(surface, project.id, { workspaceDir: dataDir }, ownerProof)).rejects.toThrow("finish");
+    await first.options.tools!.call("start", "lookup", {}, first.options.signal!);
+    expect(agent.store.db.query("SELECT job_id FROM background_tools").get()).toEqual({ job_id: "pending" });
+    first.finish({ reason: "stop", text: "waiting" });
+    await turn.done;
+    await new Promise<void>(resolve => setImmediate(resolve)); // Let the queue worker leave the finished turn.
+    await scope.updateSession(surface, session.id, { projectId: destination.id }, ownerProof);
+    agent.handleToolJobFinished("plugin:catalog", { jobId: "pending", status: "exited", exitCode: 0 });
+    expect(agent.store.db.query("SELECT * FROM queue").all()).toEqual([]);
+    const search = (projectId: string) => scope.searchMessages(surface, { text: "migrationneedle", projectId, ...ownerProof });
+    expect(await search(project.id)).toEqual([]);
+    expect(await search(destination.id)).toHaveLength(1);
+    await scope.deleteProject(surface, project.id, ownerProof);
+    await expect(scope.deleteProject(surface, destination.id, otherProof)).rejects.toThrow("all sessions");
+    expect(await scope.getSession(surface, session.id, ownerProof)).toBeTruthy();
+  }, { [model.provider]: controlled.provider }, {
+    tools: { catalog: toolProvider("catalog", async () => ({
+      backgroundJobId: "pending", content: [{ type: "text", text: "Started" }],
+    })) }, approveTools: true,
+  });
+});

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import type {
   ApprovalMode,
   AgentModelSwitchEvent,
@@ -313,11 +313,6 @@ function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function pathIsWithin(root: string, candidate: string): boolean {
-  const relativePath = relative(root, candidate);
-  return relativePath === "" || (relativePath !== ".." && !relativePath.startsWith(`..${sep}`) && !isAbsolute(relativePath));
-}
-
 // Provider-supplied codes are not necessarily valid SDK values. Never log arbitrary errors.
 const failureCodes = new Set<string>([
   ...Object.values(INFERENCE_ERROR_CODES), ...Object.values(TOOL_ERROR_CODES),
@@ -562,28 +557,12 @@ export class WindlineAgent {
     }
   }
 
-  private async configuredWorkspaceRoots(): Promise<string[] | undefined> {
-    const value = this.context.config.allowedWorkspaceRoots;
-    if (value === undefined) return undefined;
-    if (!Array.isArray(value)) throw new TypeError("allowedWorkspaceRoots config must be an array.");
-    return Promise.all(value.map(async (root) => {
-      if (typeof root !== "string" || !isAbsolute(root)) {
-        throw new TypeError("allowedWorkspaceRoots entries must be absolute paths.");
-      }
-      return this.canonicalWorkspacePath(root);
-    }));
-  }
-
-  private async validateWorkspaceDir(workspaceDir: string, defaultRoot?: string): Promise<string> {
+  private async validateWorkspaceDir(workspaceDir: string, expectedPath?: string): Promise<string> {
     validateString(workspaceDir, "Workspace directory");
     if (!isAbsolute(workspaceDir)) throw new TypeError("Workspace directory must be an absolute path.");
     const canonical = await this.canonicalWorkspacePath(workspaceDir);
-    const roots = await this.configuredWorkspaceRoots();
-    const boundaries = roots ?? (defaultRoot === undefined ? undefined : [resolve(defaultRoot)]);
-    if (boundaries && !boundaries.some((root) => pathIsWithin(root, canonical))) {
-      throw new PermissionDeniedError(roots
-        ? "Workspace directory is outside the configured allowedWorkspaceRoots."
-        : "Workspace directory is outside the project workspace boundary.");
+    if (expectedPath !== undefined && canonical !== expectedPath) {
+      throw new Error("Workspace directory changed on disk. Select the project folder again.");
     }
     return canonical;
   }
@@ -774,13 +753,31 @@ export class WindlineAgent {
       ? patch
       : { ...patch, workspaceDir: await this.validateWorkspaceDir(patch.workspaceDir) };
     validateModel(patch.defaultModel);
-    return this.store.updateProject(projectId, normalizedPatch);
+    return this.store.db.transaction(() => {
+      if (normalizedPatch.workspaceDir !== undefined && normalizedPatch.workspaceDir !== this.store.getProject(projectId)?.workspaceDir) {
+        const sessions = this.store.db.query("SELECT id FROM sessions WHERE project_id = ?").all(projectId) as { id: string }[];
+        for (const { id } of sessions) {
+          if (this.sessionBusy(id)) throw new Error("Wait for all sessions to finish before changing the project folder.");
+          this.detachJobNotifications(id);
+        }
+      }
+      return this.store.updateProject(projectId, normalizedPatch);
+    })();
+  }
+
+  private sessionBusy(id: string): boolean {
+    return this.activeRuns.has(id) || this.workers.has(id) || this.manualCompactions.has(id) ||
+      this.compactingSessions.has(id) || this.sessionOperationLocks.has(id) ||
+      Boolean(this.store.db.query("SELECT 1 FROM runs WHERE session_id = ? AND status IN ('queued', 'running') LIMIT 1").get(id));
+  }
+
+  private detachJobNotifications(id: string) {
+    // Jobs remain pollable, but an old completion must never start a turn in a new directory.
+    this.store.db.query("DELETE FROM background_tools WHERE intent_id IN (SELECT id FROM messages WHERE session_id = ?)").run(id);
   }
 
   private async deleteProject(projectId: string, opts: AgentAuthOptions): Promise<void> {
     this.verify(opts?.delegation);
-    const sessions = this.store.db.query("SELECT id FROM sessions WHERE project_id = ?").all(projectId) as Array<{ id: string }>;
-    for (const session of sessions) await this.interruptSessionInternal(session.id);
     this.store.deleteProject(projectId);
   }
 
@@ -963,15 +960,16 @@ export class WindlineAgent {
     }
     const changingMode = patch.approvalMode !== undefined && patch.approvalMode !== session.approvalMode;
     if (changingParent || changingMode || (patch.projectId !== undefined && patch.projectId !== session.projectId)) {
-      const queued = this.store.db.query("SELECT 1 AS busy FROM queue WHERE session_id = ? LIMIT 1").get(sessionId);
-      if (this.activeRuns.has(sessionId) || this.workers.has(sessionId) || this.manualCompactions.has(sessionId) ||
-          this.compactingSessions.has(sessionId) || this.sessionOperationLocks.has(sessionId) || queued) {
+      if (this.sessionBusy(sessionId)) {
         if (changingParent) throw new Error("Wait for the session to finish before changing the parent.");
         if (changingMode) throw new Error("Wait for the session to finish before changing approval mode.");
         throw new Error("A busy session cannot be moved to another project.");
       }
     }
-    return Promise.resolve(this.store.updateSession(sessionId, patch));
+    return Promise.resolve(this.store.db.transaction(() => {
+      if (patch.projectId !== undefined && patch.projectId !== session.projectId) this.detachJobNotifications(sessionId);
+      return this.store.updateSession(sessionId, patch);
+    })());
   }
 
   private async deleteSession(call: CallInfo, sessionId: string, opts: AgentAuthOptions): Promise<void> {

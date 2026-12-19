@@ -144,15 +144,6 @@
       "allowUnmediatedNativeTools": {
         "type": "boolean"
       },
-      "allowedWorkspaceRoots": {
-        "type": "array",
-        "items": {
-          "type": "string",
-          "minLength": 1,
-          "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\)"
-        },
-        "uniqueItems": true
-      },
       "queueMode": {
         "enum": ["queue", "interrupt"]
       },

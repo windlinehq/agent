@@ -135,6 +135,10 @@ Agent stores the files as an assistant message in the same run as the tool resul
 
 Clients can read an attachment with `getMessageFile(sessionId, messageId, blobId, opts)`. Agent checks read access to the session and confirms the exact message contains that file, including messages copied into a fork. `updateSession` accepts `projectId` to move an idle session; the caller needs session write access and `agent.projects.write` for the destination. Moves preserve parent session and fork links and fail while the session has active or queued work or compaction.
 
+A project supplies a default host working directory. Each plugin decides how to use it. Remove the obsolete `allowedWorkspaceRoots` setting when upgrading. Agent accepts an absolute folder and resolves symlinks. It rejects changes to the folder while any project session is busy and refuses to delete projects containing sessions, including archived sessions.
+
+Moving an idle session keeps its transcript, attachments and parent links. Project search follows the session. Changing the project or its directory cancels pending automatic job wakeups. Shell jobs remain available to poll in the same session and continue in their original directories.
+
 Use `updateSession` with `parentSessionId` to nest an idle session, or pass `null` to detach it. The caller needs write access to the session and the new parent. The parent must be in the same project. Agent rejects cycles and changes during an active originating parent run. Reparenting clears the previous parent run association and preserves fork history.
 
 `getSessionState` includes the latest turn in `lastRun` and any interactions still awaiting a response in `interactions`. Pending interactions can be recovered after a client reconnects while the Agent process is running. They are in memory, so an Agent restart cancels them rather than restoring them.
@@ -166,7 +170,7 @@ windline plugin agent session send <SESSION_ID> <MESSAGE> [--json]
 windline plugin agent session resume <SESSION_ID> [--json]
 ```
 
-Bare `windline plugin agent` and `--help` print the command guide. Use both `--provider ID` and `--model ID`, or write `--model provider/model`. Project creation defaults to the current directory as its workspace and uses its folder name as the project name. Session creation uses the project for the current directory, or the first listed project; when no project exists, it creates one for the current directory. A project or session can select its model during creation. Without a configured or selected model, sending a message fails with the Agent's `model_not_configured` error instead of choosing a provider model arbitrarily.
+Bare `windline plugin agent` and `--help` print the command guide. Use both `--provider ID` and `--model ID`, or write `--model provider/model`. Project creation defaults to the current directory as its workspace and uses its folder name as the project name. Session creation uses the project for the current directory and creates one if no project matches. A project or session can select its model during creation. Without a configured or selected model, sending a message fails with the Agent's `model_not_configured` error instead of choosing a provider model arbitrarily.
 
 `session send` waits for the run to finish and prints the completed assistant text. `session resume` reads follow-up messages one per line and exits cleanly on EOF. In an interactive terminal, enter Ctrl-D when you are done. Piped input is also supported:
 

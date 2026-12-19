@@ -396,7 +396,10 @@ export class AgentStore {
   }
 
   deleteProject(id: string): void {
-    this.db.query("DELETE FROM projects WHERE id = ?").run(id);
+    const result = this.db.query(`
+      DELETE FROM projects WHERE id = ? AND NOT EXISTS (SELECT 1 FROM sessions WHERE project_id = ?)
+    `).run(id, id);
+    if (!result.changes && this.getProject(id)) throw new Error("Move or delete all sessions before deleting the project.");
   }
 
   getSession(id: string): Session | null {
@@ -678,7 +681,7 @@ export class AgentStore {
       values.push(options.sessionId);
     }
     if (options.projectId !== undefined) {
-      clauses.push("f.project_id = ?");
+      clauses.push("s.project_id = ?");
       values.push(options.projectId);
     }
     if (options.sessionIds !== undefined) {
@@ -691,6 +694,7 @@ export class AgentStore {
         snippet(messages_fts, 3, '', '', '…', 20) AS snippet
       FROM messages_fts AS f
       JOIN messages AS m ON m.id = f.message_id
+      JOIN sessions AS s ON s.id = m.session_id
       WHERE ${clauses.join(" AND ")}
       ORDER BY rank, m.created_at DESC
       LIMIT ?
