@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
+import { validateJsonSchema } from "@windline/core";
 import type { EventEnd, TriggerExecutionContext } from "@windline/sdk";
+import plugin from "../src/index";
 import { controlledInference, createSession, inference, model, otherProof, ownerProof, send, surface, toolProvider, triggers, withAgent } from "./fixture";
 
 const projectAndSessionGrants = ["agent.projects.read", "agent.projects.write", "agent.sessions.create"];
@@ -143,6 +145,11 @@ test("a provisioned subagent tool can send input to a child using its active par
     await parent.done;
   }, { [model.provider]: controlled.provider }, {
     principalGrants: { [subagent.caller]: ["agent.subagents.spawn"] },
+    beforeEvent({ event, data }) {
+      if (event === "SessionCreate") {
+        expect(validateJsonSchema(plugin.eventSchemas["agent@1:SessionCreate"], data)).toEqual({ valid: true });
+      }
+    },
   });
 });
 

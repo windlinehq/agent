@@ -49,6 +49,7 @@ const eventSchemas = {
     type: "object",
     properties: {
       projectId: { type: "string" }, title: { type: "string" }, parentSessionId: { type: "string" },
+      parentRunId: { type: "string" },
       model: modelRefSchema, metadata: { type: "object" }, ownerUserId: { type: "string" }, caller: { type: "string" },
     },
     required: ["projectId", "ownerUserId", "caller"],
