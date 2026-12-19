@@ -372,29 +372,23 @@ async function describeModels(
   for (const model of visible) {
     const key = modelKey(model.provider, model.id);
     if ((!visibleByMetadata(model) || hidden.has(key)) && !selectedModels.has(key)) continue;
-    const base = { provider: model.provider, model: model.id };
-    const label = `${key} - ${model.label}`;
-    const efforts = REASONING_EFFORTS.filter(effort => Array.isArray(model.efforts) && model.efforts.includes(effort));
-    // The whole ModelRef is one selection, including optional provider-specific controls.
-    for (const effort of [undefined, ...efforts]) {
-      const value = effort ? { ...base, effort } : base;
-      const title = effort ? `${label} · ${effort}` : label;
-      modelRefs.push({ value, label: title });
-      if (model.supportsFast === true) modelRefs.push({ value: { ...value, fast: true }, label: `${title} · Fast` });
-    }
+    modelRefs.push({
+      value: { provider: model.provider, model: model.id },
+      label: model.label,
+      efforts: REASONING_EFFORTS.filter(effort => Array.isArray(model.efforts) && model.efforts.includes(effort)),
+      supportsFast: model.supportsFast === true,
+    });
   }
   const modelKeys = visible.map((model): ConfigOption => {
     const key = modelKey(model.provider, model.id);
     return {
       value: key,
-      label: key,
+      provider: model.provider,
+      label: model.label,
       ...(!visibleByMetadata(model) ? { disabled: true, description: "The provider hides this model from pickers." } : {}),
     };
   });
-  return {
-    modelRefs,
-    modelKeys: modelKeys.sort((a, b) => a.label.localeCompare(b.label)),
-  };
+  return { modelRefs, modelKeys };
 }
 
 function toolAllowedByConfig(values: ConfigRecord, provider: string, name: string): boolean {
@@ -419,13 +413,13 @@ async function describeTools(context: PluginContext, values: ConfigRecord, userI
         if (!isRecord(tool) || typeof tool.name !== "string" || !tool.name.trim() ||
             !toolAllowedByConfig(values, provider, tool.name) || !userCanUseTool(context, tool as unknown as ToolSpec, userId)) continue;
         const value = modelKey(provider, tool.name);
-        tools.set(value, { value, label: value });
+        tools.set(value, { value, provider, label: tool.name });
       }
     } catch {
       // A tool provider may be temporarily unavailable while other choices remain usable.
     }
   }));
-  return [...tools.values()].sort((a, b) => a.label.localeCompare(b.label));
+  return [...tools.values()].sort((a, b) => String(a.value).localeCompare(String(b.value)));
 }
 
 export async function describeAgentConfig(

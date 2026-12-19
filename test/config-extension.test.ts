@@ -21,18 +21,27 @@ test("config descriptions provide permission-checked model and operator-exposed 
         modelCatalog: { custom: [{ ...catalogModel, id: "custom-model", label: "Custom model", efforts: ["max"], supportsFast: true }] },
       },
     });
-    expect(details.options?.modelRefs).toContainEqual(expect.objectContaining({
+    expect(details.options?.modelRefs).toEqual([{
       value: { provider: model.provider, model: "custom-model" },
-    }));
-    expect(details.options?.modelRefs?.map(({ value }) => value)).toEqual([
-      { provider: model.provider, model: "custom-model" },
-      { provider: model.provider, model: "custom-model", fast: true },
-      { provider: model.provider, model: "custom-model", effort: "max" },
-      { provider: model.provider, model: "custom-model", effort: "max", fast: true },
-    ]);
-    expect(details.options?.modelKeys?.map(({ value }) => value)).toContain(`${model.provider}/${model.model}`);
-    expect(details.options?.toolNames?.map(({ value }) => value)).toEqual(["visible/lookup"]);
+      label: "Custom model", efforts: ["max"], supportsFast: true,
+    }]);
+    expect(details.options?.modelKeys).toContainEqual({
+      value: `${model.provider}/${model.model}`, provider: model.provider, label: "Catalog model",
+    });
+    expect(details.options?.toolNames).toEqual([{ value: "visible/lookup", provider: "visible", label: "lookup" }]);
     expect(details.options).not.toHaveProperty("approvalTargets");
+
+    const preview = await describeAgentConfig(context, {
+      userId: "owner-user",
+      values: {
+        defaultModel: { ...model, effort: "high", fast: true },
+        hiddenModels: [`${model.provider}/${model.model}`],
+        modelCatalog: { overrides: [{ provider: model.provider, id: model.model, efforts: ["high", "low"] }] },
+      },
+    });
+    expect(preview.options?.modelRefs).toEqual([{
+      value: { ...model }, label: "Catalog model", efforts: ["low", "high"], supportsFast: false,
+    }]);
 
     const denied = await describeAgentConfig(context, { userId: "other-user", values: {} });
     expect(denied.options?.modelRefs).toEqual([]);

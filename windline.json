@@ -98,13 +98,13 @@
         "$ref": "#/$defs/modelRef",
         "title": "Default model",
         "description": "Used for new turns when a session or project has no model override.",
-        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "select", "options": "modelRefs" }
+        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "model", "options": "modelRefs" }
       },
       "utilityModel": {
         "$ref": "#/$defs/modelRef",
         "title": "Utility model",
         "description": "Used for automatic chat titles when title generation is enabled.",
-        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "select", "options": "modelRefs" }
+        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "model", "options": "modelRefs" }
       },
       "utilityModelEnabled": {
         "title": "Generate chat titles",
@@ -152,7 +152,7 @@
         "uniqueItems": true,
         "items": { "type": "string", "minLength": 1 },
         "default": [],
-        "x-windline": { "editable": true, "live": true, "group": "Model catalog", "control": "multiselect", "options": "modelKeys" }
+        "x-windline": { "editable": true, "live": true, "group": "Model catalog", "control": "models", "options": "modelKeys" }
       },
       "exposedTools": {
         "type": "array",
@@ -167,7 +167,7 @@
         "items": { "type": "string", "minLength": 1 },
         "uniqueItems": true,
         "default": [],
-        "x-windline": { "editable": true, "live": true, "group": "Tools and approvals", "control": "multiselect", "options": "toolNames" }
+        "x-windline": { "editable": true, "live": true, "group": "Tools and approvals", "control": "tools", "options": "toolNames" }
       },
       "discovery": {
         "$ref": "#/$defs/discoverySettings",
@@ -217,7 +217,7 @@
         "$ref": "#/$defs/modelRef",
         "title": "Summarizer model",
         "description": "Use this model to summarize older messages. When unset, Agent uses the session model.",
-        "x-windline": { "editable": true, "live": true, "group": "Compaction", "control": "select", "options": "modelRefs" }
+        "x-windline": { "editable": true, "live": true, "group": "Compaction", "control": "model", "options": "modelRefs" }
       },
       "interactionTimeoutMs": {
         "title": "Interaction timeout",
