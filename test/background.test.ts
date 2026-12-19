@@ -1,6 +1,59 @@
 import { expect, test } from "bun:test";
 import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
 
+test("opening a pre-interruption database preserves its messages", async () => {
+  await withAgent(async ({ agent, scope, reopen }) => {
+    const { session } = await createSession(scope);
+    const original = agent.store.insertMessage({
+      sessionId: session.id, ownerUserId: session.ownerUserId, caller: surface.caller,
+      role: "user", kind: "user", parts: [{ type: "text", text: "Earlier message" }],
+    });
+    agent.store.db.exec("ALTER TABLE messages DROP COLUMN interruption_json");
+    const restarted = await reopen();
+    expect(await restarted.getSessionMessages(surface, session.id, ownerProof)).toEqual([original]);
+    const sent = await restarted.sendInterruption!(surface, {
+      sessionId: session.id, title: "A title", content: "An update", ...ownerProof,
+    });
+    const messages = await restarted.getSessionMessages(surface, session.id, ownerProof);
+    expect(messages.find(m => m.id === sent.messageId)?.interruption).toEqual({ title: "A title", content: "An update" });
+  });
+});
+
+test("titled interruptions require write access, interrupt a turn and survive forks and restarts", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope, reopen }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Start" }]);
+    const active = await controlled.waitForCall(0);
+    const notice = { title: "Report ready", content: "One warning.\nTwo checks passed." };
+    const input = { sessionId: session.id, ...notice, ...ownerProof };
+    for (const invalid of [{ title: "" }, { content: " " }, { delegation: undefined }, otherProof]) {
+      await expect(scope.sendInterruption!(surface, { ...input, ...invalid })).rejects.toThrow();
+    }
+    expect(active.options.signal!.aborted).toBe(false);
+    const done = Promise.withResolvers<string>();
+    const sent = await scope.sendInterruption!(surface, input, {
+      onDelta(delta) { if (delta.type === "finish") done.resolve(delta.outcome); },
+    });
+    expect((await turn.done).outcome).toBe("cancelled");
+    const resumed = await controlled.waitForCall(1);
+    expect(resumed.request.runId).toBe(sent.runId);
+    const parts = [{ type: "text", text: notice.title + "\n" + notice.content }];
+    expect(resumed.request.handoff?.entries.at(-1)).toMatchObject({ role: "user", untrusted: true, parts });
+    resumed.finish({ reason: "stop", text: "Acknowledged" });
+    expect(await done.promise).toBe("completed");
+    const restarted = await reopen();
+    const fork = await restarted.forkSession(surface, session.id, { ...ownerProof, upToMessageId: sent.messageId });
+    for (const id of [session.id, fork.id]) {
+      const history = await restarted.getSessionMessages(surface, id, ownerProof);
+      expect(history[0].interruption).toBeUndefined();
+      expect(history.filter(m => m.interruption)).toMatchObject([{
+        role: "user", kind: "internal", untrusted: true, parts, interruption: notice,
+      }]);
+    }
+  }, { [model.provider]: controlled.provider });
+});
+
 test("Bypass survives repeated background interrupts, including jobs started together", async () => {
   const controlled = controlledInference();
   let prompts = 0;
@@ -102,6 +155,10 @@ test("only the provider that yielded can interrupt the originating session, once
     const notices = history.filter(msg => msg.role === "user" && msg.kind === "internal");
     expect(notices).toMatchObject([{
       untrusted: true, parts: [{ type: "text", text: "Background lookup job abc finished (exit code 4)." }],
+      interruption: {
+        title: "Lookup job failed", level: "error", content: "Background lookup job abc finished (exit code 4).",
+        source: { kind: "job", jobId: "abc", exitCode: 4 },
+      },
     }]);
     next.finish({ reason: "stop", text: "Done." });
   }, { [model.provider]: controlled.provider }, { tools, approveTools: true });
@@ -223,6 +280,11 @@ test("a child that finishes before the spawn tool returns wakes its parent exact
     expect((await parent.done).outcome).toBe("cancelled");
     const next = await controlled.waitForCall(2);
     expect(JSON.stringify(next.request.handoff?.entries.at(-1))).toContain("Quick answer");
+    const history = await scope.getSessionMessages(surface, session.id, ownerProof);
+    expect(history.find(m => m.runId === next.request.runId && m.role === "user")?.interruption).toMatchObject({
+      title: "Subagent completed", level: "success", content: "Quick answer",
+      source: { kind: "subagent", sessionId: child.id, runId: controlled.calls[1].request.runId },
+    });
     expect(agent.store.db.query("SELECT * FROM background_tools").all()).toEqual([]);
 
     const followup = await send(scope, child.id, [{ type: "text", text: "Separate user input" }]);

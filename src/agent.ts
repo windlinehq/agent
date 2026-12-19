@@ -14,6 +14,7 @@ import type {
   AgentTurnStartEvent,
   AgentTurnStartEndResult,
   AgentInteractionEvent,
+  AgentInterruption,
   AgentPreInteractionEvent,
   AgentRunEndedEvent,
   AgentToolRunEndResult,
@@ -63,6 +64,7 @@ import type {
   RespondToInteractionInput,
   RespondToInteractionResult,
   SearchMessagesQuery,
+  SendInterruptionInput,
   SendMessageInput,
   SendMessageOptions,
   SendMessageResult,
@@ -81,7 +83,7 @@ import type {
   TurnStreamDelta,
   UpdateProjectPatch,
   UpdateSessionPatch,
-} from "@windline/sdk";
+} from "@windline/sdk-dev";
 import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, inferencePermissions, type PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
@@ -476,6 +478,7 @@ export class WindlineAgent {
         return this.getSessionState(sessionId, opts);
       },
       sendMessage: (call, input, opts) => this.sendMessage(call, input, opts),
+      sendInterruption: (call, input, opts) => this.sendInterruption(call, input, opts),
       runToolInSession: (call, input) => this.runToolInSession(call, input),
       getRun: (call, runId, opts) => this.getRunForCaller(call, runId, opts),
       cancelRun: (call, sessionId, runId, opts) => {
@@ -1016,7 +1019,7 @@ export class WindlineAgent {
       SELECT * FROM messages WHERE session_id = ? AND reverted = 0 ORDER BY seq
     `).all(sessionId) as Array<{ id: string; seq: number; role: Message["role"]; kind: Message["kind"];
       untrusted: number; caller: string; owner_user_id: string; trigger_owner_user_id: string | null;
-      run_id: string | null; parts_json: string; aborted: number; created_at: string }>;
+      run_id: string | null; parts_json: string; interruption_json: string | null; aborted: number; created_at: string }>;
     const selected = opts.upToMessageId === undefined
       ? sourceRows.at(-1)
       : sourceRows.find((message) => message.id === opts.upToMessageId);
@@ -1079,6 +1082,7 @@ export class WindlineAgent {
             ...(message.trigger_owner_user_id ? { triggerOwnerUserId: message.trigger_owner_user_id } : {}),
             ...(message.run_id ? { runId: message.run_id } : {}),
             parts,
+            ...(message.interruption_json && { interruption: JSON.parse(message.interruption_json) }),
             ...(message.aborted ? { aborted: true } : {}),
             createdAt: message.created_at,
           });
@@ -1345,7 +1349,19 @@ export class WindlineAgent {
       child.ownerUserId === parent.ownerUserId && child.projectId === parent.projectId;
   }
 
-  private async sendMessage(call: CallInfo, input: SendMessageInput, opts?: SendMessageOptions): Promise<SendMessageResult> {
+  private async sendInterruption(call: CallInfo, input: SendInterruptionInput, opts?: SendMessageOptions) {
+    const { sessionId, delegation, triggerContext, title, content } = input;
+    validateString(title, "Interruption title");
+    validateString(content, "Interruption content");
+    return this.sendMessage(call, {
+      sessionId, delegation, triggerContext, delivery: "interrupt", kind: "internal", untrusted: true,
+      parts: [{ type: "text", text: `${title}\n${content}` }],
+    }, opts, { title, content });
+  }
+
+  private async sendMessage(
+    call: CallInfo, input: SendMessageInput, opts?: SendMessageOptions, interruption?: AgentInterruption,
+  ): Promise<SendMessageResult> {
     if (this.closing) throw new Error("windline-agent is stopping.");
     let session: Session;
     let effectiveUserId: string;
@@ -1397,7 +1413,7 @@ export class WindlineAgent {
       }
     }
     return this.enqueueTurn(call, session, effectiveUserId, runApprovalMode(session.approvalMode, ownerInitiated),
-      { ...input, parentRunId, delivery, kind }, parts, opts);
+      { ...input, parentRunId, delivery, kind }, parts, opts, interruption);
   }
 
   // A provider can finish only a job returned by its own successful tool call.
@@ -1406,9 +1422,9 @@ export class WindlineAgent {
     if (this.closing || !isRecord(data) || typeof data.jobId !== "string" ||
         !(data.exitCode === null || Number.isSafeInteger(data.exitCode)) ||
         typeof data.status !== "string" || !["exited", "timed_out", "lost", "killed"].includes(data.status)) return;
-    const jobId = data.jobId;
-    const status = data.status === "exited" && data.exitCode !== null ? `exit code ${data.exitCode}` : data.status;
-    this.finishBackgroundJob(emitter, jobId, status);
+    this.finishBackgroundJob(emitter, data.jobId, {
+      status: data.status, exitCode: data.status === "exited" && typeof data.exitCode === "number" ? data.exitCode : undefined,
+    });
   }
 
   private finishChildJob(child: Session, run: NonNullable<ReturnType<typeof getRunRow>>): void {
@@ -1423,7 +1439,7 @@ export class WindlineAgent {
 
   private finishBackgroundJob(
     emitter: string, jobId: string,
-    result: string | { child: Session; run: NonNullable<ReturnType<typeof getRunRow>> },
+    result: { status: string; exitCode?: number } | { child: Session; run: NonNullable<ReturnType<typeof getRunRow>> },
   ): void {
     this.store.db.transaction(() => {
       const job = this.store.db.query(`
@@ -1433,28 +1449,43 @@ export class WindlineAgent {
         intent_id: string; session_id: string; run_id: string; caller: string; tool_name: string; trigger_json: string | null; reverted: number;
       } | null;
       if (!job) return;
-      if (typeof result !== "string" &&
+      if ("child" in result &&
           (result.child.parentSessionId !== job.session_id || result.run.parent_run_id !== job.run_id)) return;
       this.store.db.query("DELETE FROM background_tools WHERE intent_id = ?").run(job.intent_id);
       const session = this.store.getSession(job.session_id);
       if (this.closing || !session || session.status !== "active" || job.reverted) return;
       let text: string;
-      if (typeof result === "string") {
-        text = `Background ${job.tool_name} job ${jobId} finished (${result}).`;
+      let interruption: AgentInterruption;
+      if ("status" in result) {
+        const { status, exitCode } = result;
+        const detail = exitCode === undefined ? status : `exit code ${exitCode}`;
+        text = `Background ${job.tool_name} job ${jobId} finished (${detail}).`;
+        const outcome = status === "exited" ? (exitCode ? "failed" : "finished") : status.replace("_", " ");
+        const tool = job.tool_name.charAt(0).toUpperCase() + job.tool_name.slice(1);
+        interruption = {
+          title: `${tool} job ${outcome}`, content: text,
+          level: outcome !== "finished" ? "error" : exitCode === 0 ? "success" : "info",
+          source: { kind: "job", jobId, exitCode },
+        };
       } else {
         const { child, run } = result;
         // A cascading stop must not restart the parent. Never forward reasoning or tool output.
         if (run.outcome === "cancelled" || child.ownerUserId !== session.ownerUserId || child.projectId !== session.projectId) return;
         const label = `Subagent ${child.id} (run ${jobId})`;
+        const source = { kind: "subagent" as const, sessionId: child.id, runId: jobId };
         if (run.outcome === "failed") {
-          text = `${label} failed. ${run.error || run.error_code || "No error details available."}`;
+          const content = run.error || run.error_code || "No error details available.";
+          text = `${label} failed. ${content}`;
+          interruption = { title: "Subagent failed", content, level: "error", source };
         } else {
           const last = this.store.db.query(`
             SELECT parts_json FROM messages WHERE session_id = ? AND run_id = ? AND role = 'assistant'
               AND reverted = 0 AND aborted = 0 ORDER BY seq DESC LIMIT 1
           `).get(child.id, jobId) as { parts_json: string } | null;
           const answer = last && messageText(JSON.parse(last.parts_json));
-          text = `${label} completed.\n${answer || "No final text returned."}`;
+          const content = answer || "No final text returned.";
+          text = `${label} completed.\n${content}`;
+          interruption = { title: "Subagent completed", content, level: "success", source };
         }
       }
       const triggerContext = job.trigger_json ? JSON.parse(job.trigger_json) as TriggerExecutionContext : undefined;
@@ -1463,7 +1494,7 @@ export class WindlineAgent {
         ? this.liveBypassRuns(session.id, job.run_id) : undefined;
       const mode = chain ? "bypass" : runApprovalMode(session.approvalMode, false);
       const next = this.enqueueTurn({ caller: job.caller }, session, triggerContext?.triggerOwnerUserId ?? session.ownerUserId, mode,
-        { sessionId: session.id, parts, triggerContext, untrusted: true, delivery: "interrupt", kind: "internal" }, parts);
+        { sessionId: session.id, parts, triggerContext, untrusted: true, delivery: "interrupt", kind: "internal" }, parts, undefined, interruption);
       chain?.add(next.runId);
     })();
   }
@@ -1484,7 +1515,7 @@ export class WindlineAgent {
   private enqueueTurn(
     call: CallInfo, session: Session, effectiveUserId: string, approvalMode: ApprovalMode,
     input: SendMessageInput & { delivery: "queue" | "interrupt"; kind: "user" | "internal" },
-    parts: MessagePart[], opts?: SendMessageOptions,
+    parts: MessagePart[], opts?: SendMessageOptions, interruption?: AgentInterruption,
   ): SendMessageResult {
     const { delivery, kind } = input;
     const runId = newId();
@@ -1497,6 +1528,7 @@ export class WindlineAgent {
       sessionId: input.sessionId,
       role: "user",
       kind,
+      interruption,
       ...(input.untrusted ? { untrusted: true } : {}),
       caller: call.caller,
       ownerUserId: session.ownerUserId,

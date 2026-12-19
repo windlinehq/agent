@@ -34,7 +34,7 @@ test("loads windline-agent and registers its scopes", async () => {
   }
 });
 
-test("a surface can create a project with a verified delegation naming the agent", async () => {
+test("a delegated surface can create a project and send a titled interruption through agent@1", async () => {
   const home = await mkdtemp(join(tmpdir(), "windline-agent-"));
   try {
     await installAgent(home);
@@ -53,7 +53,12 @@ test("a surface can create a project with a verified delegation naming the agent
           const agent = context.scope("agent@1");
           const session = await agent.call("createSession", { projectId: project.id, delegation });
           const missing = await agent.call("getMessageFile", session.id, "missing", "missing", { delegation });
-          return project.name === "Example project" && missing === null ? 0 : 1;
+          const sent = await agent.call("sendInterruption", {
+            sessionId: session.id, title: "Build ready", content: "Artifacts uploaded.", delegation,
+          });
+          const [notice] = await agent.call("getSessionMessages", session.id, { delegation });
+          return project.name === "Example project" && missing === null && notice.id === sent.messageId &&
+            notice.interruption.title === "Build ready" && notice.interruption.content === "Artifacts uploaded." ? 0 : 1;
         },
       };
     `);

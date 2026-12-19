@@ -16,6 +16,8 @@ cp -R windline.json src "$WINDLINE_HOME/plugins/windline-agent/"
 ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agent/node_modules"
 ```
 
+Development type checks use the sibling Core checkout for the new `agent@1` types through the type-only `@windline/sdk-dev` alias. Runtime imports still use the installed `@windline/sdk` package.
+
 Install at least one `inference@1` provider in the same home. Replace `YOUR_PROVIDER` below with its plugin name. The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.
 
 In a new home, create a dedicated Agent account once. Skip this step if the principal is already attached.
@@ -65,6 +67,23 @@ alwaysDefer = ["calendar/*"]
 Patterns match a bare name, an exact `provider/tool` pair or `provider/*`. `alwaysExpose` takes precedence over `alwaysDefer`, which takes precedence over the provider hint. Neither list grants access. With `enabled = false`, Agent includes every eligible tool up front. The direct `runToolInSession` API is unchanged.
 
 Search accepts up to 512 characters. Agent estimates the result budget at four UTF-8 bytes per token and skips schemas that would exceed it. A result with `truncated: true` means the count or size limit omitted matches. Narrow the query or raise the budget if needed.
+
+## Titled interruptions
+
+Use `agent@1.sendInterruption` to deliver an update that starts a new turn. A busy session stops its current turn first. An idle session wakes up. To stop work without sending an update, use `interruptSession`.
+
+```ts
+const { runId } = await context.scope("agent@1").call("sendInterruption", {
+  sessionId,
+  title: "Review complete",
+  content: "Two tests failed in the parser suite.",
+  delegation,
+});
+```
+
+Both strings must contain text. Supply a delegation with session write access or a provisioned `triggerContext`. Agent applies the same authorization as `sendMessage`, marks the input internal and untrusted, and passes the title and body to inference as one text part. The result and optional streaming callback match `sendMessage`.
+
+In `getSessionMessages`, display `message.interruption.title` as the collapsed label and `message.interruption.content` as the expanded plain text. Skip rendering the model-facing `parts` for that message. Registered jobs and subagents also provide a level and source IDs. Ordinary user messages with `delivery: "interrupt"` remain user prompts.
 
 ## Background tool completion
 
