@@ -172,13 +172,13 @@ Use `updateSession` with `parentSessionId` to nest an idle session, or pass `nul
 
 `getSessionState` includes the latest turn in `lastRun` and any interactions still awaiting a response in `interactions`. Pending interactions can be recovered after a client reconnects while the Agent process is running. They are in memory, so an Agent restart cancels them rather than restoring them.
 
-## Runtime settings
+## Configuration
 
-The plugin also provides `settings@1`. A client can open `windline-agent` settings with a delegated call. The calling user needs `settings.providers.windline-agent.read` to view settings and `settings.providers.windline-agent.write` to change or save them. The plugin manifest declares the provider, but Core permissions still need to grant access to the calling user.
+Agent uses Core's `config.toml` as its configuration store. Clients that show Agent's editable configuration need `config.plugins.windline-agent.read`; clients that save it also need `config.plugins.windline-agent.write`. Only fields marked editable in the plugin schema are returned to clients. Model and tool choices come from live `describe` results and are filtered by the user's and Agent's permissions. A save commits a complete top-level field. Fields marked live apply after the commit; active turns keep the config snapshot from when they started.
 
-The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout, the automatic compaction threshold and tool discovery. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
+The editable fields cover the default model, utility and summarizer models, title generation, model catalog, hidden models and tools, queue delivery, interaction timeout, compaction threshold and tool discovery. Session and project model selections continue to take precedence over the Agent default. The defaults in the schema are display hints; Agent supplies its own fallback values when a field is absent.
 
-To name new chats automatically, choose a **Utility model** under **Requests**, enable **Generate chat titles**, and save. The feature defaults to off and requires both settings. You can also set them in `config.toml`.
+To name new chats automatically, configure a utility model and enable title generation:
 
 ```toml
 [windline-agent]
@@ -188,13 +188,32 @@ utilityModel = { provider = "YOUR_PROVIDER", model = "YOUR_MODEL" }
 
 Agent sends up to 4,096 characters of the first user message after context transforms to the selected provider in a separate background request. It excludes attachments, message decorations and conversation history. The provider must support running without tools. Agent replaces only an empty title or the web client’s initial message preview. A manual rename takes precedence. If the request fails or exceeds 30 seconds, the existing title stays in place.
 
-Under **Tools and approvals**, select Windline tools to hide from discovery and direct calls. The choices come from the installed providers after applying the operator's `exposedTools` filter. Changes also apply when Agent rechecks access after a prompt. In Auto mode, select which exact operations from the operator's `autoApproveTools` list to approve automatically. Selecting none makes Auto ask for every approval. These choices never grant permissions or add operations to the startup list.
+Add custom model IDs under `modelCatalog.custom`; use `hiddenModels` to hide choices while retaining model information for existing sessions. `hiddenTools` excludes selected tools from discovery and direct calls. Both lists can be edited in clients and have dynamic choices. The operator's `exposedTools`, `autoApproveTools` and `allowUnmediatedNativeTools` remain file-only because they restrict or grant operations. Config editing does not grant inference, tool or approval permissions.
 
-Under **Model catalog**, add custom model IDs for an installed inference provider or hide models from pickers. Custom entries supply missing models. Provider results and startup catalog overrides take precedence. Hiding preserves model information for existing sessions and does not revoke access. In **Compaction**, choose a summarizer provider and model, or leave the selection unset to use the session model. Explicit manual compaction requests can override this choice.
+```toml
+[windline-agent]
+defaultModel = { provider = "YOUR_PROVIDER", model = "YOUR_MODEL" }
+queueMode = "queue"
+interactionTimeoutMs = 300000
+compactionThreshold = 0.8
+hiddenModels = ["YOUR_PROVIDER/OLD_MODEL"]
+hiddenTools = ["windline-files/attach"]
 
-With a Context provider installed, change the automatic compaction threshold there. Agent displays its own threshold as a disabled fallback. Providers that manage their own compaction, including Codex and Devin, choose when to compact independently.
+[windline-agent.discovery]
+enabled = true
+defaultLimit = 8
+maxLimit = 20
+maxResultTokens = 4096
+alwaysExpose = []
+alwaysDefer = []
 
-Saved settings persist across Agent and Core restarts in `data/windline-agent/settings.json`; the directory is mode `0700` and the file is mode `0600`. The values in `[windline-agent]` in `config.toml` seed the settings and remain the fallback when an override is cleared. The settings provider does not rewrite `config.toml`. Saving the default model applies it to later turns without a session or project model; live controls apply immediately to later operations and persist across restarts.
+[windline-agent.modelCatalog]
+custom = [
+  { provider = "YOUR_PROVIDER", id = "custom-model", label = "Custom model", supportsTools = true },
+]
+```
+
+The interaction timeout defaults to five minutes. The compaction threshold is Agent's fallback when no Context provider supplies a budget. Providers that manage their own compaction, including Codex and Devin, choose when to compact independently. A manual compaction request can select its own summarizer model.
 
 ## Commands
 
@@ -231,4 +250,4 @@ bun run typecheck
 bun test
 ```
 
-The CLI integration test installs a fake inference provider into isolated temporary homes, grants specific permissions through Core, and invokes the real Core CLI in separate processes. It makes no external model calls and does not use the user's Windline settings.
+The CLI integration test installs a fake inference provider into isolated temporary homes, grants specific permissions through Core, and invokes the real Core CLI in separate processes. It makes no external model calls and does not read the user's `config.toml`.

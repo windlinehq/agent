@@ -1,6 +1,6 @@
 import Ajv2020 from "ajv/dist/2020.js";
 import type { InferenceToolSpec, ToolResult, ToolSpec } from "@windline/sdk";
-import type { DiscoverySettings } from "./settings.js";
+import type { DiscoverySettings } from "./config.js";
 import type { ToolSearchIndex } from "./tool-search.js";
 
 export type ResolvedTool = { provider: string; spec: ToolSpec };

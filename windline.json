@@ -2,17 +2,16 @@
   "name": "windline-agent",
   "shortname": "agent",
   "entry": "src/index.ts",
-  "provides": ["agent@1", "settings@1"],
+  "provides": ["agent@1"],
   "want": ["inference@1", "tools@1", "context@1"],
   "permissions": [
-    "settings.providers.windline-agent.read",
-    "settings.providers.windline-agent.write"
+    "config.plugins.windline-agent.read",
+    "config.plugins.windline-agent.write"
   ],
   "hooks": [
     "core:PluginKIA",
     "core:PluginMIA",
     "core:PluginUnloaded",
-    "settings@1:Changed",
     "tools@1:ToolsChanged",
     "tools@1:ToolJobFinished",
     "context@1:TransformRulesChanged",
@@ -20,6 +19,8 @@
   ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Windline Agent",
+    "description": "Model, interaction, compaction, and tool-discovery configuration for the Agent plugin.",
     "type": "object",
     "$defs": {
       "modelRef": {
@@ -51,7 +52,14 @@
             "items": { "enum": ["low", "medium", "high", "xhigh", "max"] },
             "uniqueItems": true
           },
-          "metadata": { "type": "object" }
+          "metadata": {
+            "type": "object",
+            "properties": {
+              "hidden": { "type": "boolean" },
+              "visibility": { "enum": ["list", "hide"] }
+            },
+            "additionalProperties": false
+          }
         },
         "required": ["provider", "id", "label", "supportsTools"],
         "additionalProperties": false
@@ -87,17 +95,27 @@
     },
     "properties": {
       "defaultModel": {
-        "$ref": "#/$defs/modelRef"
+        "$ref": "#/$defs/modelRef",
+        "title": "Default model",
+        "description": "Used for new turns when a session or project has no model override.",
+        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "select", "options": "modelRefs" }
       },
       "utilityModel": {
-        "$ref": "#/$defs/modelRef"
+        "$ref": "#/$defs/modelRef",
+        "title": "Utility model",
+        "description": "Used for automatic chat titles when title generation is enabled.",
+        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "select", "options": "modelRefs" }
       },
       "utilityModelEnabled": {
+        "title": "Generate chat titles",
         "description": "Generate chat titles from the first user message when a utility model is configured.",
         "type": "boolean",
-        "default": false
+        "default": false,
+        "x-windline": { "editable": true, "live": true, "group": "Requests" }
       },
       "modelCatalog": {
+        "title": "Model catalog",
+        "description": "Add custom models or adjust model catalog metadata.",
         "type": "object",
         "properties": {
           "overrides": {
@@ -124,17 +142,42 @@
             "items": { "$ref": "#/$defs/modelInfo" }
           }
         },
-        "additionalProperties": false
+        "additionalProperties": false,
+        "x-windline": { "editable": true, "live": true, "group": "Model catalog", "control": "json" }
+      },
+      "hiddenModels": {
+        "title": "Hidden models",
+        "description": "Hide selected models from model pickers. Existing sessions can continue using them.",
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "minLength": 1 },
+        "default": [],
+        "x-windline": { "editable": true, "live": true, "group": "Model catalog", "control": "multiselect", "options": "modelKeys" }
       },
       "exposedTools": {
         "type": "array",
         "items": { "type": "string", "minLength": 1 },
-        "uniqueItems": true
+        "uniqueItems": true,
+        "x-windline": { "live": true }
+      },
+      "hiddenTools": {
+        "title": "Hidden tools",
+        "description": "Exclude selected tools from discovery and direct calls.",
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "uniqueItems": true,
+        "default": [],
+        "x-windline": { "editable": true, "live": true, "group": "Tools and approvals", "control": "multiselect", "options": "toolNames" }
       },
       "discovery": {
-        "$ref": "#/$defs/discoverySettings"
+        "$ref": "#/$defs/discoverySettings",
+        "title": "Tool discovery",
+        "description": "Control which tools Agent discovers and the size of discovery results.",
+        "default": { "enabled": true, "defaultLimit": 8, "maxLimit": 20, "maxResultTokens": 4096, "alwaysExpose": [], "alwaysDefer": [] },
+        "x-windline": { "editable": true, "live": true, "group": "Tools and approvals", "control": "json" }
       },
       "autoApproveTools": {
+        "title": "Automatic approval rules",
         "description": "Exact operations Auto mode may approve. All other approvals remain interactive.",
         "type": "array",
         "uniqueItems": true,
@@ -147,26 +190,43 @@
           },
           "required": ["source", "provider", "tool"],
           "additionalProperties": false
-        }
+        },
+        "x-windline": { "live": true }
       },
       "allowUnmediatedNativeTools": {
-        "type": "boolean"
+        "type": "boolean",
+        "x-windline": { "live": true }
       },
       "queueMode": {
-        "enum": ["queue", "interrupt"]
+        "title": "Queued messages",
+        "description": "Choose whether a new message waits for the current turn or interrupts it.",
+        "enum": ["queue", "interrupt"],
+        "default": "queue",
+        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "select" }
       },
       "compactionThreshold": {
+        "title": "Context window threshold",
+        "description": "Fallback fraction of the model window for automatic compaction.",
         "type": "number",
         "exclusiveMinimum": 0,
-        "maximum": 1
+        "maximum": 1,
+        "default": 0.8,
+        "x-windline": { "editable": true, "live": true, "group": "Compaction", "unit": "fraction" }
       },
       "summarizerModel": {
-        "$ref": "#/$defs/modelRef"
+        "$ref": "#/$defs/modelRef",
+        "title": "Summarizer model",
+        "description": "Use this model to summarize older messages. When unset, Agent uses the session model.",
+        "x-windline": { "editable": true, "live": true, "group": "Compaction", "control": "select", "options": "modelRefs" }
       },
       "interactionTimeoutMs": {
+        "title": "Interaction timeout",
+        "description": "How long Agent waits for an approval or other interaction response.",
         "type": "integer",
         "minimum": 1,
-        "maximum": 600000
+        "maximum": 600000,
+        "default": 300000,
+        "x-windline": { "editable": true, "live": true, "group": "Requests", "control": "duration", "unit": "ms" }
       }
     },
     "additionalProperties": false

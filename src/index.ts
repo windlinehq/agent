@@ -7,11 +7,10 @@ import type {
   PluginContext,
   PluginLifecycleEvent,
   PluginRunInvocation,
-  SettingsScopeProvider,
 } from "@windline/sdk";
-import { SETTINGS_EDITABLE_FIELDS, SETTINGS_EVENT_SCHEMAS } from "@windline/sdk";
 import { WindlineAgent } from "./agent.js";
 import { handleAgentInteraction, runAgentCli } from "./cli.js";
+import { createAgentConfigExtension } from "./config.js";
 
 const editableFields = {
   "agent@1:SessionCreate": ["/title", "/model", "/metadata"],
@@ -27,7 +26,6 @@ const editableFields = {
   "agent@1:AgentInteraction": [],
   "agent@1:ModelSwitch": ["/toModel"],
   "agent@1:Compact": ["/model"],
-  ...SETTINGS_EDITABLE_FIELDS,
 } as const;
 
 const modelRefSchema = {
@@ -43,7 +41,6 @@ const modelRefSchema = {
 };
 
 const eventSchemas = {
-  ...SETTINGS_EVENT_SCHEMAS,
   "agent@1:SessionCreate": {
     type: "object",
     properties: {
@@ -231,10 +228,9 @@ const methodNames = [
   "getSessionUsage",
   "searchMessages",
 ] as const satisfies ReadonlyArray<keyof AgentScopeProvider>;
-const settingsMethodNames = ["open", "refresh", "change", "save", "discard", "action", "close"] as const satisfies ReadonlyArray<keyof SettingsScopeProvider>;
-
 let agent: WindlineAgent | undefined;
 let pluginContext: PluginContext | undefined;
+const configExtension = createAgentConfigExtension(() => pluginContext);
 
 const agentScope = new Proxy(Object.create(null) as AgentScopeProvider, {
   ownKeys: () => [...methodNames],
@@ -254,24 +250,9 @@ const agentScope = new Proxy(Object.create(null) as AgentScopeProvider, {
   },
 });
 
-const settingsScope = new Proxy(Object.create(null) as SettingsScopeProvider, {
-  ownKeys: () => [...settingsMethodNames],
-  getOwnPropertyDescriptor(_target, property) {
-    if (typeof property !== "string" || !settingsMethodNames.includes(property as typeof settingsMethodNames[number])) return undefined;
-    return {
-      configurable: true,
-      enumerable: true,
-      value: (...args: unknown[]) => {
-        if (!agent) throw new Error("windline-agent has not finished initializing.");
-        const implementation = agent.settingsScope()[property as keyof SettingsScopeProvider] as (...values: unknown[]) => unknown;
-        return implementation(...args);
-      },
-    };
-  },
-});
-
 export default {
-  scopes: { "agent@1": agentScope, "settings@1": settingsScope },
+  scopes: { "agent@1": agentScope },
+  config: configExtension,
   editableFields,
   eventSchemas,
   hooks: {
@@ -281,11 +262,6 @@ export default {
     "tools@1:ToolJobFinished": {
       end(end: EventEnd) {
         if (!end.cancelled && !end.runError) agent?.handleToolJobFinished(end.envelope.emitter, end.envelope.data);
-      },
-    },
-    "settings@1:Changed": {
-      end(end: EventEnd) {
-        agent?.invalidateProviderModels(end.envelope.emitter.replace(/^plugin:/, ""));
       },
     },
     "tools@1:ToolsChanged": {

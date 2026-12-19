@@ -5,6 +5,8 @@ import type {
   AgentInteractionEvent,
   AgentScopeProvider,
   CallInfo,
+  ConfigRecord,
+  ConfigDescription,
   ContextScopeProvider,
   EmitOptions,
   EventEnd,
@@ -38,7 +40,7 @@ function unexpected(): never {
 interface FixtureOptions {
   log?: (message: string) => void;
   approveTools?: boolean;
-  config?: PluginContext["config"];
+  config?: ConfigRecord;
   userGrants?: Readonly<Record<string, readonly string[]>>;
   principalGrants?: Readonly<Record<string, readonly string[]>>;
   tools?: Readonly<Record<string, ToolsScopeProvider>>;
@@ -47,6 +49,9 @@ interface FixtureOptions {
   beforeEvent?: (envelope: EventEnvelope, options?: EmitOptions) => boolean | void | Promise<boolean | void>;
   afterEvent?: (end: EventEnd) => void;
 }
+
+const configUpdaters = new WeakMap<PluginContext, (next: ConfigRecord) => Promise<void>>();
+const configInvalidators = new WeakMap<PluginContext, (plugin: string) => void>();
 
 const defaultUserGrants = ["agent.projects.read", "agent.projects.write", "agent.sessions.create", "inference.run"];
 const defaultPrincipalGrants = {
@@ -130,12 +135,31 @@ function context(
     as: unexpected,
   };
 
-  return {
+  let currentConfig = structuredClone(config);
+  const configChangeListeners = new Set<Parameters<PluginContext["config"]["onChange"]>[0]>();
+  const configInvalidateListeners = new Set<Parameters<PluginContext["config"]["onInvalidate"]>[0]>();
+  const configHandle: PluginContext["config"] = {
+    get: () => structuredClone(currentConfig),
+    onChange(listener) {
+      configChangeListeners.add(listener);
+      return () => configChangeListeners.delete(listener);
+    },
+    onInvalidate(listener) {
+      configInvalidateListeners.add(listener);
+      return () => configInvalidateListeners.delete(listener);
+    },
+    invalidate() { for (const listener of configInvalidateListeners) listener(pluginName); },
+    async list() { return []; },
+    async describe(): Promise<ConfigDescription> { return unexpected(); },
+    async patch(): Promise<ConfigDescription> { return unexpected(); },
+    async action(): Promise<ConfigDescription> { return unexpected(); },
+  };
+  const pluginContext: PluginContext = {
     name: pluginName,
     dataDir,
     missingWantedScopes: (["inference@1", "tools@1", "context@1"] as const)
       .filter((ref) => scopes.providers(ref).length === 0),
-    config,
+    config: configHandle,
     scopes,
     scope: unexpected,
     log: log ?? (() => {}),
@@ -196,6 +220,16 @@ function context(
       removeGroupDeny: unexpected,
     },
   };
+  configUpdaters.set(pluginContext, async (next) => {
+    const previous = structuredClone(currentConfig);
+    currentConfig = structuredClone(next);
+    const committed = structuredClone(currentConfig);
+    await Promise.all([...configChangeListeners].map((listener) => listener(committed, previous)));
+  });
+  configInvalidators.set(pluginContext, (plugin) => {
+    for (const listener of configInvalidateListeners) listener(plugin);
+  });
+  return pluginContext;
 }
 
 export function inference(run: InferenceScopeProvider["run"]): InferenceScopeProvider {
@@ -309,6 +343,9 @@ export async function withAgent(
   exercise: (fixture: {
     agent: WindlineAgent;
     scope: AgentScopeProvider;
+    context: PluginContext;
+    updateConfig: (next: ConfigRecord) => Promise<void>;
+    notifyConfigInvalidated: (plugin: string) => void;
     reopenAgent: () => Promise<WindlineAgent>;
     dataDir: string;
     reopen: () => Promise<AgentScopeProvider>;
@@ -341,6 +378,17 @@ export async function withAgent(
     await exercise({
       agent,
       scope: agent.scope(),
+      context: input,
+      async updateConfig(next) {
+        const update = configUpdaters.get(input);
+        if (!update) throw new Error("Missing test config updater.");
+        await update(next);
+      },
+      notifyConfigInvalidated(plugin) {
+        const invalidate = configInvalidators.get(input);
+        if (!invalidate) throw new Error("Missing test config invalidator.");
+        invalidate(plugin);
+      },
       reopenAgent,
       dataDir,
       async reopen() {

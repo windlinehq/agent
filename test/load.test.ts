@@ -15,7 +15,7 @@ async function installAgent(home: string): Promise<void> {
   await symlink(join(repoRoot, "node_modules"), join(pluginDir, "node_modules"), "dir");
 }
 
-test("loads windline-agent and registers its scopes", async () => {
+test("loads windline-agent and registers its agent scope", async () => {
   const home = await mkdtemp(join(tmpdir(), "windline-agent-"));
   try {
     await installAgent(home);
@@ -25,7 +25,6 @@ test("loads windline-agent and registers its scopes", async () => {
       expect(core.rejected).toEqual([]);
       expect(core.plugins.map(({ manifest }) => manifest.name)).toEqual(["windline-agent"]);
       expect(core.providers("agent@1")).toEqual(["windline-agent"]);
-      expect(core.providers("settings@1")).toEqual(["windline-agent"]);
     } finally {
       await core.stop();
     }

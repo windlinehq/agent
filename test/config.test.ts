@@ -64,6 +64,22 @@ test("filters the turn tool catalog and bridge with exposedTools", async () => {
   });
 });
 
+test("hides configured models in pickers while retaining their model information", async () => {
+  const base = { id: model.model, provider: model.provider, label: "Available", supportsTools: true } satisfies ModelInfo;
+  const provider = {
+    ...inference(async () => ({ reason: "stop", text: "unused" })),
+    async listModels() { return [base]; },
+  };
+  await withAgent(async ({ scope }) => {
+    const listed = await scope.listModels(surface, ownerProof);
+    expect(listed).toContainEqual(expect.objectContaining({
+      provider: model.provider,
+      id: model.model,
+      metadata: { hidden: true },
+    }));
+  }, { [model.provider]: provider }, { config: { hiddenModels: [`${model.provider}/${model.model}`] } });
+});
+
 test("uses configured interrupt delivery and the default interaction deadline", async () => {
   const controlled = controlledInference();
   await withAgent(async ({ scope }) => {
