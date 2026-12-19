@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentInteractionEvent, EventEnd, ToolInvocationRequest, ToolResult } from "@windline/sdk";
+import { writeToolAttachments } from "../src/store";
 import { controlledInference, createSession, model, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
 
 const toolOutput: ToolResult = { content: [{ type: "text", text: "private tool output" }] };
@@ -448,5 +449,16 @@ test("direct tool runs save only successful batches and strip bytes from all run
     approveTools: true,
     tools: { catalog: toolProvider("catalog", async (_call, request) => results[(request.input as { index: number }).index]) },
     afterEvent(end) { if (end.envelope.event === "RunEnded") ended.resolve(); },
+  });
+});
+
+test("providers can send a file above 20 MiB within the 50 MiB batch budget", async () => {
+  await withAgent(async ({ dataDir }) => {
+    const signal = new AbortController().signal;
+    const size = 25 * 1024 * 1024 + 1;
+    const file = { name: "export.zip", mimeType: "application/zip", data: Buffer.alloc(size).toString("base64") };
+    const [part] = await writeToolAttachments(dataDir, [file], signal);
+    expect(part.sizeBytes).toBe(size);
+    await expect(writeToolAttachments(dataDir, [file, file], signal)).rejects.toThrow("50 MiB in total");
   });
 });

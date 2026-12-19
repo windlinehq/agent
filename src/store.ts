@@ -813,7 +813,7 @@ function validateAttachment(input: AttachmentInput) {
 
 export async function writeToolAttachments(blobsDir: string, values: unknown, signal: AbortSignal) {
   if (!Array.isArray(values) || values.length > 10) throw new TypeError("Expected up to 10 attachments.");
-  let total = 0;
+  let remaining = 50 * 1024 * 1024;
   const inputs: AttachmentInput[] = [];
   for (const value of values) {
     if (!value || typeof value.name !== "string" || !value.name.trim() || value.name.length > 1024 ||
@@ -822,13 +822,10 @@ export async function writeToolAttachments(blobsDir: string, values: unknown, si
       throw new TypeError("Invalid attachment name or MIME type.");
     }
     const { name, mimeType, data } = value;
-    if (typeof data !== "string" || data.length > 4 * Math.ceil(20 * 1024 * 1024 / 3)) {
-      throw new TypeError("Expected base64 data up to 20 MiB per file.");
-    }
-    const size = Buffer.byteLength(data, "base64");
-    total += size;
-    if (size > 20 * 1024 * 1024 || total > 50 * 1024 * 1024) {
-      throw new TypeError("Attachments exceed 20 MiB per file or 50 MiB in total.");
+    if (typeof data !== "string") throw new TypeError("Expected base64 attachment data.");
+    remaining -= Buffer.byteLength(data, "base64");
+    if (remaining < 0) {
+      throw new TypeError("Attachments exceed 50 MiB in total.");
     }
     const input = { name, mimeType, data };
     validateAttachment(input);

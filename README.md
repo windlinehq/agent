@@ -127,7 +127,7 @@ Claude Code and OpenCode ask before each enabled built-in call. OpenCode discove
 
 Surfaces receive `agent@1:AgentInteraction` after `PreAgentInteraction` admits the prompt. Reply with `respondToInteraction` using the interaction ID, session ID, run ID, operation reference, delegation proof and an explicit `approved` boolean. The session owner or a user with session write access can respond. The default timeout is five minutes, configurable with `interactionTimeoutMs`.
 
-A successful `tools@1` provider can return `attachments: [{ name, mimeType, data }]` alongside its model-facing `content`. Use a filename without directories and standard base64 data. Agent accepts up to 10 files, 20 MiB each and 50 MiB combined per call. This works for model calls and `runToolInSession`. Failed, cancelled or invalid results publish no files.
+A successful `tools@1` provider can return `attachments: [{ name, mimeType, data }]` alongside its model-facing `content`. Use a filename without directories and standard base64 data. Agent accepts up to 10 files totaling 50 MiB per call. Providers set their own per-file limits. Windline Files defaults to 20 MiB per attachment (`maxAttachmentBytes`). This works for model calls and `runToolInSession`. Failed, cancelled or invalid results publish no files.
 
 Agent stores the files as an assistant message in the same run as the tool result. The bytes stay out of run records, model responses and future inference handoffs. Later turns see the name and size. With Windline Files installed, expose `windline-files/attach` to send snapshots of workspace files. The usual tool permissions and approvals apply. Anyone who can read the session can read the copies.
 
