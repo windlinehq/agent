@@ -1,5 +1,81 @@
 import { expect, test } from "bun:test";
-import { controlledInference, createSession, model, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
+import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, toolProvider, withAgent } from "./fixture";
+
+test("Bypass survives repeated background interrupts, including jobs started together", async () => {
+  const controlled = controlledInference();
+  let prompts = 0;
+  await withAgent(async ({ scope, agent }) => {
+    const { session } = await createSession(scope);
+    await scope.updateSession(surface, session.id, { approvalMode: "bypass" }, ownerProof);
+    await send(scope, session.id, [{ type: "text", text: "Start jobs" }]);
+    let call = await controlled.waitForCall(0);
+    const start = async (id: string) => {
+      const result = await call.options.tools!.call(id, "lookup", {}, call.options.signal!);
+      expect(result.isError).not.toBe(true);
+      expect(prompts).toBe(0);
+    };
+    const finishJob = (jobId: string) =>
+      agent.handleToolJobFinished("plugin:catalog", { jobId, status: "exited", exitCode: 0 });
+    await start("one");
+    await start("two");
+    finishJob("one");
+    call = await controlled.waitForCall(1);
+    expect(call.request.handoff?.entries.at(-1)?.untrusted).toBe(true);
+    await start("three");
+    // Both notifications arrive before Agent can dispatch the next run.
+    finishJob("two");
+    finishJob("three");
+    call = await controlled.waitForCall(2);
+    await start("four");
+    call.finish({ reason: "stop", text: "Waiting." });
+    call = await controlled.waitForCall(3);
+    await start("five");
+    finishJob("four");
+    call = await controlled.waitForCall(4);
+    await start("six");
+    call.finish({ reason: "stop", text: "Done." });
+  }, { [model.provider]: controlled.provider }, {
+    tools: { catalog: toolProvider("catalog", async (_call, req) => ({
+      backgroundJobId: req.callId, content: [{ type: "text", text: "Started." }],
+    })) },
+    approveTools: true,
+    afterEvent({ envelope }) { if (envelope.event === "AgentInteraction") prompts++; },
+  });
+});
+
+for (const origin of ["shared", "untrusted", "owner"]) {
+  test(`a job from a previous ${origin} turn cannot borrow Bypass from a later owner turn`, async () => {
+    const controlled = controlledInference();
+    let prompts = 0;
+    await withAgent(async ({ scope, agent }) => {
+      const { session } = await createSession(scope);
+      await scope.updateSession(surface, session.id, { approvalMode: "bypass" }, ownerProof);
+      const parts = [{ type: "text" as const, text: "Start job" }];
+      await scope.sendMessage(surface, {
+        sessionId: session.id, parts, ...(origin === "shared" ? otherProof : ownerProof), untrusted: origin === "untrusted",
+      });
+      const first = await controlled.waitForCall(0);
+      await first.options.tools!.call("start", "lookup", {}, first.options.signal!);
+      const initialPrompts = origin === "owner" ? 0 : 1;
+      expect(prompts).toBe(initialPrompts);
+      first.finish({ reason: "stop", text: "Waiting." });
+      await send(scope, session.id, parts);
+      await controlled.waitForCall(1);
+      agent.handleToolJobFinished("plugin:catalog", { jobId: "old", status: "exited", exitCode: 0 });
+      const next = await controlled.waitForCall(2);
+      await next.options.tools!.call("check", "lookup", {}, next.options.signal!);
+      expect(prompts).toBe(initialPrompts + 1);
+      next.finish({ reason: "stop", text: "Done." });
+    }, { [model.provider]: controlled.provider }, {
+      tools: { catalog: toolProvider("catalog", async () => ({
+        backgroundJobId: "old", content: [{ type: "text", text: "Started." }],
+      })) },
+      userGrants: { "other-user": ["agent.sessions.*"] },
+      approveTools: true,
+      afterEvent({ envelope }) { if (envelope.event === "AgentInteraction") prompts++; },
+    });
+  });
+}
 
 test("only the provider that yielded can interrupt the originating session, once", async () => {
   const controlled = controlledInference();

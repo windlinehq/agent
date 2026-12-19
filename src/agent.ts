@@ -337,6 +337,8 @@ export class WindlineAgent {
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
   private readonly workers = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, ActiveRun>();
+  // Run IDs in the current owner-initiated Bypass turn and its job continuations.
+  private readonly bypassRuns = new Map<string, Set<string>>();
   private readonly pendingTurnStarts = new Set<string>();
   private readonly cancelledPendingTurnStarts = new Set<string>();
   private readonly compactingSessions = new Set<string>();
@@ -1255,7 +1257,8 @@ export class WindlineAgent {
         throw new TypeError("Message part type must be text or file.");
       }
     }
-    return this.enqueueTurn(call, session, effectiveUserId, ownerInitiated, { ...input, delivery, kind }, parts, opts);
+    return this.enqueueTurn(call, session, effectiveUserId, runApprovalMode(session.approvalMode, ownerInitiated),
+      { ...input, delivery, kind }, parts, opts);
   }
 
   // A provider can finish only a job returned by its own successful tool call.
@@ -1268,10 +1271,10 @@ export class WindlineAgent {
     const status = data.status === "exited" && data.exitCode !== null ? `exit code ${data.exitCode}` : data.status;
     this.store.db.transaction(() => {
       const job = this.store.db.query(`
-        SELECT b.*, m.session_id, m.caller, m.reverted FROM background_tools b
+        SELECT b.*, m.session_id, m.run_id, m.caller, m.reverted FROM background_tools b
         JOIN messages m ON m.id = b.intent_id WHERE b.provider = ? AND b.job_id = ?
       `).get(emitter, jobId) as {
-        intent_id: string; session_id: string; caller: string; tool_name: string; trigger_json: string | null; reverted: number;
+        intent_id: string; session_id: string; run_id: string; caller: string; tool_name: string; trigger_json: string | null; reverted: number;
       } | null;
       if (!job) return;
       this.store.db.query("DELETE FROM background_tools WHERE intent_id = ?").run(job.intent_id);
@@ -1279,13 +1282,30 @@ export class WindlineAgent {
       if (!session || session.status !== "active" || job.reverted) return;
       const triggerContext = job.trigger_json ? JSON.parse(job.trigger_json) as TriggerExecutionContext : undefined;
       const parts = [{ type: "text" as const, text: `Background ${job.tool_name} job ${jobId} finished (${status}).` }];
-      this.enqueueTurn({ caller: job.caller }, session, triggerContext?.triggerOwnerUserId ?? session.ownerUserId, false,
+      const chain = !triggerContext && session.approvalMode === "bypass"
+        ? this.liveBypassRuns(session.id, job.run_id) : undefined;
+      const mode = chain ? "bypass" : runApprovalMode(session.approvalMode, false);
+      const next = this.enqueueTurn({ caller: job.caller }, session, triggerContext?.triggerOwnerUserId ?? session.ownerUserId, mode,
         { sessionId: session.id, parts, triggerContext, untrusted: true, delivery: "interrupt", kind: "internal" }, parts);
+      chain?.add(next.runId);
     })();
   }
 
+  private liveBypassRuns(sessionId: string, originRunId: string): Set<string> | undefined {
+    const chain = this.bypassRuns.get(sessionId);
+    if (!chain?.has(originRunId)) return;
+    // Sibling jobs can finish after the interrupted run stops but before its
+    // replacement starts. A cancelled or idle turn must not confer Bypass.
+    const active = this.activeRuns.get(sessionId);
+    const live = this.store.db.query(`
+      SELECT id, status FROM runs WHERE session_id = ? AND status IN ('queued', 'running')
+    `).all(sessionId) as { id: string; status: "queued" | "running" }[];
+    return live.some(run => chain.has(run.id) &&
+      (run.status === "queued" || (active?.runId === run.id && !active.controller.signal.aborted))) ? chain : undefined;
+  }
+
   private enqueueTurn(
-    call: CallInfo, session: Session, effectiveUserId: string, ownerInitiated: boolean,
+    call: CallInfo, session: Session, effectiveUserId: string, approvalMode: ApprovalMode,
     input: SendMessageInput & { delivery: "queue" | "interrupt"; kind: "user" | "internal" },
     parts: MessagePart[], opts?: SendMessageOptions,
   ): SendMessageResult {
@@ -1341,7 +1361,7 @@ export class WindlineAgent {
       messageId,
       JSON.stringify({
         inputId,
-        approvalMode: runApprovalMode(session.approvalMode, ownerInitiated),
+        approvalMode,
         ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
         ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
         effectiveUserId,
@@ -3222,6 +3242,7 @@ export class WindlineAgent {
         this.warn(`Failed to mark queued runs as failed for session=${sessionId}.`);
       }
     }).finally(() => {
+      this.bypassRuns.delete(sessionId);
       if (this.workers.get(sessionId) === worker) this.workers.delete(sessionId);
       if (!failed && !this.closing && this.hasQueuedRuns(sessionId)) this.scheduleDrain(sessionId);
     });
@@ -3240,6 +3261,7 @@ export class WindlineAgent {
       this.store.db.query("DELETE FROM queue WHERE id = ?").run(row.id);
       const run = getRunRow(this.store.db, row.run_id);
       if (!run || run.status !== "queued") continue;
+      if (!this.bypassRuns.get(sessionId)?.has(row.run_id)) this.bypassRuns.delete(sessionId);
       try {
         if (row.kind === "turn") await this.runTurn(row, run);
         else await this.runQueuedTool(row, run);
@@ -4366,6 +4388,7 @@ export class WindlineAgent {
       return { runId: queue.run_id, outcome: "cancelled", errorCode: "cancelled" };
     }
     const controller = new AbortController();
+    const approvalMode = queuedApprovalMode(session.approvalMode, payload.approvalMode);
     const active: ActiveRun = {
       runId: queue.run_id,
       controller,
@@ -4373,9 +4396,12 @@ export class WindlineAgent {
       toolCalls: new Map(),
       ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
       ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
-      approvalMode: queuedApprovalMode(session.approvalMode, payload.approvalMode),
+      approvalMode,
     };
     this.activeRuns.set(session.id, active);
+    if (approvalMode === "bypass" && !this.bypassRuns.has(session.id)) {
+      this.bypassRuns.set(session.id, new Set([queue.run_id]));
+    }
     this.pendingTurnStarts.delete(queue.run_id);
     const startedAt = nowIso();
     this.store.db.query(`
