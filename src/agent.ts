@@ -4356,8 +4356,32 @@ export class WindlineAgent {
     this.store.db.query(`
       UPDATE runs SET status = 'running', started_at = ?, inference_provider = ?, model_json = ? WHERE id = ?
     `).run(startedAt, model.provider, JSON.stringify(model), queue.run_id);
-    let streamedText = "";
-    let streamedReasoning = "";
+    // Keep dialogue on the correct side of each tool call in the saved transcript.
+    let outputParts: MessagePart[] = [];
+    let streamedText = false;
+    let streamedReasoning = false;
+    const appendOutput = (type: "text" | "reasoning", text: string) => {
+      if (!text) return;
+      const last = outputParts.at(-1);
+      if (last?.type === type) last.text += text;
+      else outputParts.push({ type, text });
+      if (type === "text") streamedText = true;
+      else streamedReasoning = true;
+    };
+    const saveOutput = (aborted = false, allowEmpty = false) => {
+      if (!outputParts.length && !allowEmpty) return;
+      this.store.insertMessage({
+        sessionId: session.id,
+        role: "assistant",
+        kind: "internal",
+        caller: this.context.name,
+        ownerUserId: session.ownerUserId,
+        runId: queue.run_id,
+        parts: outputParts,
+        aborted,
+      });
+      outputParts = [];
+    };
     let streamedUsage = false;
     let result: InferenceRunResult | undefined;
     let errorMessage: string | undefined;
@@ -4444,14 +4468,17 @@ export class WindlineAgent {
             ...(bridge ? {
               tools: {
                 list: bridge.list,
-                call: (id, name, input, signal) => bridge.call(
-                  id, name, input, AbortSignal.any([signal, attempt.signal]),
-                ),
+                call: (id, name, input, signal) => {
+                  // Some providers invoke the bridge without emitting tool_call_start.
+                  if (!attempt.signal.aborted) saveOutput();
+                  return bridge.call(id, name, input, AbortSignal.any([signal, attempt.signal]));
+                },
               },
             } : {}),
             onEvent: (event) => {
               if (event.type === "usage") streamedUsage = true;
               if (event.type === "compaction") reports.push(event.report);
+              if (event.type === "tool_call_start") saveOutput();
               this.persistNativeToolDelta(session, runRow, event);
               let toolProvider: string | undefined;
               if ((event.type === "tool_call_start" || event.type === "tool_call_end") &&
@@ -4473,7 +4500,7 @@ export class WindlineAgent {
                   }
                 }
               }
-              this.onInferenceEvent(queue, event, session, runRow.caller, toolProvider, (text) => { streamedText += text; }, (text) => { streamedReasoning += text; });
+              this.onInferenceEvent(queue, event, session, runRow.caller, toolProvider, appendOutput);
             },
           });
           result = inferenceResult;
@@ -4515,8 +4542,9 @@ export class WindlineAgent {
           this.compactingSessions.delete(session.id);
         }
         retriedOverflow = true;
-        streamedText = "";
-        streamedReasoning = "";
+        outputParts = [];
+        streamedText = false;
+        streamedReasoning = false;
         streamedUsage = false;
         result = undefined;
         errorCode = undefined;
@@ -4533,11 +4561,13 @@ export class WindlineAgent {
             : "provider_error";
     }
 
-    const text = streamedText || result?.text || "";
-    const reasoning = streamedReasoning || result?.reasoning || "";
-    if (!streamedText && result?.text) safeCallback(this.callbacks.get(queue.run_id), { type: "text_delta", text: result.text });
     if (!streamedReasoning && result?.reasoning) {
+      outputParts.unshift({ type: "reasoning", text: result.reasoning });
       safeCallback(this.callbacks.get(queue.run_id), { type: "reasoning_delta", text: result.reasoning });
+    }
+    if (!streamedText && result?.text) {
+      outputParts.push({ type: "text", text: result.text });
+      safeCallback(this.callbacks.get(queue.run_id), { type: "text_delta", text: result.text });
     }
     if (!streamedUsage && result?.usage) safeCallback(this.callbacks.get(queue.run_id), { type: "usage", usage: result.usage });
     const lifecycleError = active.lifecycleError;
@@ -4552,21 +4582,7 @@ export class WindlineAgent {
       : result?.reason === "error" || errorMessage
         ? "failed"
         : "completed";
-    const outputParts: MessagePart[] = [];
-    if (text) outputParts.push({ type: "text", text });
-    if (reasoning) outputParts.push({ type: "reasoning", text: reasoning });
-    if (outputParts.length > 0 || outcome === "completed") {
-      this.store.insertMessage({
-        sessionId: session.id,
-        role: "assistant",
-        kind: "internal",
-        caller: this.context.name,
-        ownerUserId: session.ownerUserId,
-        runId: queue.run_id,
-        parts: outputParts,
-        aborted: outcome === "cancelled" || lifecycleError !== undefined,
-      });
-    }
+    saveOutput(outcome === "cancelled" || lifecycleError !== undefined, outcome === "completed");
     const endedAt = nowIso();
     this.store.db.query(`
       UPDATE runs SET status = ?, outcome = ?, usage_json = ?, effort_used = ?, error_code = ?, error = ?, ended_at = ?
@@ -4685,16 +4701,15 @@ export class WindlineAgent {
     session: Session,
     caller: string,
     toolProvider: string | undefined,
-    addText: (text: string) => void,
-    addReasoning: (text: string) => void,
+    appendOutput: (type: "text" | "reasoning", text: string) => void,
   ): void {
     const callback = this.callbacks.get(queue.run_id);
     if (event.type === "text_delta") {
-      addText(event.text);
+      appendOutput("text", event.text);
       this.emitTurnDelta(queue, session, caller, { type: "text_progress", charCount: event.text.length });
       safeCallback(callback, event);
     } else if (event.type === "reasoning_delta") {
-      addReasoning(event.text);
+      appendOutput("reasoning", event.text);
       this.emitTurnDelta(queue, session, caller, { type: "reasoning_progress", charCount: event.text.length });
       safeCallback(callback, event);
     } else if (event.type === "usage") {

@@ -349,3 +349,31 @@ test("deferred calls fail closed if the provider replaces the tool during approv
     },
   });
 });
+
+test("saves dialogue and reasoning in order around native and bridged calls", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "Inspect" }]);
+    const { options, finish } = await controlled.waitForCall(0);
+    const emit = options.onEvent!;
+    emit({ type: "text_delta", text: "First " });
+    emit({ type: "text_delta", text: "check." });
+    emit({ type: "reasoning_delta", text: "Thinking" });
+    const native = { name: "read", callId: "file", mediation: "native" } as const;
+    emit({ ...native, type: "tool_call_start", input: {} });
+    emit({ ...native, type: "tool_call_end", result: toolOutput });
+    emit({ type: "text_delta", text: "Second check." });
+    await options.tools!.call("search", "lookup", {}, options.signal!);
+    emit({ type: "text_delta", text: "Done." });
+    finish({ reason: "stop", text: "First check.Second check.Done.", reasoning: "Thinking" });
+    await turn.done;
+    const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+    expect(messages.flatMap(m => m.parts).map(p => "text" in p ? p.text : p.type)).toEqual([
+      "Inspect", "First check.", "Thinking", "tool_call", "tool_result",
+      "Second check.", "tool_call", "tool_result", "Done.",
+    ]);
+  }, { [model.provider]: controlled.provider }, {
+    tools: { catalog: toolProvider("catalog", async () => toolOutput) }, approveTools: true,
+  });
+});
