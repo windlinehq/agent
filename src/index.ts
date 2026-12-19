@@ -1,7 +1,6 @@
 import type {
   AgentInteractionEvent,
   AgentScope,
-  AgentScopeProvider,
   ContextTransformRulesChangedEvent,
   CallInfo,
   EventEnd,
@@ -196,6 +195,7 @@ function lifecycleHook(eventName: "core:PluginKIA" | "core:PluginMIA" | "core:Pl
   };
 }
 
+type AgentScopeProvider = ReturnType<WindlineAgent["scope"]>;
 const methodNames = [
   "createProject",
   "listProjects",
@@ -204,6 +204,8 @@ const methodNames = [
   "deleteProject",
   "createSession",
   "listSessions",
+  "listSubagents",
+  "readSubagent",
   "getSession",
   "getSessionOwner",
   "updateSession",

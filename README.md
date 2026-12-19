@@ -74,6 +74,8 @@ For shell jobs, the same provider emits `tools@1:ToolJobFinished` with `{jobId, 
 
 For a child session, the spawning provider returns the child's run ID as `backgroundJobId` for each prompt or follow-up. Agent checks the provider, parent session and sending parent run, then delivers the child's final text or failure details directly to the parent. Cancelled runs clear the registration silently. User messages sent directly in the child session stay separate.
 
+The spawning provider can also call `listSubagents` and `readSubagent` on `agent@1` with the current `parentSessionId` and `parentRunId`. These Windline Agent extensions require `agent.subagents.spawn` and an active parent run. They expose only the provider's direct children with the same owner and project. Trigger grants must permit reading the child. Transcript pages use the configured context transforms and exclude reverted messages, reasoning and image bytes.
+
 If a tool explicitly stops a job, the provider can return `stoppedBackgroundJobId` in the successful tool result and skip the completion event. Agent clears the matching registration for that provider and session without interrupting the turn.
 
 Agent consumes the registration once and sends an internal completion message to the original session with interrupt delivery. An idle session starts a turn. A busy one stops its current turn first. Agent ignores unmatched jobs and results that were reverted, archived or deleted.

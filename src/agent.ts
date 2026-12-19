@@ -125,6 +125,7 @@ type ToolAccess = {
   effectiveUserId: string;
   triggerContext?: TriggerExecutionContext;
 };
+type SubagentQuery = { parentSessionId: string; parentRunId: string; limit?: number };
 type ModelCatalogOverride = {
   provider: string;
   id: string;
@@ -410,7 +411,7 @@ export class WindlineAgent {
     return this.closePromise;
   }
 
-  scope(): AgentScopeProvider {
+  scope(): AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent"> {
     return {
       createProject: (call, input) => {
         this.requireDelegatedPermission(call, input.delegation, "agent.projects.write");
@@ -434,6 +435,8 @@ export class WindlineAgent {
       },
       createSession: (call, input) => this.createSession(call, input),
       listSessions: (call, filter) => this.listSessions(call, filter),
+      listSubagents: (call, query) => this.listSubagents(call, query),
+      readSubagent: (call, query) => this.readSubagent(call, query),
       getSession: (call, sessionId, opts) => {
         this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
         return this.getSession(sessionId, opts);
@@ -1184,7 +1187,11 @@ export class WindlineAgent {
   }
 
   private getSessionState(sessionId: string, opts: AgentAuthOptions): Promise<SessionState> {
-    const session = this.sessionForUser(sessionId, opts?.delegation);
+    return Promise.resolve(this.sessionState(this.sessionForUser(sessionId, opts?.delegation)));
+  }
+
+  private sessionState(session: Session): SessionState {
+    const sessionId = session.id;
     const running = this.store.db.query(`
       SELECT id FROM runs WHERE session_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1
     `).get(sessionId) as { id: string } | null;
@@ -1201,7 +1208,7 @@ export class WindlineAgent {
     const interactions = [...this.pendingInteractions.values()]
       .filter((pending) => pending.sessionId === sessionId && pending.expiresAt > Date.now())
       .map((pending) => pending.event);
-    return Promise.resolve({
+    return {
       session,
       ...(effectiveModel ? { effectiveModel } : {}),
       ...(running ? { activeRunId: running.id } : {}),
@@ -1216,7 +1223,103 @@ export class WindlineAgent {
       ...(last ? { lastUsage: JSON.parse(last.usage_json) as SessionState["lastUsage"] } : {}),
       ...(lastRun ? { lastRun } : {}),
       ...(interactions.length > 0 ? { interactions } : {}),
+    };
+  }
+
+  private subagentAccess(call: CallInfo, query: SubagentQuery) {
+    this.requirePrincipalPermission(call, "agent.subagents.spawn");
+    const parent = this.store.getSession(query.parentSessionId);
+    const active = this.activeRuns.get(query.parentSessionId);
+    const run = getRunRow(this.store.db, query.parentRunId);
+    if (!parent || !active || active.runId !== query.parentRunId || active.controller.signal.aborted ||
+        run?.status !== "running" || run.session_id !== parent.id) {
+      throw new PermissionDeniedError("An active run on the parent session is required.");
+    }
+    if (query.limit !== undefined && (!Number.isInteger(query.limit) || query.limit < 1 || query.limit > 100)) {
+      throw new RangeError("Limit must be between 1 and 100.");
+    }
+    const checkRead = (child: Session) => {
+      if (active.triggerContext) {
+        this.requireEffectivePermission(parent, active.triggerContext.triggerOwnerUserId, run.caller,
+          active.triggerContext, `agent.sessions.${child.id}.read`);
+      }
+    };
+    return { parent, checkRead };
+  }
+
+  private subagentStatus(child: Session) {
+    const { effectiveModel, lastRun, activeRunId, queuedInputs, compacting, interactions } = this.sessionState(child);
+    const status = child.status === "archived" ? "archived"
+      : interactions?.length ? "waiting"
+      : compacting ? "compacting"
+      : activeRunId ? "running"
+      : queuedInputs.length ? "queued"
+      : lastRun?.status ?? "idle";
+    return {
+      sessionId: child.id, title: child.title, model: effectiveModel, status, activeRunId,
+      queuedCount: queuedInputs.length, updatedAt: child.updatedAt,
+      ...(lastRun && { lastRun: { runId: lastRun.runId, status: lastRun.status, errorCode: lastRun.errorCode } }),
+    };
+  }
+
+  listSubagents(call: CallInfo, query: SubagentQuery & { cursor?: string }) {
+    const { parent, checkRead } = this.subagentAccess(call, query);
+    const page = this.store.listSessions({
+      parentSessionId: parent.id, ownerUserId: parent.ownerUserId, projectId: parent.projectId,
+      spawnedBy: call.caller, limit: query.limit ?? 25, cursor: parseCursor(query.cursor),
     });
+    page.sessions.forEach(checkRead);
+    return {
+      subagents: page.sessions.map(child => this.subagentStatus(child)),
+      ...(page.nextCursor && { nextCursor: formatCursor(page.nextCursor) }),
+    };
+  }
+
+  async readSubagent(call: CallInfo, query: SubagentQuery & { sessionId: string; beforeSeq?: number; afterSeq?: number }) {
+    const { parent, checkRead } = this.subagentAccess(call, query);
+    const child = this.store.getSession(query.sessionId);
+    if (!child || !this.isSubagent(call, parent, child)) {
+      throw new PermissionDeniedError("This session is not a subagent of the calling session.");
+    }
+    checkRead(child);
+    const { beforeSeq, afterSeq, limit = 20 } = query;
+    if ((beforeSeq !== undefined && (!Number.isSafeInteger(beforeSeq) || beforeSeq < 1 || afterSeq !== undefined)) ||
+        (afterSeq !== undefined && (!Number.isSafeInteger(afterSeq) || afterSeq < 0))) {
+      throw new RangeError("Supply either a positive beforeSeq or a non-negative afterSeq.");
+    }
+    const rows = this.store.getMessages(child.id, {
+      afterSeq, beforeSeq: afterSeq === undefined ? beforeSeq ?? Number.MAX_SAFE_INTEGER : undefined,
+      limit: limit + 1, includeReverted: false,
+    });
+    const next: { nextBeforeSeq?: number; nextAfterSeq?: number } = {};
+    if (rows.length > limit) {
+      if (afterSeq === undefined) {
+        rows.shift();
+        next.nextBeforeSeq = rows[0].seq;
+      } else {
+        rows.pop();
+        next.nextAfterSeq = rows.at(-1)!.seq;
+      }
+    }
+    const status = this.subagentStatus(child);
+    const messages = await Promise.all(rows.map(async row => {
+      const parts = await this.transformHandoffParts(row.role, row.parts, this.transformSnapshot);
+      return {
+        seq: row.seq, role: row.role, kind: row.kind, runId: row.runId, createdAt: row.createdAt,
+        aborted: row.aborted, untrusted: row.untrusted,
+        parts: parts.filter(part => part.type !== "reasoning").map(part => {
+          if (part.type !== "tool_result") return part;
+          return { ...part, content: part.content.map(item =>
+            item.type === "image" ? { type: item.type, mimeType: item.mimeType } : item) };
+        }),
+      };
+    }));
+    return { ...status, messages, ...next };
+  }
+
+  private isSubagent(call: CallInfo, parent: Session, child: Session): boolean {
+    return child.parentSessionId === parent.id && !!child.parentRunId && child.caller === call.caller &&
+      child.ownerUserId === parent.ownerUserId && child.projectId === parent.projectId;
   }
 
   private async sendMessage(call: CallInfo, input: SendMessageInput, opts?: SendMessageOptions): Promise<SendMessageResult> {
@@ -1240,8 +1343,7 @@ export class WindlineAgent {
       const parent = parentRun && this.store.getSession(parentRun.session_id);
       session = this.store.getSession(input.sessionId)!;
       if (!parentRun || parentRun.status !== "running" || !parent || !session || session.status !== "active" ||
-          session.parentSessionId !== parent.id || !session.parentRunId || session.caller !== call.caller ||
-          session.ownerUserId !== parent.ownerUserId || session.projectId !== parent.projectId) {
+          !this.isSubagent(call, parent, session)) {
         throw new PermissionDeniedError("Only an active parent run can message its own subagent in this project.");
       }
       parentRunId = parentRun.id;

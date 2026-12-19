@@ -418,6 +418,7 @@ export class AgentStore {
     ownerUserId?: string;
     projectId?: string;
     parentSessionId?: string;
+    spawnedBy?: string;
     status?: SessionStatus;
     limit: number;
     cursor?: { createdAt: string; id: string };
@@ -435,6 +436,10 @@ export class AgentStore {
     if (options.parentSessionId !== undefined) {
       clauses.push("parent_session_id = ?");
       values.push(options.parentSessionId);
+    }
+    if (options.spawnedBy !== undefined) {
+      clauses.push("parent_run_id IS NOT NULL AND caller = ?");
+      values.push(options.spawnedBy);
     }
     if (options.status !== undefined) {
       clauses.push("status = ?");
