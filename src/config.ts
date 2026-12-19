@@ -362,30 +362,26 @@ async function describeModels(
   }
   const hidden = new Set(safeConfiguredStringList(values, "hiddenModels"));
   const visible = [...byKey.values()].sort((a, b) => modelKey(a.provider, a.id).localeCompare(modelKey(b.provider, b.id)));
-  const selectedModels = ["defaultModel", "utilityModel", "summarizerModel"].flatMap((key) => {
+  const selectedModels = new Set(["defaultModel", "utilityModel", "summarizerModel"].flatMap((key) => {
     const value = values[key];
     return isRecord(value) && typeof value.provider === "string" && typeof value.model === "string"
-      ? [{ provider: value.provider, model: value.model }]
+      ? [modelKey(value.provider, value.model)]
       : [];
-  });
-  const refs = new Map<string, ConfigOption>();
+  }));
+  const modelRefs: ConfigOption[] = [];
   for (const model of visible) {
     const key = modelKey(model.provider, model.id);
-    if (!visibleByMetadata(model) || (hidden.has(key) && !selectedModels.some((selected) =>
-      selected.provider === model.provider && selected.model === model.id))) continue;
-    refs.set(key, {
-      value: { provider: model.provider, model: model.id },
-      label: `${model.provider}/${model.id} - ${model.label}`,
-    });
-  }
-  for (const selected of selectedModels) {
-    const key = modelKey(selected.provider, selected.model);
-    const model = byKey.get(key);
-    if (refs.has(key) || !model || !modelRunAllowed(context, selected.provider, userId)) continue;
-    refs.set(key, {
-      value: selected,
-      label: `${selected.provider}/${selected.model} - ${model.label}`,
-    });
+    if ((!visibleByMetadata(model) || hidden.has(key)) && !selectedModels.has(key)) continue;
+    const base = { provider: model.provider, model: model.id };
+    const label = `${key} - ${model.label}`;
+    const efforts = REASONING_EFFORTS.filter(effort => Array.isArray(model.efforts) && model.efforts.includes(effort));
+    // The whole ModelRef is one selection, including optional provider-specific controls.
+    for (const effort of [undefined, ...efforts]) {
+      const value = effort ? { ...base, effort } : base;
+      const title = effort ? `${label} · ${effort}` : label;
+      modelRefs.push({ value, label: title });
+      if (model.supportsFast === true) modelRefs.push({ value: { ...value, fast: true }, label: `${title} · Fast` });
+    }
   }
   const modelKeys = visible.map((model): ConfigOption => {
     const key = modelKey(model.provider, model.id);
@@ -396,7 +392,7 @@ async function describeModels(
     };
   });
   return {
-    modelRefs: [...refs.values()].sort((a, b) => a.label.localeCompare(b.label)),
+    modelRefs,
     modelKeys: modelKeys.sort((a, b) => a.label.localeCompare(b.label)),
   };
 }

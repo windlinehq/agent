@@ -18,12 +18,18 @@ test("config descriptions provide permission-checked model and operator-exposed 
         exposedTools: ["visible/lookup"],
         hiddenTools: ["visible/lookup"],
         hiddenModels: [`${model.provider}/${model.model}`],
-        modelCatalog: { custom: [{ ...catalogModel, id: "custom-model", label: "Custom model" }] },
+        modelCatalog: { custom: [{ ...catalogModel, id: "custom-model", label: "Custom model", efforts: ["max"], supportsFast: true }] },
       },
     });
     expect(details.options?.modelRefs).toContainEqual(expect.objectContaining({
       value: { provider: model.provider, model: "custom-model" },
     }));
+    expect(details.options?.modelRefs?.map(({ value }) => value)).toEqual([
+      { provider: model.provider, model: "custom-model" },
+      { provider: model.provider, model: "custom-model", fast: true },
+      { provider: model.provider, model: "custom-model", effort: "max" },
+      { provider: model.provider, model: "custom-model", effort: "max", fast: true },
+    ]);
     expect(details.options?.modelKeys?.map(({ value }) => value)).toContain(`${model.provider}/${model.model}`);
     expect(details.options?.toolNames?.map(({ value }) => value)).toEqual(["visible/lookup"]);
     expect(details.options).not.toHaveProperty("approvalTargets");
