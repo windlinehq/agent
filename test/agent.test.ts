@@ -41,6 +41,7 @@ test("migrates legacy compactions to owner/provider metadata and nullable summar
     db.close();
 
     const migrated = await AgentStore.open(dataDir);
+    expect(migrated.getProject("p")).not.toHaveProperty("icon");
     expect(migrated.getSession("s")?.approvalMode).toBe("manual");
     expect(migrated.db.query("PRAGMA table_info(sessions)").all()).toContainEqual(
       expect.objectContaining({ name: "parent_run_id" }),

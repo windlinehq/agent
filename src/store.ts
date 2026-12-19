@@ -14,11 +14,15 @@ import type {
   TokenUsage,
   ToolResult,
 } from "@windline/sdk";
+import type { ProjectIcon } from "./project-icon.js";
+
+type StoredProject = Project & { icon?: ProjectIcon };
 
 type ProjectRow = {
   id: string;
   name: string;
   workspace_dir: string;
+  icon_json: string | null;
   default_model_json: string | null;
   metadata_json: string | null;
   created_at: string;
@@ -98,6 +102,7 @@ const schema = `
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     workspace_dir TEXT NOT NULL,
+    icon_json TEXT,
     default_model_json TEXT,
     metadata_json TEXT,
     created_at TEXT NOT NULL,
@@ -261,6 +266,9 @@ export class AgentStore {
       db.exec(schema);
       AgentStore.migrateCompactions(db);
       AgentStore.migrateSessions(db);
+      if (!db.query("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'icon_json'").get()) {
+        db.exec("ALTER TABLE projects ADD COLUMN icon_json TEXT");
+      }
     } catch (error) {
       db.close();
       throw error;
@@ -338,12 +346,12 @@ export class AgentStore {
     this.db.close();
   }
 
-  getProject(id: string): Project | null {
+  getProject(id: string): StoredProject | null {
     const row = this.db.query("SELECT * FROM projects WHERE id = ?").get(id) as ProjectRow | null;
     return row ? this.projectFromRow(row) : null;
   }
 
-  listProjects(): Project[] {
+  listProjects(): StoredProject[] {
     const rows = this.db.query("SELECT * FROM projects ORDER BY created_at, id").all() as ProjectRow[];
     return rows.map((row) => this.projectFromRow(row));
   }
@@ -352,17 +360,19 @@ export class AgentStore {
     id: string;
     name: string;
     workspaceDir: string;
+    icon?: ProjectIcon;
     defaultModel?: ModelRef;
     metadata?: Record<string, unknown>;
-  }): Project {
+  }): StoredProject {
     const now = nowIso();
     this.db.query(`
-      INSERT INTO projects (id, name, workspace_dir, default_model_json, metadata_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO projects (id, name, workspace_dir, icon_json, default_model_json, metadata_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id,
       input.name,
       resolve(input.workspaceDir),
+      encodeJson(input.icon),
       encodeJson(input.defaultModel),
       encodeJson(input.metadata),
       now,
@@ -374,19 +384,21 @@ export class AgentStore {
   updateProject(id: string, patch: {
     name?: string;
     workspaceDir?: string;
+    icon?: ProjectIcon | null;
     defaultModel?: ModelRef;
     metadata?: Record<string, unknown>;
-  }): Project {
+  }): StoredProject {
     const current = this.getProject(id);
     if (!current) throw new Error(`Project ${JSON.stringify(id)} was not found.`);
     const updated = nowIso();
     this.db.query(`
       UPDATE projects
-      SET name = ?, workspace_dir = ?, default_model_json = ?, metadata_json = ?, updated_at = ?
+      SET name = ?, workspace_dir = ?, icon_json = ?, default_model_json = ?, metadata_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
       patch.name ?? current.name,
       patch.workspaceDir === undefined ? current.workspaceDir : resolve(patch.workspaceDir),
+      encodeJson(patch.icon === undefined ? current.icon : patch.icon ?? undefined),
       encodeJson(patch.defaultModel === undefined ? current.defaultModel : patch.defaultModel),
       encodeJson(patch.metadata === undefined ? current.metadata : patch.metadata),
       updated,
@@ -714,13 +726,15 @@ export class AgentStore {
     `).run(id, sessionId, projectId, content);
   }
 
-  private projectFromRow(row: ProjectRow): Project {
+  private projectFromRow(row: ProjectRow): StoredProject {
+    const icon = parseJson<ProjectIcon>(row.icon_json);
     const defaultModel = parseJson<ModelRef>(row.default_model_json);
     const metadata = parseJson<Record<string, unknown>>(row.metadata_json);
     return {
       id: row.id,
       name: row.name,
       workspaceDir: row.workspace_dir,
+      ...(icon ? { icon } : {}),
       ...(defaultModel ? { defaultModel } : {}),
       ...(metadata ? { metadata } : {}),
       createdAt: row.created_at,

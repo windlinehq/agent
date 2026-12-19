@@ -85,6 +85,7 @@ import type {
 import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, inferencePermissions, type PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
+import { projectIcon } from "./project-icon.js";
 import { AgentSettings } from "./settings.js";
 import { ToolSearchIndex } from "./tool-search.js";
 import { buildToolCatalog, isDeferred, searchTools, validToolArguments, type ResolvedTool, type TurnToolCatalog } from "./tool-discovery.js";
@@ -722,7 +723,7 @@ export class WindlineAgent {
     return session;
   }
 
-  private async createProject(input: CreateProjectInput): Promise<Project> {
+  private async createProject(input: CreateProjectInput & { icon?: unknown }): Promise<Project> {
     this.verify(input.delegation);
     validateString(input.name, "Project name");
     const workspaceDir = await this.validateWorkspaceDir(input.workspaceDir);
@@ -730,6 +731,7 @@ export class WindlineAgent {
     return this.store.createProject({
       id: newId(),
       name: input.name.trim(),
+      ...(input.icon === undefined ? {} : { icon: projectIcon(input.icon) }),
       workspaceDir,
       ...(input.defaultModel ? { defaultModel: input.defaultModel } : {}),
       ...(input.metadata ? { metadata: input.metadata } : {}),
@@ -746,12 +748,14 @@ export class WindlineAgent {
     return Promise.resolve(this.store.getProject(projectId));
   }
 
-  private async updateProject(projectId: string, patch: UpdateProjectPatch, opts: AgentAuthOptions): Promise<Project> {
+  private async updateProject(projectId: string, patch: UpdateProjectPatch & { icon?: unknown }, opts: AgentAuthOptions): Promise<Project> {
     this.verify(opts?.delegation);
     if (patch.name !== undefined) validateString(patch.name, "Project name");
-    const normalizedPatch = patch.workspaceDir === undefined
-      ? patch
-      : { ...patch, workspaceDir: await this.validateWorkspaceDir(patch.workspaceDir) };
+    const normalizedPatch = {
+      ...patch,
+      icon: patch.icon === undefined || patch.icon === null ? patch.icon : projectIcon(patch.icon),
+      workspaceDir: patch.workspaceDir === undefined ? undefined : await this.validateWorkspaceDir(patch.workspaceDir),
+    };
     validateModel(patch.defaultModel);
     return this.store.db.transaction(() => {
       if (normalizedPatch.workspaceDir !== undefined && normalizedPatch.workspaceDir !== this.store.getProject(projectId)?.workspaceDir) {

@@ -139,6 +139,8 @@ Clients can read an attachment with `getMessageFile(sessionId, messageId, blobId
 
 A project supplies a default host working directory. Each plugin decides how to use it. Remove the obsolete `allowedWorkspaceRoots` setting when upgrading. Agent accepts an absolute folder and resolves symlinks. It rejects changes to the folder while any project session is busy and refuses to delete projects containing sessions, including archived sessions.
 
+Project icons are shared through `agent@1`. Pass `icon: { mimeType, data, monochrome? }` to `createProject` or `updateProject`. Use standard base64 for SVG, PNG or WebP data up to 64 KiB decoded. Set `monochrome` for artwork that should follow the text color. Omit `icon` on updates to keep it or pass `null` to remove it. Project read and write permissions apply.
+
 Moving an idle session keeps its transcript, attachments and parent links. Project search follows the session. Changing the project or its directory cancels pending automatic job wakeups. Shell jobs remain available to poll in the same session and continue in their original directories.
 
 Use `updateSession` with `parentSessionId` to nest an idle session, or pass `null` to detach it. The caller needs write access to the session and the new parent. The parent must be in the same project. Agent rejects cycles and changes during an active originating parent run. Reparenting clears the previous parent run association and preserves fork history.
