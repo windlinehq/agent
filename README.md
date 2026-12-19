@@ -127,6 +127,10 @@ Claude Code and OpenCode ask before each enabled built-in call. OpenCode discove
 
 Surfaces receive `agent@1:AgentInteraction` after `PreAgentInteraction` admits the prompt. Reply with `respondToInteraction` using the interaction ID, session ID, run ID, operation reference, delegation proof and an explicit `approved` boolean. The session owner or a user with session write access can respond. The default timeout is five minutes, configurable with `interactionTimeoutMs`.
 
+A successful `tools@1` provider can return `attachments: [{ name, mimeType, data }]` alongside its model-facing `content`. Use a filename without directories and standard base64 data. Agent accepts up to 10 files, 20 MiB each and 50 MiB combined per call. This works for model calls and `runToolInSession`. Failed, cancelled or invalid results publish no files.
+
+Agent stores the files as an assistant message in the same run as the tool result. The bytes stay out of run records, model responses and future inference handoffs. Later turns see the name and size. With Windline Files installed, expose `windline-files/attach` to send snapshots of workspace files. The usual tool permissions and approvals apply. Anyone who can read the session can read the copies.
+
 Clients can read an attachment with `getMessageFile(sessionId, messageId, blobId, opts)`. Agent checks read access to the session and confirms the exact message contains that file, including messages copied into a fork. `updateSession` accepts `projectId` to move an idle session; the caller needs session write access and `agent.projects.write` for the destination. Moves preserve parent session and fork links and fail while the session has active or queued work or compaction.
 
 Use `updateSession` with `parentSessionId` to nest an idle session, or pass `null` to detach it. The caller needs write access to the session and the new parent. The parent must be in the same project. Agent rejects cycles and changes during an active originating parent run. Reparenting clears the previous parent run association and preserves fork history.

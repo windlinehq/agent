@@ -83,7 +83,7 @@ import type {
   UpdateSessionPatch,
 } from "@windline/sdk";
 import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, inferencePermissions, type PluginContext } from "@windline/sdk";
-import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment } from "./store.js";
+import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
 import { AgentSettings } from "./settings.js";
 import { ToolSearchIndex } from "./tool-search.js";
@@ -170,6 +170,7 @@ type ActiveRun = {
   deltaFailureLogged?: boolean;
   timedOut?: boolean;
   toolCalls?: Map<string, ActiveRun>;
+  outputFiles?: Extract<MessagePart, { type: "file" }>[];
 };
 type PendingInteraction = {
   sessionId: string;
@@ -3294,7 +3295,7 @@ export class WindlineAgent {
       this.persistToolCall(session, queue, payload, resolved?.spec.name ?? payload.toolName, resolved?.provider);
     }
 
-    this.persistToolResult(session, queue, payload, result, resolved?.spec.name ?? payload.toolName);
+    this.persistToolResult(session, queue, payload, result, resolved?.spec.name ?? payload.toolName, active.outputFiles);
     const outcome = result.errorCode === "TOOL_TIMEOUT"
       ? "failed"
       : controller.signal.aborted
@@ -3559,9 +3560,21 @@ export class WindlineAgent {
       }
       if (active.tool) active.tool.dispatched = true;
       return this.context.scopes.call("tools@1", resolved.provider, "invokeTool", request) as Promise<ToolResult>;
-    }).then((value) => {
+    }).then(async (value) => {
       if (!value || !Array.isArray(value.content)) return failedToolResult("TOOL_EXECUTION_ERROR", "Tool provider returned an invalid result.");
-      return value;
+      // Accept the optional SDK extension with providers built against 0.2.0 too.
+      const { attachments, ...result } = value as ToolResult & { attachments?: unknown };
+      if (attachments !== undefined && !result.isError && !result.errorCode && !result.cancelled) {
+        try {
+          active.outputFiles = await writeToolAttachments(this.store.blobsDir, attachments, active.controller.signal);
+        } catch (error) {
+          if (active.controller.signal.aborted) throw error;
+          return error instanceof TypeError
+            ? failedToolResult("TOOL_INVALID_OUTPUT", error.message)
+            : failedToolResult("TOOL_EXECUTION_ERROR", "Could not store tool attachments.");
+        }
+      }
+      return result;
     }).catch((error: unknown) => failedToolResult(
       active.controller.signal.aborted ? active.providerError ?? (timedOut ? "TOOL_TIMEOUT" : "TOOL_ABORTED") : "TOOL_EXECUTION_ERROR",
       error instanceof Error ? error.message : String(error),
@@ -3648,26 +3661,36 @@ export class WindlineAgent {
     payload: ToolPayload,
     result: ToolResult,
     name: string,
+    files?: ActiveRun["outputFiles"],
   ): void {
-    const resultMessage = this.store.insertMessage({
+    const common = {
       sessionId: session.id,
-      role: "tool",
-      kind: "internal",
+      kind: "internal" as const,
       ...(payload.untrusted ? { untrusted: true } : {}),
       caller: queue.caller,
       ownerUserId: session.ownerUserId,
       runId: queue.run_id,
-      parts: [{
-        type: "tool_result",
-        callId: payload.callId,
-        name,
-        content: result.content,
-        ...(result.isError ? { isError: true } : {}),
-        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
-        ...(result.cancelled ? { cancelled: true } : {}),
-      }],
-      aborted: result.cancelled === true,
-    });
+    };
+    const resultMessage = this.store.db.transaction(() => {
+      const message = this.store.insertMessage({
+        ...common,
+        role: "tool",
+        parts: [{
+          type: "tool_result",
+          callId: payload.callId,
+          name,
+          content: result.content,
+          ...(result.isError ? { isError: true } : {}),
+          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          ...(result.cancelled ? { cancelled: true } : {}),
+        }],
+        aborted: result.cancelled === true,
+      });
+      if (files?.length && !result.isError && !result.cancelled && !result.errorCode) {
+        this.store.insertMessage({ ...common, caller: this.context.name, role: "assistant", parts: files });
+      }
+      return message;
+    })();
     this.scheduleMessageReindex(resultMessage);
   }
 
@@ -3852,7 +3875,7 @@ export class WindlineAgent {
         }
       }
       for (const part of transformedParts) {
-        if (part.type === "file" && !attachments.has(part.blobId)) attachments.set(part.blobId, part.mimeType);
+        if (row.role !== "assistant" && part.type === "file" && !attachments.has(part.blobId)) attachments.set(part.blobId, part.mimeType);
       }
       entries.push(this.serializeHandoffEntry(row, entries.length + 1, decorations, transformedParts));
     }
@@ -3991,7 +4014,9 @@ export class WindlineAgent {
   ): HandoffEntry {
     const parts: HandoffEntryPart[] = decorations.map((text) => ({ type: "text", text }));
     for (const part of transformedParts) {
-      if (part.type === "file") {
+      if (part.type === "file" && row.role === "assistant") {
+        parts.push({ type: "text", text: `[Attached ${JSON.stringify(part.name)}, ${part.sizeBytes} bytes]` });
+      } else if (part.type === "file") {
         parts.push({
           type: "attachment_ref",
           attachmentId: part.blobId,
@@ -4166,7 +4191,7 @@ export class WindlineAgent {
       if (!resolved) return failedToolResult("TOOL_NOT_FOUND", "Unknown tool.");
       toolActive.tool = { provider: resolved.provider, callId, idempotency: resolved.spec.idempotency };
       const result = await this.runToolThroughEvent(queue, runRow, session, workspaceDir, payload, resolved, toolActive, discovery);
-      this.persistToolResult(session, queue, payload, result, resolved.spec.name);
+      this.persistToolResult(session, queue, payload, result, resolved.spec.name, toolActive.outputFiles);
       const projected = await this.transformHandoffParts("tool", [{
         type: "tool_result",
         callId,

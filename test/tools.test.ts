@@ -377,3 +377,76 @@ test("saves dialogue and reasoning in order around native and bridged calls", as
     tools: { catalog: toolProvider("catalog", async () => toolOutput) }, approveTools: true,
   });
 });
+
+test("tool files survive a restart and fork without sending the bytes back to inference", async () => {
+  const controlled = controlledInference();
+  const file = { name: "report.pdf", mimeType: "application/pdf", data: "AAEC/w==" };
+  const more = { name: "empty.txt", mimeType: "text/plain", data: "" };
+  await withAgent(async ({ scope, reopen }) => {
+    const { session, project } = await createSession(scope);
+    const turn = await send(scope, session.id, [{ type: "text", text: "send the report" }]);
+    const call = await controlled.waitForCall(0);
+    expect(await call.options.tools!.call("deliver", "lookup", {}, call.options.signal!)).toEqual(toolOutput);
+    call.finish({ reason: "stop", text: "Done" });
+    await turn.done;
+    const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+    const output = messages.find(m => m.parts.some(p => p.type === "file"))!;
+    expect(output).toMatchObject({
+      role: "assistant", runId: turn.runId,
+      parts: [{ type: "file", name: file.name, sizeBytes: 4 }, { type: "file", name: more.name, sizeBytes: 0 }],
+    });
+    expect(JSON.stringify([messages, turn.deltas])).not.toContain(file.data);
+    const part = output.parts[0];
+    if (part.type !== "file") throw new Error("Missing report");
+    const next = await send(scope, session.id, [{ type: "text", text: "next" }]);
+    const followup = await controlled.waitForCall(1);
+    expect(JSON.stringify(followup.request)).not.toContain(file.data);
+    expect(followup.request.handoff?.entries.find(e => e.id === output.id)?.parts[0]).toMatchObject({
+      type: "text", text: '[Attached "report.pdf", 4 bytes]',
+    });
+    await expect(followup.options.attachments!.read(part.blobId, followup.options.signal!)).rejects.toThrow("not part");
+    followup.finish({ reason: "stop", text: "Done" });
+    await next.done;
+    const restored = await reopen();
+    expect(await restored.getMessageFile!(surface, session.id, output.id, part.blobId, ownerProof)).toEqual(file);
+    expect(await restored.getMessageFile!(surface, session.id, turn.messageId, part.blobId, ownerProof)).toBeNull();
+    const fork = await restored.forkSession(surface, session.id, {
+      upToMessageId: output.id, projectId: project.id, ...ownerProof,
+    });
+    const copied = (await restored.getSessionMessages(surface, fork.id, ownerProof)).at(-1)!;
+    expect(await restored.getMessageFile!(surface, fork.id, copied.id, part.blobId, ownerProof)).toEqual(file);
+  }, { [model.provider]: controlled.provider }, {
+    approveTools: true,
+    tools: { catalog: toolProvider("catalog", async () => ({ ...toolOutput, attachments: [file, more] })) },
+  });
+});
+
+test("direct tool runs save only successful batches and strip bytes from all run records", async () => {
+  const file = { name: "result.txt", mimeType: "text/plain", data: "c2FtcGxl" };
+  const results = [
+    { ...toolOutput, attachments: [file, { ...file, data: "bad!" }] },
+    { ...toolOutput, attachments: [file], isError: true },
+    { ...toolOutput, attachments: [file], isError: true, cancelled: true },
+    { ...toolOutput, attachments: [file] },
+  ];
+  let ended = Promise.withResolvers<void>();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    for (let index = 0; index < results.length; index++) {
+      ended = Promise.withResolvers<void>();
+      const run = await scope.runToolInSession(surface, {
+        sessionId: session.id, toolName: "lookup", input: { index }, ...ownerProof,
+      });
+      await ended.promise;
+      const saved = await scope.getRun(surface, run.runId, ownerProof);
+      expect(saved?.toolResult).not.toHaveProperty("attachments");
+      if (!index) expect(saved?.toolResult?.errorCode).toBe("TOOL_INVALID_OUTPUT");
+      const messages = await scope.getSessionMessages(surface, session.id, ownerProof);
+      expect(messages.flatMap(m => m.parts).filter(part => part.type === "file")).toHaveLength(index === 3 ? 1 : 0);
+    }
+  }, {}, {
+    approveTools: true,
+    tools: { catalog: toolProvider("catalog", async (_call, request) => results[(request.input as { index: number }).index]) },
+    afterEvent(end) { if (end.envelope.event === "RunEnded") ended.resolve(); },
+  });
+});

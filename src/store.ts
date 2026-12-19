@@ -800,16 +800,57 @@ export function getRunRow(db: Database, runId: string): RunRow | null {
   return db.query("SELECT * FROM runs WHERE id = ?").get(runId) as RunRow | null;
 }
 
-export async function writeAttachment(
-  blobsDir: string,
-  input: { data: string; mimeType: string; name?: string },
-): Promise<Extract<MessagePart, { type: "file" }>> {
-  if (typeof input.data !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input.data)) {
+type AttachmentInput = { data: string; mimeType: string; name?: string };
+
+function validateAttachment(input: AttachmentInput) {
+  if (typeof input.data !== "string" || input.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(input.data)) {
     throw new TypeError("File data must be valid base64.");
   }
   if (typeof input.mimeType !== "string" || input.mimeType.length === 0) {
     throw new TypeError("File mimeType must be a non-empty string.");
   }
+}
+
+export async function writeToolAttachments(blobsDir: string, values: unknown, signal: AbortSignal) {
+  if (!Array.isArray(values) || values.length > 10) throw new TypeError("Expected up to 10 attachments.");
+  let total = 0;
+  const inputs: AttachmentInput[] = [];
+  for (const value of values) {
+    if (!value || typeof value.name !== "string" || !value.name.trim() || value.name.length > 1024 ||
+        /[\\/\x00-\x1f\x7f]/.test(value.name) || typeof value.mimeType !== "string" ||
+        value.mimeType.length > 256 || /[\x00-\x1f\x7f]/.test(value.mimeType)) {
+      throw new TypeError("Invalid attachment name or MIME type.");
+    }
+    const { name, mimeType, data } = value;
+    if (typeof data !== "string" || data.length > 4 * Math.ceil(20 * 1024 * 1024 / 3)) {
+      throw new TypeError("Expected base64 data up to 20 MiB per file.");
+    }
+    const size = Buffer.byteLength(data, "base64");
+    total += size;
+    if (size > 20 * 1024 * 1024 || total > 50 * 1024 * 1024) {
+      throw new TypeError("Attachments exceed 20 MiB per file or 50 MiB in total.");
+    }
+    const input = { name, mimeType, data };
+    validateAttachment(input);
+    inputs.push(input);
+  }
+  const parts = [];
+  for (const input of inputs) {
+    signal.throwIfAborted();
+    parts.push(await storeAttachment(blobsDir, input));
+  }
+  return parts;
+}
+
+export async function writeAttachment(blobsDir: string, input: AttachmentInput) {
+  validateAttachment(input);
+  return storeAttachment(blobsDir, input);
+}
+
+async function storeAttachment(
+  blobsDir: string,
+  input: AttachmentInput,
+): Promise<Extract<MessagePart, { type: "file" }>> {
   const bytes = Buffer.from(input.data, "base64");
   const blobId = createHash("sha256").update(bytes).digest("hex");
   const path = join(blobsDir, blobId);
