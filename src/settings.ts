@@ -47,8 +47,26 @@ export type DiscoverySettings = {
   alwaysDefer: string[];
 };
 
+const modelInputs = {
+  defaultModel: {
+    label: "Default model",
+    description: "Used for new turns when a session or project has no model override.",
+  },
+  utilityModel: {
+    label: "Utility model",
+    description: "Choose a model for automatic chat titles. Leave unset to skip title generation.",
+  },
+  summarizerModel: {
+    label: "Summarizer model",
+    description: "Use this model to summarize older messages. When unset, Agent uses the session model.",
+  },
+};
+const modelInputIds = Object.keys(modelInputs) as Array<keyof typeof modelInputs>;
+
 export type AgentSettingValues = {
   defaultModel?: ModelRef;
+  utilityModel?: ModelRef;
+  utilityModelEnabled: boolean;
   summarizerModel?: ModelRef;
   queueMode: "queue" | "interrupt";
   interactionTimeoutMs: number;
@@ -190,6 +208,8 @@ export class AgentSettings {
     const configuredThreshold = context.config.compactionThreshold;
     const configuredDiscovery = configuredDiscoverySettings(context.config.discovery);
     this.startup = {
+      utilityModel: parseModelRef(context.config.utilityModel),
+      utilityModelEnabled: context.config.utilityModelEnabled === true,
       summarizerModel: parseModelRef(context.config.summarizerModel),
       ...(configuredModel ? { defaultModel: configuredModel } : {}),
       queueMode: context.config.queueMode === "interrupt" ? "interrupt" : "queue",
@@ -219,6 +239,8 @@ export class AgentSettings {
 
   current(): AgentSettingValues {
     return {
+      utilityModel: this.overrides.utilityModel ?? this.startup.utilityModel,
+      utilityModelEnabled: this.overrides.utilityModelEnabled ?? this.startup.utilityModelEnabled,
       summarizerModel: this.overrides.summarizerModel ?? this.startup.summarizerModel,
       defaultModel: this.overrides.defaultModel ?? this.startup.defaultModel,
       queueMode: this.overrides.queueMode ?? this.startup.queueMode,
@@ -324,7 +346,7 @@ export class AgentSettings {
   }
 
   private modelInput(
-    id: "defaultModel" | "summarizerModel", draft: SettingsPatch, catalog: ModelInfo[], providers: ProviderModels[], modelAccess: boolean,
+    id: keyof typeof modelInputs, draft: SettingsPatch, catalog: ModelInfo[], providers: ProviderModels[], modelAccess: boolean,
   ): SettingsItem {
     const override = Object.hasOwn(draft, id) ? draft[id] : this.overrides[id];
     const selected = (override ?? this.startup[id]) as Partial<ModelRef> | undefined;
@@ -361,9 +383,7 @@ export class AgentSettings {
     const modelValue = this.overrides[id] as unknown as SettingValue | undefined;
     return {
       kind: "input", id,
-      label: id === "defaultModel" ? "Default model" : "Summarizer model",
-      description: id === "defaultModel" ? "Used for new turns when a session or project has no model override."
-        : "Use this model to summarize older messages. When unset, Agent uses the session model.",
+      ...modelInputs[id],
       mode: "configured",
       type: "object",
       ...(!modelAccess ? {
@@ -462,6 +482,13 @@ export class AgentSettings {
       {
         kind: "group", id: "requests", label: "Requests", items: [
           this.modelInput("defaultModel", draft, visible, providers, modelAccess),
+          this.modelInput("utilityModel", draft, visible, providers, modelAccess),
+          {
+            kind: "input", id: "utilityModelEnabled", label: "Generate chat titles", type: "boolean", mode: "configured",
+            description: "Send the first user message’s text to the utility model to name new chats.",
+            ...(this.overrides.utilityModelEnabled === undefined ? {} : { value: this.overrides.utilityModelEnabled }),
+            default: this.startup.utilityModelEnabled,
+          },
           {
             kind: "input", id: "queueMode", label: "Queued messages", type: "select", mode: "live",
             description: "Choose whether a new message waits for the current turn or interrupts it.",
@@ -545,7 +572,7 @@ export class AgentSettings {
     if (patch.customModels !== undefined && !validCustomModels(patch.customModels)) {
       issues.push({ inputId: "customModels", message: "Enter a provider, unique model ID and display name for each model." });
     }
-    for (const inputId of ["defaultModel", "summarizerModel"] as const) {
+    for (const inputId of modelInputIds) {
       if (patch[inputId] === undefined) continue;
       const selected = parseModelRef(patch[inputId]);
       if (!selected) {
@@ -574,10 +601,13 @@ export class AgentSettings {
   private async commit(patch: SettingsPatch): Promise<void> {
     const next: RuntimeOverrides = { ...this.overrides };
     for (const [key, value] of Object.entries(patch)) {
-      if (key === "defaultModel" || key === "summarizerModel") {
+      if (key === "defaultModel" || key === "utilityModel" || key === "summarizerModel") {
         const model = parseModelRef(value);
         if (model) next[key] = model;
         else delete next[key];
+      } else if (key === "utilityModelEnabled") {
+        if (typeof value === "boolean") next.utilityModelEnabled = value;
+        else delete next.utilityModelEnabled;
       } else if (key === "customModels") {
         if (value === undefined) delete next.customModels;
         else if (validCustomModels(value)) next.customModels = value;
@@ -622,15 +652,19 @@ export class AgentSettings {
       const parsed: unknown = JSON.parse(await handle.readFile({ encoding: "utf8" }));
       if (!isRecord(parsed) || parsed.version !== 1 || !isRecord(parsed.values)) throw new Error("Invalid Agent settings file.");
       const values = parsed.values;
-      if (Object.keys(values).some((key) => !["defaultModel", "summarizerModel", "customModels", "hiddenModels", "hiddenTools", "autoApproveTools", "queueMode", "interactionTimeoutMs", "compactionThreshold", "discovery"].includes(key))) {
+      if (Object.keys(values).some((key) => ![...modelInputIds, "utilityModelEnabled", "customModels", "hiddenModels", "hiddenTools", "autoApproveTools", "queueMode", "interactionTimeoutMs", "compactionThreshold", "discovery"].includes(key))) {
         throw new Error("Invalid Agent settings file.");
       }
       const result: RuntimeOverrides = {};
-      for (const key of ["defaultModel", "summarizerModel"] as const) {
+      for (const key of modelInputIds) {
         if (!Object.hasOwn(values, key)) continue;
         const model = parseModelRef(values[key]);
         if (!model) throw new Error("Invalid Agent settings file.");
         result[key] = model;
+      }
+      if (Object.hasOwn(values, "utilityModelEnabled")) {
+        if (typeof values.utilityModelEnabled !== "boolean") throw new Error("Invalid Agent settings file.");
+        result.utilityModelEnabled = values.utilityModelEnabled;
       }
       if (values.customModels !== undefined) {
         if (!validCustomModels(values.customModels)) throw new Error("Invalid custom models.");

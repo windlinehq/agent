@@ -153,6 +153,16 @@ The plugin also provides `settings@1`. A client can open `windline-agent` settin
 
 The settings view exposes a configured default model, along with live controls for queued message delivery, interaction timeout, the automatic compaction threshold and tool discovery. The model selector lists providers and updates the model choices when its provider changes. Choices are limited to models the Agent plugin can list and run. Session and project model selections continue to take precedence over the default.
 
+To name new chats automatically, choose a **Utility model** under **Requests**, enable **Generate chat titles**, and save. The feature defaults to off and requires both settings. You can also set them in `config.toml`.
+
+```toml
+[windline-agent]
+utilityModelEnabled = true
+utilityModel = { provider = "YOUR_PROVIDER", model = "YOUR_MODEL" }
+```
+
+Agent sends up to 4,096 characters of the first user message after context transforms to the selected provider in a separate background request. It excludes attachments, message decorations and conversation history. The provider must support running without tools. Agent replaces only an empty title or the web client’s initial message preview. A manual rename takes precedence. If the request fails or exceeds 30 seconds, the existing title stays in place.
+
 Under **Tools and approvals**, select Windline tools to hide from discovery and direct calls. The choices come from the installed providers after applying the operator's `exposedTools` filter. Changes also apply when Agent rechecks access after a prompt. In Auto mode, select which exact operations from the operator's `autoApproveTools` list to approve automatically. Selecting none makes Auto ask for every approval. These choices never grant permissions or add operations to the startup list.
 
 Under **Model catalog**, add custom model IDs for an installed inference provider or hide models from pickers. Custom entries supply missing models. Provider results and startup catalog overrides take precedence. Hiding preserves model information for existing sessions and does not revoke access. In **Compaction**, choose a summarizer provider and model, or leave the selection unset to use the session model. Explicit manual compaction requests can override this choice.

@@ -89,6 +89,14 @@
       "defaultModel": {
         "$ref": "#/$defs/modelRef"
       },
+      "utilityModel": {
+        "$ref": "#/$defs/modelRef"
+      },
+      "utilityModelEnabled": {
+        "description": "Generate chat titles from the first user message when a utility model is configured.",
+        "type": "boolean",
+        "default": false
+      },
       "modelCatalog": {
         "type": "object",
         "properties": {

@@ -535,6 +535,15 @@ export class AgentStore {
     return this.getSession(id)!;
   }
 
+  setGeneratedTitle(session: Session, messageId: string, title: string): boolean {
+    // Keep a rename, archive or rewind made while the request was in flight.
+    return this.db.query(`
+      UPDATE sessions SET title = ?, updated_at = ?
+      WHERE id = ? AND title IS ? AND status = 'active'
+        AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND session_id = sessions.id AND reverted = 0)
+    `).run(title, nowIso(), session.id, session.title ?? null, messageId).changes === 1;
+  }
+
   deleteSession(id: string): void {
     this.db.query("DELETE FROM sessions WHERE id = ?").run(id);
     this.db.query("DELETE FROM messages_fts WHERE session_id = ?").run(id);

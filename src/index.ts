@@ -16,6 +16,7 @@ import { handleAgentInteraction, runAgentCli } from "./cli.js";
 
 const editableFields = {
   "agent@1:SessionCreate": ["/title", "/model", "/metadata"],
+  "agent@1:SessionTitleGenerated": [],
   "agent@1:SessionDelete": [],
   "agent@1:SessionFork": ["/title", "/metadata"],
   "agent@1:SessionRewind": [],
@@ -51,6 +52,12 @@ const eventSchemas = {
       model: modelRefSchema, metadata: { type: "object" }, ownerUserId: { type: "string" }, caller: { type: "string" },
     },
     required: ["projectId", "ownerUserId", "caller"],
+    additionalProperties: false,
+  },
+  "agent@1:SessionTitleGenerated": {
+    type: "object",
+    properties: { sessionId: { type: "string" }, ownerUserId: { type: "string" } },
+    required: ["sessionId", "ownerUserId"],
     additionalProperties: false,
   },
   "agent@1:SessionDelete": {

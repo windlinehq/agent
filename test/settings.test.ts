@@ -91,6 +91,39 @@ function settingsInference(requests: unknown[]) {
   };
 }
 
+test("persists automatic titles and the selected utility model independently of the chat model", async () => {
+  const requests: unknown[] = [];
+  await withAgent(async ({ agent, reopenAgent }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    if (!opened.ok) throw new Error(opened.code);
+    let { snapshot } = opened;
+    expect(findInput(snapshot, "utilityModelEnabled").default).toBe(false);
+    const proof = () => ({ sessionId: snapshot.sessionId, revision: snapshot.revision, ...ownerProof });
+    const selected = { provider: model.provider, model: alternateModel.id };
+    for (const [inputId, value] of [
+      ["utilityModel", { provider: model.provider }],
+      ["utilityModel", selected],
+      ["utilityModelEnabled", true],
+    ] as const) {
+      const result = await settings.change(surface, { ...proof(), inputId, value, mode: "configured", op: "set" });
+      if (!result.ok) throw new Error(result.code);
+      snapshot = result.snapshot;
+    }
+    expect((await settings.save(surface, proof())).ok).toBe(true);
+    const restarted = await reopenAgent();
+    expect(currentSettings(restarted).current()).toMatchObject({ utilityModel: selected, utilityModelEnabled: true });
+    const scope = restarted.scope();
+    const { session } = await createSession(scope);
+    await (await send(scope, session.id, [{ type: "text", text: "A new chat" }])).done;
+    expect(requests).toHaveLength(2);
+    expect(requests).toContainEqual(expect.objectContaining({ model: alternateModel.id }));
+    expect((await scope.getSession(surface, session.id, ownerProof))?.title).toBe("done");
+  }, { [model.provider]: settingsInference(requests) }, {
+    userGrants: { "owner-user": userSettingsGrants() }, principalGrants,
+  });
+});
+
 test("saves the default model and clear falls back to startup config", async () => {
   const requests: unknown[] = [];
   await withAgent(async ({ agent, scope, reopenAgent }) => {
