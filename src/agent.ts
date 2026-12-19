@@ -2986,7 +2986,7 @@ export class WindlineAgent {
         : "TOOL_PROVIDER_KIA";
     this.providerModelsCache.delete(event.plugin);
     if (affectsTools) this.invalidateToolIndex();
-    if (affectsInference) void this.runtimeSettings.changed().catch(() => this.warn("Settings change notification failed."));
+    if (affectsInference || affectsContext) void this.runtimeSettings.changed().catch(() => this.warn("Settings change notification failed."));
     if (eventName === "core:PluginUnloaded") this.quarantinedProviders.delete(event.plugin);
     else if (affectsInference || affectsTools || affectsContext) this.quarantinedProviders.add(event.plugin);
     if (affectsInference || affectsTools) {

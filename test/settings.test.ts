@@ -410,3 +410,26 @@ test("discovery config is complete and live settings persist alongside existing 
     userGrants: { "owner-user": userSettingsGrants() },
   });
 });
+
+test("directs threshold changes to the active Context provider", async () => {
+  await withAgent(async ({ agent }) => {
+    const settings = agent.settingsScope();
+    const opened = await settings.open(surface, ownerProof);
+    if (!opened.ok) throw new Error(opened.code);
+    const { sessionId, revision } = opened.snapshot;
+    expect(findInput(opened.snapshot, "compactionThreshold")).toMatchObject({
+      disabled: true, disabledReason: expect.stringContaining("test-context"),
+    });
+    expect(await settings.change(surface, {
+      sessionId, revision, ...ownerProof, inputId: "compactionThreshold", mode: "live", op: "set", value: 0.3,
+    })).toMatchObject({ ok: false, code: "DISABLED" });
+  }, {}, {
+    userGrants: { "owner-user": userSettingsGrants() },
+    contextProvider: {
+      async buildSystemPrompt() { return { rendered: "", estimatedTokens: 0, sections: [], loadedFiles: [] }; },
+      async decorateMessage() { return []; },
+      async listTransformRules() { return { version: 1, rules: [] }; },
+      async estimateTokens() { return 0; },
+    },
+  });
+});

@@ -372,6 +372,7 @@ export class AgentSettings {
     const queueMode = this.overrides.queueMode;
     const interactionTimeoutMs = this.overrides.interactionTimeoutMs;
     const compactionThreshold = this.overrides.compactionThreshold;
+    const contextProvider = this.context.scopes.providers("context@1")[0];
     const discovery = this.overrides.discovery === undefined ? undefined : discoverySettingsInputValue(this.overrides.discovery);
     const discoveryDefault = discoverySettingsInputValue(this.startup.discovery);
 
@@ -403,7 +404,11 @@ export class AgentSettings {
         kind: "group", id: "compaction", label: "Compaction", items: [
           {
             kind: "input", id: "compactionThreshold", label: "Context window threshold", type: "number", mode: "live",
-            description: "Start automatic compaction when estimated context use reaches this fraction of the model window.",
+            description: "Fallback fraction of the model window for automatic compaction. Providers that compact their own history ignore this setting.",
+            ...(contextProvider ? {
+              disabled: true,
+              disabledReason: `Set the active threshold in ${contextProvider}. Agent uses this fallback only without Context.`,
+            } : {}),
             ...(compactionThreshold === undefined ? {} : { value: compactionThreshold }),
             default: this.startup.compactionThreshold,
             min: 0.01,
