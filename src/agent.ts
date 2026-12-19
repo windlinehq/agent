@@ -1278,6 +1278,23 @@ export class WindlineAgent {
         typeof data.status !== "string" || !["exited", "timed_out", "lost", "killed"].includes(data.status)) return;
     const jobId = data.jobId;
     const status = data.status === "exited" && data.exitCode !== null ? `exit code ${data.exitCode}` : data.status;
+    this.finishBackgroundJob(emitter, jobId, status);
+  }
+
+  private finishChildJob(child: Session, run: NonNullable<ReturnType<typeof getRunRow>>): void {
+    if (!child.parentRunId || run.kind !== "turn" || !run.outcome || run.caller !== child.caller) return;
+    try {
+      this.finishBackgroundJob(run.caller, run.id, { child, run });
+    } catch {
+      // Delivery failure must not change the child's recorded outcome or suppress RunEnded.
+      this.warn(`Subagent completion delivery failed run=${run.id}`);
+    }
+  }
+
+  private finishBackgroundJob(
+    emitter: string, jobId: string,
+    result: string | { child: Session; run: NonNullable<ReturnType<typeof getRunRow>> },
+  ): void {
     this.store.db.transaction(() => {
       const job = this.store.db.query(`
         SELECT b.*, m.session_id, m.run_id, m.caller, m.reverted FROM background_tools b
@@ -1286,11 +1303,32 @@ export class WindlineAgent {
         intent_id: string; session_id: string; run_id: string; caller: string; tool_name: string; trigger_json: string | null; reverted: number;
       } | null;
       if (!job) return;
+      if (typeof result !== "string" &&
+          (result.child.parentSessionId !== job.session_id || result.child.parentRunId !== job.run_id)) return;
       this.store.db.query("DELETE FROM background_tools WHERE intent_id = ?").run(job.intent_id);
       const session = this.store.getSession(job.session_id);
-      if (!session || session.status !== "active" || job.reverted) return;
+      if (this.closing || !session || session.status !== "active" || job.reverted) return;
+      let text: string;
+      if (typeof result === "string") {
+        text = `Background ${job.tool_name} job ${jobId} finished (${result}).`;
+      } else {
+        const { child, run } = result;
+        // A cascading stop must not restart the parent. Never forward reasoning or tool output.
+        if (run.outcome === "cancelled" || child.ownerUserId !== session.ownerUserId || child.projectId !== session.projectId) return;
+        const label = `Subagent ${child.id} (run ${jobId})`;
+        if (run.outcome === "failed") {
+          text = `${label} failed. ${run.error || run.error_code || "No error details available."}`;
+        } else {
+          const last = this.store.db.query(`
+            SELECT parts_json FROM messages WHERE session_id = ? AND run_id = ? AND role = 'assistant'
+              AND reverted = 0 AND aborted = 0 ORDER BY seq DESC LIMIT 1
+          `).get(child.id, jobId) as { parts_json: string } | null;
+          const answer = last && messageText(JSON.parse(last.parts_json));
+          text = `${label} completed.\n${answer || "No final text returned."}`;
+        }
+      }
       const triggerContext = job.trigger_json ? JSON.parse(job.trigger_json) as TriggerExecutionContext : undefined;
-      const parts = [{ type: "text" as const, text: `Background ${job.tool_name} job ${jobId} finished (${status}).` }];
+      const parts = [{ type: "text" as const, text }];
       const chain = !triggerContext && session.approvalMode === "bypass"
         ? this.liveBypassRuns(session.id, job.run_id) : undefined;
       const mode = chain ? "bypass" : runApprovalMode(session.approvalMode, false);
@@ -3521,6 +3559,12 @@ export class WindlineAgent {
               INSERT OR IGNORE INTO background_tools(intent_id, provider, job_id, tool_name, trigger_json)
               VALUES (?, ?, ?, ?, ?)
             `).run(intentId, `plugin:${resolved.provider}`, jobId, resolved.spec.name, trigger ? JSON.stringify(trigger) : null);
+            // A child can fail or finish before the spawn tool returns its run ID.
+            const run = getRunRow(this.store.db, jobId);
+            if (run?.outcome && run.caller === `plugin:${resolved.provider}`) {
+              const child = this.store.getSession(run.session_id);
+              if (child) this.finishChildJob(child, run);
+            }
           }
           return {
             callId: payload.callId,
@@ -3742,6 +3786,7 @@ export class WindlineAgent {
   ): Promise<void> {
     if (outcome === "failed") this.warn(`${kind} failed run=${runRow.id} code=${failureCode(errorCode)}`);
     const currentRun = getRunRow(this.store.db, runRow.id) ?? runRow;
+    this.finishChildJob(session, currentRun);
     const event: AgentRunEndedEvent = {
       sessionId: session.id,
       runId: runRow.id,

@@ -197,3 +197,40 @@ test("moving a session keeps search together and suppresses old job wakeups", as
     })) }, approveTools: true,
   });
 });
+
+test("a child that finishes before the spawn tool returns wakes its parent exactly once", async () => {
+  const controlled = controlledInference();
+  const provider = { caller: "plugin:spawn" };
+  const tools = { spawn: toolProvider("spawn", async () => { throw new Error("Unexpected call"); }) };
+  await withAgent(async ({ agent, scope }) => {
+    const { session, project } = await createSession(scope);
+    const parent = await send(scope, session.id, [{ type: "text", text: "Run a child" }]);
+    const first = await controlled.waitForCall(0);
+    const child = await scope.createSession(provider, {
+      projectId: project.id, parentSessionId: session.id, parentRunId: parent.runId, model,
+    });
+    tools.spawn.invokeTool = async () => {
+      const done = Promise.withResolvers<void>();
+      const { runId } = await scope.sendMessage(provider, {
+        sessionId: child.id, parentRunId: parent.runId, parts: [{ type: "text", text: "Quick task" }],
+      }, { onDelta(delta) { if (delta.type === "finish") done.resolve(); } });
+      const worker = await controlled.waitForCall(1);
+      worker.finish({ reason: "stop", text: "Quick answer" });
+      await done.promise;
+      return { backgroundJobId: runId, content: [{ type: "text", text: "Spawned" }] };
+    };
+    await first.options.tools!.call("spawn-1", "lookup", {}, first.options.signal!);
+    expect((await parent.done).outcome).toBe("cancelled");
+    const next = await controlled.waitForCall(2);
+    expect(JSON.stringify(next.request.handoff?.entries.at(-1))).toContain("Quick answer");
+    expect(agent.store.db.query("SELECT * FROM background_tools").all()).toEqual([]);
+
+    const followup = await send(scope, child.id, [{ type: "text", text: "Separate user input" }]);
+    (await controlled.waitForCall(3)).finish({ reason: "stop", text: "Separate response" });
+    await followup.done;
+    expect(next.options.signal!.aborted).toBe(false);
+    next.finish({ reason: "stop", text: "Thanks" });
+  }, { [model.provider]: controlled.provider }, {
+    tools, approveTools: true, principalGrants: { [provider.caller]: ["agent.subagents.spawn"] },
+  });
+});

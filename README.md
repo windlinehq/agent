@@ -70,7 +70,9 @@ Search accepts up to 512 characters. Agent estimates the result budget at four U
 
 A provider such as `windline-shell` can return a successful result with an extra `backgroundJobId` string when a tool yields. Use a unique ID of 1 to 128 letters, digits, underscores or hyphens. Agent records the ID and the provider alongside the original result. This is an optional convention between plugins using SDK 0.2.1.
 
-When the job ends, the same provider emits `tools@1:ToolJobFinished` with `{jobId, status, exitCode}`. Valid statuses are `exited`, `timed_out`, `killed` and `lost`. The exit code can be null. Keep output and command text out of the event.
+For shell jobs, the same provider emits `tools@1:ToolJobFinished` with `{jobId, status, exitCode}` when the job ends. Valid statuses are `exited`, `timed_out`, `killed` and `lost`. The exit code can be null. Keep output and command text out of the event.
+
+For a child session, the spawning provider returns the child's initial run ID as `backgroundJobId`. Agent checks the provider, parent session and originating run, then delivers the child's final text or failure details directly to the parent. Cancelled runs clear the registration silently. Later turns in the child session stay separate.
 
 If a tool explicitly stops a job, the provider can return `stoppedBackgroundJobId` in the successful tool result and skip the completion event. Agent clears the matching registration for that provider and session without interrupting the turn.
 
