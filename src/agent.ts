@@ -3083,7 +3083,17 @@ export class WindlineAgent {
     return privateResult;
   }
 
-  private orderTranscriptRows(rows: HandoffMessageRow[]): HandoffMessageRow[] {
+  private static readonly handoffRowSelect = `
+    SELECT m.*, mm.headers_json, r.kind AS run_kind, r.outcome AS run_outcome,
+      r.status AS run_status, r.rowid AS run_order,
+      r.session_id AS origin_session_id,
+      r.inference_provider AS origin_provider, r.model_json AS origin_model_json
+    FROM messages AS m
+    LEFT JOIN message_metadata AS mm ON mm.message_id = m.id
+    LEFT JOIN runs AS r ON r.id = m.run_id
+  `;
+
+  private orderTranscriptRows<T extends { seq: number; run_order: number | null }>(rows: T[]): T[] {
     return rows.slice().sort((left, right) => {
       if (left.run_order !== null && right.run_order !== null && left.run_order !== right.run_order) {
         return left.run_order - right.run_order;
@@ -3105,54 +3115,191 @@ export class WindlineAgent {
     return row && !row.reverted ? { id: row.id, seq: row.seq } : undefined;
   }
 
-  private assembleHandoffRows(orderedRows: HandoffMessageRow[], targetProvider: string): HandoffMessageRow[] {
-    const markers = orderedRows.filter((row) => row.kind === "compaction");
+  private selectCompactionMarker(
+    markers: HandoffMessageRow[],
+    targetProvider: string,
+  ): { marker: HandoffMessageRow; part: Extract<MessagePart, { type: "compaction" }> } | null {
     const latest = markers.at(-1);
-    if (!latest) return orderedRows;
+    if (!latest) return null;
     const latestPart = (JSON.parse(latest.parts_json) as MessagePart[]).find((part) => part.type === "compaction");
-    if (latestPart?.type !== "compaction") return orderedRows.filter((row) => row.kind !== "compaction");
+    if (latestPart?.type !== "compaction") return null;
     const latestOwner = latestPart.owner ?? "plugin";
     const readable = typeof latestPart.summary === "string" && latestPart.summary.trim().length > 0;
     if (latestOwner === "harness" && latestPart.provider !== targetProvider && !readable) {
-      const previousReadable = markers.slice(0, -1).reverse().find((row) => {
-        const part = (JSON.parse(row.parts_json) as MessagePart[]).find((item) => item.type === "compaction");
-        return part?.type === "compaction" && typeof part.summary === "string" && part.summary.trim().length > 0;
-      });
-      if (!previousReadable) return orderedRows.filter((row) => row.kind !== "compaction");
-      const previousPart = (JSON.parse(previousReadable.parts_json) as MessagePart[])
-        .find((part) => part.type === "compaction");
-      if (previousPart?.type !== "compaction") return orderedRows.filter((row) => row.kind !== "compaction");
-      const resolved = this.resolveCompactionBoundary(previousReadable.session_id, previousPart.coversThroughMessageId);
-      const coveredIndex = resolved ? orderedRows.findIndex((row) => row.id === resolved.id) : -1;
-      if (coveredIndex < 0) return orderedRows.filter((row) => row.kind !== "compaction");
-      return [previousReadable, ...orderedRows.filter((row, index) =>
-        index > coveredIndex && row.id !== previousReadable.id && row.kind !== "compaction")];
+      for (let i = markers.length - 2; i >= 0; i--) {
+        const candidate = markers[i]!;
+        const part = (JSON.parse(candidate.parts_json) as MessagePart[]).find((item) => item.type === "compaction");
+        if (part?.type === "compaction" && typeof part.summary === "string" && part.summary.trim().length > 0) {
+          return { marker: candidate, part };
+        }
+      }
+      return null;
     }
-    const resolved = this.resolveCompactionBoundary(latest.session_id, latestPart.coversThroughMessageId);
-    const coveredIndex = resolved ? orderedRows.findIndex((row) => row.id === resolved.id) : -1;
-    if (coveredIndex < 0) return orderedRows.filter((row) => row.kind !== "compaction");
-    return [latest, ...orderedRows.filter((row, index) =>
-      index > coveredIndex && row.id !== latest.id && row.kind !== "compaction")];
+    return { marker: latest, part: latestPart };
   }
 
-  private orderedActiveTranscriptRows(sessionId: string): HandoffMessageRow[] {
-    const allRows = this.store.db.query(`
-      SELECT m.*, mm.headers_json, r.kind AS run_kind, r.outcome AS run_outcome,
-        r.status AS run_status, r.rowid AS run_order,
-        r.session_id AS origin_session_id,
-        r.inference_provider AS origin_provider, r.model_json AS origin_model_json
-      FROM messages AS m
-      LEFT JOIN message_metadata AS mm ON mm.message_id = m.id
-      LEFT JOIN runs AS r ON r.id = m.run_id
-      WHERE m.session_id = ? AND m.reverted = 0 ORDER BY m.seq
+  private assembleHandoffRows(orderedRows: HandoffMessageRow[], targetProvider: string): HandoffMessageRow[] {
+    const markers = orderedRows.filter((row) => row.kind === "compaction");
+    if (markers.length === 0) return orderedRows;
+    const selected = this.selectCompactionMarker(markers, targetProvider);
+    if (!selected) return orderedRows.filter((row) => row.kind !== "compaction");
+    const resolved = this.resolveCompactionBoundary(selected.marker.session_id, selected.part.coversThroughMessageId);
+    const coveredIndex = resolved ? orderedRows.findIndex((row) => row.id === resolved.id) : -1;
+    if (coveredIndex < 0) return orderedRows.filter((row) => row.kind !== "compaction");
+    return [selected.marker, ...orderedRows.filter((row, index) =>
+      index > coveredIndex && row.id !== selected.marker.id && row.kind !== "compaction")];
+  }
+
+  private tryLoadCompactedTailRows(
+    sessionId: string,
+    targetProvider: string,
+    isVisible: (row: { run_id: string | null; run_status: string | null }) => boolean,
+    includeRunId: string | undefined,
+    stopBeforeMessageId: string | undefined,
+  ): HandoffMessageRow[] | null {
+    type StopRow = { id: string; seq: number; run_id: string | null; run_status: string | null; run_order: number | null };
+    let stopRow: StopRow | null = null;
+    if (stopBeforeMessageId !== undefined) {
+      stopRow = this.store.db.query(`
+        SELECT m.id, m.seq, m.run_id, r.status AS run_status, r.rowid AS run_order
+        FROM messages AS m
+        LEFT JOIN runs AS r ON r.id = m.run_id
+        WHERE m.id = ? AND m.session_id = ? AND m.reverted = 0
+      `).get(stopBeforeMessageId, sessionId) as StopRow | null;
+      if (!stopRow || !isVisible(stopRow)) return [];
+    }
+
+    const rawMarkers = this.store.db.query(`
+      ${WindlineAgent.handoffRowSelect}
+      WHERE m.session_id = ? AND m.reverted = 0 AND m.kind = 'compaction'
+      ORDER BY m.seq
     `).all(sessionId) as HandoffMessageRow[];
-    const visibleRows = allRows.filter((row) => !row.run_id || row.run_status !== "queued");
-    return this.orderTranscriptRows(visibleRows);
+    const visibleMarkers = rawMarkers.filter(isVisible);
+    if (visibleMarkers.length === 0) return null;
+
+    let lastMarkerRunOrder: number | null = null;
+    for (const marker of visibleMarkers) {
+      if (marker.run_order !== null) {
+        if (lastMarkerRunOrder !== null && marker.run_order < lastMarkerRunOrder) return null;
+        lastMarkerRunOrder = marker.run_order;
+      }
+    }
+
+    let eligibleMarkers = visibleMarkers;
+    if (stopRow) {
+      eligibleMarkers = [];
+      for (const marker of visibleMarkers) {
+        if (marker.seq === stopRow.seq) continue;
+        const seqBefore = marker.seq < stopRow.seq;
+        if (marker.run_order !== null && stopRow.run_order !== null && marker.run_order !== stopRow.run_order) {
+          if (seqBefore !== (marker.run_order < stopRow.run_order)) return null;
+        }
+        if (seqBefore) eligibleMarkers.push(marker);
+      }
+      if (eligibleMarkers.length === 0) return null;
+    }
+
+    const selected = this.selectCompactionMarker(eligibleMarkers, targetProvider);
+    if (!selected) return null;
+
+    const boundary = this.resolveCompactionBoundary(sessionId, selected.part.coversThroughMessageId);
+    if (!boundary || selected.marker.seq < boundary.seq) return null;
+    if (stopRow && stopRow.seq < boundary.seq) return null;
+
+    const tailRows = this.store.db.query(`
+      ${WindlineAgent.handoffRowSelect}
+      WHERE m.session_id = ? AND m.reverted = 0 AND m.seq >= ?
+      ORDER BY m.seq
+    `).all(sessionId, boundary.seq) as HandoffMessageRow[];
+    const visibleTail = tailRows.filter(isVisible);
+    if (!visibleTail.some((row) => row.id === boundary.id)) return null;
+
+    let minTailRunOrder: number | null = null;
+    let minTailSameSession = true;
+    for (const row of visibleTail) {
+      if (row.run_order !== null && (minTailRunOrder === null || row.run_order < minTailRunOrder)) {
+        minTailRunOrder = row.run_order;
+        minTailSameSession = row.origin_session_id === sessionId;
+      }
+    }
+    if (minTailRunOrder !== null) {
+      if (!minTailSameSession) return null;
+      const hasInterleavedPrefix = includeRunId !== undefined
+        ? this.store.db.query(`
+          SELECT 1
+          FROM runs AS r
+          CROSS JOIN messages AS m INDEXED BY messages_run ON m.run_id = r.id
+          WHERE r.session_id = ? AND r.rowid > ?
+            AND m.session_id = ? AND m.reverted = 0 AND m.seq < ?
+            AND (r.status != 'queued' OR r.id = ?)
+          LIMIT 1
+        `).get(sessionId, minTailRunOrder, sessionId, boundary.seq, includeRunId)
+        : this.store.db.query(`
+          SELECT 1
+          FROM runs AS r
+          CROSS JOIN messages AS m INDEXED BY messages_run ON m.run_id = r.id
+          WHERE r.session_id = ? AND r.rowid > ?
+            AND m.session_id = ? AND m.reverted = 0 AND m.seq < ?
+            AND r.status != 'queued'
+          LIMIT 1
+        `).get(sessionId, minTailRunOrder, sessionId, boundary.seq);
+      if (hasInterleavedPrefix) return null;
+    }
+
+    let orderedTail = this.orderTranscriptRows(visibleTail);
+    if (stopBeforeMessageId !== undefined) {
+      const stopIndex = orderedTail.findIndex((row) => row.id === stopBeforeMessageId);
+      if (stopIndex < 0) return [];
+      orderedTail = orderedTail.slice(0, stopIndex);
+    }
+    if (!orderedTail.some((row) => row.id === boundary.id) || !orderedTail.some((row) => row.id === selected.marker.id)) {
+      return null;
+    }
+    return this.assembleHandoffRows(orderedTail, targetProvider);
+  }
+
+  private loadAssembledTranscriptRows(
+    sessionId: string,
+    targetProvider: string,
+    options?: { includeRunId?: string; stopBeforeMessageId?: string },
+  ): HandoffMessageRow[] {
+    const includeRunId = options?.includeRunId;
+    const stopBeforeMessageId = options?.stopBeforeMessageId;
+    const isVisible = (row: { run_id: string | null; run_status: string | null }): boolean =>
+      !row.run_id || (includeRunId !== undefined && row.run_id === includeRunId) || row.run_status !== "queued";
+
+    const fast = this.tryLoadCompactedTailRows(sessionId, targetProvider, isVisible, includeRunId, stopBeforeMessageId);
+    if (fast !== null) return fast;
+
+    const allRows = this.store.db.query(`
+      ${WindlineAgent.handoffRowSelect}
+      WHERE m.session_id = ? AND m.reverted = 0
+      ORDER BY m.seq
+    `).all(sessionId) as HandoffMessageRow[];
+    let ordered = this.orderTranscriptRows(allRows.filter(isVisible));
+    if (stopBeforeMessageId !== undefined) {
+      const stopIndex = ordered.findIndex((row) => row.id === stopBeforeMessageId);
+      ordered = stopIndex >= 0 ? ordered.slice(0, stopIndex) : [];
+    }
+    return this.assembleHandoffRows(ordered, targetProvider);
   }
 
   private isBeforeProtectedInput(sessionId: string, reportedId: string, protectedInputId?: string): boolean {
     if (!protectedInputId) return true;
-    const orderedRows = this.orderedActiveTranscriptRows(sessionId);
+    const allKeys = this.store.db.query(`
+      SELECT m.id, m.seq, m.run_id, r.status AS run_status, r.rowid AS run_order
+      FROM messages AS m
+      LEFT JOIN runs AS r ON r.id = m.run_id
+      WHERE m.session_id = ? AND m.reverted = 0
+      ORDER BY m.seq
+    `).all(sessionId) as Array<{
+      id: string;
+      seq: number;
+      run_id: string | null;
+      run_status: string | null;
+      run_order: number | null;
+    }>;
+    const orderedRows = this.orderTranscriptRows(allKeys.filter((row) => !row.run_id || row.run_status !== "queued"));
     const protectedIndex = orderedRows.findIndex((row) => row.id === protectedInputId);
     const reportedIndex = orderedRows.findIndex((row) => row.id === reportedId);
     const resolved = this.resolveCompactionBoundary(sessionId, reportedId);
@@ -3162,12 +3309,7 @@ export class WindlineAgent {
   }
 
   private readCompactionHistory(sessionId: string, targetProvider = "", protectedInputId?: string): { rows: HandoffMessageRow[]; } {
-    let orderedRows = this.orderedActiveTranscriptRows(sessionId);
-    if (protectedInputId) {
-      const protectedIndex = orderedRows.findIndex((row) => row.id === protectedInputId);
-      orderedRows = protectedIndex >= 0 ? orderedRows.slice(0, protectedIndex) : [];
-    }
-    return { rows: this.assembleHandoffRows(orderedRows, targetProvider) };
+    return { rows: this.loadAssembledTranscriptRows(sessionId, targetProvider, { stopBeforeMessageId: protectedInputId }) };
   }
 
   private decoratorMetadata(row: HandoffMessageRow): MessageDecoratorMetadata {
@@ -4472,20 +4614,7 @@ export class WindlineAgent {
     attachmentTokens: number;
   }> {
     if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir, project.workspaceDir) };
-    const allRows = this.store.db.query(`
-      SELECT m.*, mm.headers_json, r.kind AS run_kind, r.outcome AS run_outcome,
-        r.status AS run_status, r.rowid AS run_order,
-        r.session_id AS origin_session_id,
-        r.inference_provider AS origin_provider, r.model_json AS origin_model_json
-      FROM messages AS m
-      LEFT JOIN message_metadata AS mm ON mm.message_id = m.id
-      LEFT JOIN runs AS r ON r.id = m.run_id
-      WHERE m.session_id = ? AND m.reverted = 0
-      ORDER BY m.seq
-    `).all(session.id) as HandoffMessageRow[];
-    const visibleRows = allRows.filter((row) => !row.run_id || row.run_id === queue.run_id || row.run_status !== "queued");
-    let rows = this.orderTranscriptRows(visibleRows);
-    rows = this.assembleHandoffRows(rows, model.provider);
+    let rows = this.loadAssembledTranscriptRows(session.id, model.provider, { includeRunId: queue.run_id });
     const fromEntryId = runRow.message_id ?? queue.message_id ?? triggerMessageId;
     const inputIndex = rows.findIndex((row) => row.id === fromEntryId);
     if (inputIndex < 0) {
@@ -4528,7 +4657,13 @@ export class WindlineAgent {
     }
 
     const compiledTransforms = await this.ensureCompiledTransforms(transformSnapshot);
-    const firstUserRow = allRows.find((r) => r.kind === "user");
+    const inputRow = rows[inputIndex]!;
+    const checkTitleInput = inputRow.kind === "user" && (!session.title || session.caller === "plugin:windline-ui");
+    const firstUserMessageId = checkTitleInput
+      ? (this.store.db.query(`
+        SELECT id FROM messages WHERE session_id = ? AND reverted = 0 AND kind = 'user' ORDER BY seq LIMIT 1
+      `).get(session.id) as { id: string } | null)?.id
+      : undefined;
     const attachments = new Map<string, string>();
     const transformedPerRow: MessagePart[][] = new Array(rows.length);
     const metadatas: MessageDecoratorMetadata[] | undefined = contextProvider ? new Array(rows.length) : undefined;
@@ -4539,7 +4674,7 @@ export class WindlineAgent {
       const storedParts = JSON.parse(row.parts_json) as MessagePart[];
       const transformedParts = this.transformHandoffPartsSync(row.role, storedParts, compiledTransforms);
       transformedPerRow[i] = transformedParts;
-      if (row.id === fromEntryId && row.kind === "user" && firstUserRow === row) {
+      if (row.id === fromEntryId && row.id === firstUserMessageId) {
         // The web client seeds new chats with a preview of the original message.
         if (!session.title || (session.caller === "plugin:windline-ui" &&
             session.title === messageText(storedParts).replace(/\s+/g, " ").slice(0, 90))) {

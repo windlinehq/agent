@@ -153,6 +153,7 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS messages_run ON messages(run_id);
   CREATE INDEX IF NOT EXISTS messages_session_active_seq ON messages(session_id, seq) WHERE reverted = 0;
+  CREATE INDEX IF NOT EXISTS messages_session_compaction ON messages(session_id, seq) WHERE reverted = 0 AND kind = 'compaction';
 
   CREATE TABLE IF NOT EXISTS background_tools (
     intent_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -233,6 +234,7 @@ const schema = `
   CREATE INDEX IF NOT EXISTS runs_session_kind_outcome_ended ON runs(session_id, kind, outcome, ended_at);
   CREATE INDEX IF NOT EXISTS runs_session_status ON runs(session_id, status, started_at DESC);
   CREATE INDEX IF NOT EXISTS runs_session_ended ON runs(session_id, ended_at DESC);
+  CREATE INDEX IF NOT EXISTS runs_session_rowid ON runs(session_id);
 
   CREATE TABLE IF NOT EXISTS queue (
     id TEXT PRIMARY KEY,
