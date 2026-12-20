@@ -3214,16 +3214,31 @@ export class WindlineAgent {
     const visibleTail = tailRows.filter(isVisible);
     if (!visibleTail.some((row) => row.id === boundary.id)) return null;
 
+    // Require non-decreasing non-null run_order across all visible tail rows
+    // and same-session origin for every non-null run_order. Because seq is
+    // strictly increasing (UNIQUE(session_id, seq)), every pair (a, b) with
+    // a.seq < b.seq in visibleTail satisfies orderTranscriptRows's comparator
+    // cmp(a, b) < 0 regardless of null run_order rows (e.g. manual
+    // compactions), so visibleTail is already in final transcript order without
+    // re-sorting and cannot flip marker selection or diverge under
+    // non-transitive sorting.
     let minTailRunOrder: number | null = null;
-    let minTailSameSession = true;
+    let maxTailRunOrder: number | null = null;
     for (const row of visibleTail) {
-      if (row.run_order !== null && (minTailRunOrder === null || row.run_order < minTailRunOrder)) {
-        minTailRunOrder = row.run_order;
-        minTailSameSession = row.origin_session_id === sessionId;
+      if (row.run_order !== null) {
+        if (row.origin_session_id !== sessionId) return null;
+        if (maxTailRunOrder !== null && row.run_order < maxTailRunOrder) return null;
+        if (minTailRunOrder === null) minTailRunOrder = row.run_order;
+        maxTailRunOrder = row.run_order;
       }
     }
     if (minTailRunOrder !== null) {
-      if (!minTailSameSession) return null;
+      // Causal fork invariant: forkSession creates a new session with no runs
+      // and copies only pre-existing messages, so any foreign-origin run
+      // referenced in the prefix strictly satisfies foreign.rowid < own.rowid.
+      // Because minTailRunOrder belongs to a run owned by sessionId, checking
+      // only r.session_id = sessionId rules out any visible pre-boundary row
+      // with run_order > minTailRunOrder.
       const hasInterleavedPrefix = includeRunId !== undefined
         ? this.store.db.query(`
           SELECT 1
@@ -3246,7 +3261,8 @@ export class WindlineAgent {
       if (hasInterleavedPrefix) return null;
     }
 
-    let orderedTail = this.orderTranscriptRows(visibleTail);
+    // visibleTail is already strictly ordered under orderTranscriptRows's comparator.
+    let orderedTail = visibleTail;
     if (stopBeforeMessageId !== undefined) {
       const stopIndex = orderedTail.findIndex((row) => row.id === stopBeforeMessageId);
       if (stopIndex < 0) return [];
