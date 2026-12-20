@@ -126,9 +126,11 @@ const schema = `
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS sessions_created ON sessions(created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS sessions_project_created ON sessions(project_id, created_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS sessions_project_updated ON sessions(project_id, updated_at DESC, id DESC);
   CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_session_id);
+  CREATE INDEX IF NOT EXISTS sessions_parent_created ON sessions(parent_session_id, created_at DESC, id DESC);
 
   CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
@@ -148,7 +150,6 @@ const schema = `
     created_at TEXT NOT NULL,
     UNIQUE(session_id, seq)
   );
-  CREATE INDEX IF NOT EXISTS messages_session_seq ON messages(session_id, seq);
   CREATE INDEX IF NOT EXISTS messages_run ON messages(run_id);
 
   CREATE TABLE IF NOT EXISTS background_tools (
@@ -218,6 +219,8 @@ const schema = `
     ended_at TEXT
   );
   CREATE INDEX IF NOT EXISTS runs_session_created ON runs(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS runs_session_kind_created ON runs(session_id, kind, created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS runs_session_kind_outcome_ended ON runs(session_id, kind, outcome, ended_at);
   CREATE INDEX IF NOT EXISTS runs_session_status ON runs(session_id, status, started_at DESC);
   CREATE INDEX IF NOT EXISTS runs_session_ended ON runs(session_id, ended_at DESC);
 
@@ -251,6 +254,36 @@ export function nowIso(): string {
   return new Date().toISOString();
 }
 
+const SCHEMA_VERSION = 1;
+
+export function extractSearchText(parts: MessagePart[]): string {
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part.type === "text" || part.type === "reasoning" || part.type === "notice") {
+      out.push(part.text);
+    } else if (part.type === "tool_result") {
+      for (let j = 0; j < part.content.length; j++) {
+        const item = part.content[j]!;
+        if (item.type === "text") out.push(item.text);
+      }
+    } else if (part.type === "compaction") {
+      out.push(part.summary ?? "");
+    }
+  }
+  return out.join("\n");
+}
+
+function normalizeMessageParts(parts: MessagePart[]): MessagePart[] {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part.type === "compaction" && !part.owner) {
+      return parts.map((item) => item.type === "compaction" ? { ...item, owner: item.owner ?? "plugin" } : item);
+    }
+  }
+  return parts;
+}
+
 export class AgentStore {
   readonly db: Database;
   readonly blobsDir: string;
@@ -267,7 +300,13 @@ export class AgentStore {
     const db = new Database(join(dataDir, "agent.sqlite"), { create: true });
     try {
       db.exec(schema);
-      AgentStore.migrateCompactions(db);
+      const userVersion = (db.query("PRAGMA user_version").get() as { user_version: number } | null)?.user_version ?? 0;
+      if (userVersion < SCHEMA_VERSION) {
+        AgentStore.migrateCompactions(db);
+        db.exec("DROP INDEX IF EXISTS messages_session_seq");
+        AgentStore.migrateFtsRowids(db);
+        db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      }
       AgentStore.migrateSessions(db);
       if (!db.query("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'interruption_json'").get()) {
         db.exec("ALTER TABLE messages ADD COLUMN interruption_json TEXT");
@@ -283,6 +322,31 @@ export class AgentStore {
       throw error;
     }
     return new AgentStore(dataDir, db);
+  }
+
+  private static migrateFtsRowids(db: Database): void {
+    const hasMessages = db.query("SELECT 1 FROM messages WHERE reverted = 0 LIMIT 1").get();
+    if (!hasMessages) {
+      db.exec("DELETE FROM messages_fts");
+      return;
+    }
+    db.transaction(() => {
+      db.exec("DELETE FROM messages_fts");
+      const rows = db.query(`
+        SELECT m.rowid AS rowid, m.id, m.session_id, s.project_id, m.parts_json
+        FROM messages AS m
+        JOIN sessions AS s ON s.id = m.session_id
+        WHERE m.reverted = 0
+      `).all() as Array<{ rowid: number; id: string; session_id: string; project_id: string; parts_json: string }>;
+      const insertFts = db.query(
+        "INSERT INTO messages_fts (rowid, message_id, session_id, project_id, content) VALUES (?, ?, ?, ?, ?)",
+      );
+      for (const row of rows) {
+        let parts: MessagePart[];
+        try { parts = JSON.parse(row.parts_json) as MessagePart[]; } catch { continue; }
+        insertFts.run(row.rowid, row.id, row.session_id, row.project_id, extractSearchText(parts));
+      }
+    })();
   }
 
   private static migrateCompactions(db: Database): void {
@@ -367,40 +431,64 @@ export class AgentStore {
 
   createProject(input: Omit<Project, "createdAt" | "updatedAt">): Project {
     const now = nowIso();
+    const workspaceDir = resolve(input.workspaceDir);
     this.db.query(`
       INSERT INTO projects (id, name, workspace_dir, icon_json, default_model_json, metadata_json, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id,
       input.name,
-      resolve(input.workspaceDir),
+      workspaceDir,
       encodeJson(input.icon),
       encodeJson(input.defaultModel),
       encodeJson(input.metadata),
       now,
       now,
     );
-    return this.getProject(input.id)!;
+    return {
+      id: input.id,
+      name: input.name,
+      workspaceDir,
+      ...(input.icon ? { icon: input.icon } : {}),
+      ...(input.defaultModel ? { defaultModel: input.defaultModel } : {}),
+      ...(input.metadata ? { metadata: input.metadata } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
   }
 
   updateProject(id: string, patch: UpdateProjectPatch): Project {
     const current = this.getProject(id);
     if (!current) throw new Error(`Project ${JSON.stringify(id)} was not found.`);
     const updated = nowIso();
+    const name = patch.name ?? current.name;
+    const workspaceDir = patch.workspaceDir === undefined ? current.workspaceDir : resolve(patch.workspaceDir);
+    const icon = patch.icon === undefined ? current.icon : patch.icon ?? undefined;
+    const defaultModel = patch.defaultModel === undefined ? current.defaultModel : patch.defaultModel ?? undefined;
+    const metadata = patch.metadata === undefined ? current.metadata : patch.metadata;
     this.db.query(`
       UPDATE projects
       SET name = ?, workspace_dir = ?, icon_json = ?, default_model_json = ?, metadata_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
-      patch.name ?? current.name,
-      patch.workspaceDir === undefined ? current.workspaceDir : resolve(patch.workspaceDir),
-      encodeJson(patch.icon === undefined ? current.icon : patch.icon ?? undefined),
+      name,
+      workspaceDir,
+      encodeJson(icon),
       encodeJson(patch.defaultModel === undefined ? current.defaultModel : patch.defaultModel),
-      encodeJson(patch.metadata === undefined ? current.metadata : patch.metadata),
+      encodeJson(metadata),
       updated,
       id,
     );
-    return this.getProject(id)!;
+    return {
+      id: current.id,
+      name,
+      workspaceDir,
+      ...(icon ? { icon } : {}),
+      ...(defaultModel ? { defaultModel } : {}),
+      ...(metadata ? { metadata } : {}),
+      createdAt: current.createdAt,
+      updatedAt: updated,
+    };
   }
 
   deleteProject(id: string): void {
@@ -481,6 +569,7 @@ export class AgentStore {
     metadata?: Record<string, unknown>;
   }): Session {
     const now = nowIso();
+    const approvalMode = input.approvalMode ?? "manual";
     this.db.query(`
       INSERT INTO sessions (
         id, project_id, title, status, approval_mode, parent_session_id, parent_run_id, forked_from_json, model_json,
@@ -490,7 +579,7 @@ export class AgentStore {
       input.id,
       input.projectId,
       input.title ?? null,
-      input.approvalMode ?? "manual",
+      approvalMode,
       input.parentSessionId ?? null,
       input.parentRunId ?? null,
       encodeJson(input.forkedFrom),
@@ -501,7 +590,22 @@ export class AgentStore {
       now,
       now,
     );
-    return this.getSession(input.id)!;
+    return {
+      id: input.id,
+      projectId: input.projectId,
+      ...(input.title === undefined ? {} : { title: input.title }),
+      status: "active",
+      approvalMode,
+      ...(input.parentSessionId === undefined ? {} : { parentSessionId: input.parentSessionId }),
+      ...(input.parentRunId === undefined ? {} : { parentRunId: input.parentRunId }),
+      ...(input.forkedFrom ? { forkedFrom: input.forkedFrom } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ownerUserId: input.ownerUserId,
+      caller: input.caller,
+      ...(input.metadata ? { metadata: input.metadata } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
   }
 
   updateSession(id: string, patch: {
@@ -516,6 +620,14 @@ export class AgentStore {
     const current = this.getSession(id);
     if (!current) throw new Error(`Session ${JSON.stringify(id)} was not found.`);
     const parent = patch.parentSessionId === undefined ? current.parentSessionId ?? null : patch.parentSessionId;
+    const projectId = patch.projectId ?? current.projectId;
+    const title = patch.title === undefined ? current.title : patch.title;
+    const status = patch.status ?? current.status;
+    const approvalMode = patch.approvalMode ?? current.approvalMode ?? "manual";
+    const model = patch.model === undefined ? current.model : patch.model ?? undefined;
+    const metadata = patch.metadata === undefined ? current.metadata : patch.metadata;
+    const parentRunId = parent === (current.parentSessionId ?? null) ? current.parentRunId : undefined;
+    const updatedAt = nowIso();
     this.db.query(`
       UPDATE sessions
       SET project_id = ?, title = ?, status = ?, approval_mode = ?, model_json = ?, metadata_json = ?,
@@ -523,17 +635,32 @@ export class AgentStore {
           parent_session_id = ?, updated_at = ?
       WHERE id = ?
     `).run(
-      patch.projectId ?? current.projectId,
-      patch.title === undefined ? current.title ?? null : patch.title,
-      patch.status ?? current.status,
-      patch.approvalMode ?? current.approvalMode ?? "manual",
-      encodeJson(patch.model === undefined ? current.model : patch.model ?? undefined),
-      encodeJson(patch.metadata === undefined ? current.metadata : patch.metadata),
+      projectId,
+      title ?? null,
+      status,
+      approvalMode,
+      encodeJson(model),
+      encodeJson(metadata),
       parent, parent,
-      nowIso(),
+      updatedAt,
       id,
     );
-    return this.getSession(id)!;
+    return {
+      id: current.id,
+      projectId,
+      ...(title === undefined ? {} : { title }),
+      status,
+      approvalMode,
+      ...(parent === null ? {} : { parentSessionId: parent }),
+      ...(parentRunId === undefined ? {} : { parentRunId }),
+      ...(current.forkedFrom ? { forkedFrom: current.forkedFrom } : {}),
+      ...(model ? { model } : {}),
+      ownerUserId: current.ownerUserId,
+      caller: current.caller,
+      ...(metadata ? { metadata } : {}),
+      createdAt: current.createdAt,
+      updatedAt,
+    };
   }
 
   setGeneratedTitle(session: Session, messageId: string, title: string): boolean {
@@ -546,8 +673,10 @@ export class AgentStore {
   }
 
   deleteSession(id: string): void {
-    this.db.query("DELETE FROM sessions WHERE id = ?").run(id);
-    this.db.query("DELETE FROM messages_fts WHERE session_id = ?").run(id);
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE session_id = ?)").run(id);
+      this.db.query("DELETE FROM sessions WHERE id = ?").run(id);
+    })();
   }
 
   getMessages(sessionId: string, options: {
@@ -617,6 +746,8 @@ export class AgentStore {
   insertMessage(input: {
     id?: string;
     sessionId: string;
+    projectId?: string;
+    seq?: number;
     role: Message["role"];
     kind: Message["kind"];
     untrusted?: boolean;
@@ -625,117 +756,186 @@ export class AgentStore {
     triggerOwnerUserId?: string;
     runId?: string;
     parts: MessagePart[];
+    ftsContent?: string;
     interruption?: Message["interruption"];
     aborted?: boolean;
     createdAt?: string;
   }): Message {
-    const session = this.getSession(input.sessionId);
-    if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
-    const id = input.id ?? newId();
-    const seqRow = this.db.query("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM messages WHERE session_id = ?")
-      .get(input.sessionId) as { seq: number };
-    const seq = seqRow.seq;
-    const createdAt = input.createdAt ?? nowIso();
-    this.db.query(`
-      INSERT INTO messages (
-        id, session_id, seq, role, kind, untrusted, caller, owner_user_id,
-        trigger_owner_user_id, run_id, parts_json, interruption_json, aborted, reverted, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-    `).run(
-      id,
-      input.sessionId,
-      seq,
-      input.role,
-      input.kind,
-      input.untrusted ? 1 : 0,
-      input.caller,
-      input.ownerUserId,
-      input.triggerOwnerUserId ?? null,
-      input.runId ?? null,
-      JSON.stringify(input.parts),
-      encodeJson(input.interruption),
-      input.aborted ? 1 : 0,
-      createdAt,
-    );
-    this.indexMessage(id, input.sessionId, session.projectId, input.parts);
-    const row = this.getMessageRow(id, input.sessionId);
-    if (!row) throw new Error("Message insert did not produce a row.");
-    return this.messageFromRow(row);
+    return this.db.transaction(() => {
+      let projectId = input.projectId;
+      if (projectId === undefined) {
+        const session = this.db.query("SELECT project_id FROM sessions WHERE id = ?").get(input.sessionId) as { project_id: string } | null;
+        if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
+        projectId = session.project_id;
+      }
+      const id = input.id ?? newId();
+      const seq = input.seq ?? (this.db.query("SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM messages WHERE session_id = ?")
+        .get(input.sessionId) as { seq: number }).seq;
+      const createdAt = input.createdAt ?? nowIso();
+      const result = this.db.query(`
+        INSERT INTO messages (
+          id, session_id, seq, role, kind, untrusted, caller, owner_user_id,
+          trigger_owner_user_id, run_id, parts_json, interruption_json, aborted, reverted, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(
+        id,
+        input.sessionId,
+        seq,
+        input.role,
+        input.kind,
+        input.untrusted ? 1 : 0,
+        input.caller,
+        input.ownerUserId,
+        input.triggerOwnerUserId ?? null,
+        input.runId ?? null,
+        JSON.stringify(input.parts),
+        encodeJson(input.interruption),
+        input.aborted ? 1 : 0,
+        createdAt,
+      );
+      const rowid = Number(result.lastInsertRowid);
+      this.indexMessageRow(rowid, id, input.sessionId, projectId, input.ftsContent ?? extractSearchText(input.parts));
+      return {
+        id,
+        sessionId: input.sessionId,
+        seq,
+        role: input.role,
+        kind: input.kind,
+        ...(input.untrusted ? { untrusted: true } : {}),
+        caller: input.caller,
+        ownerUserId: input.ownerUserId,
+        ...(input.triggerOwnerUserId ? { triggerOwnerUserId: input.triggerOwnerUserId } : {}),
+        ...(input.runId ? { runId: input.runId } : {}),
+        parts: normalizeMessageParts(input.parts),
+        ...(input.interruption ? { interruption: input.interruption } : {}),
+        ...(input.aborted ? { aborted: true } : {}),
+        createdAt,
+      };
+    })();
   }
 
   updateMessageParts(id: string, sessionId: string, parts: MessagePart[], aborted: boolean): void {
-    this.db.query("UPDATE messages SET parts_json = ?, aborted = ? WHERE id = ? AND session_id = ?")
-      .run(JSON.stringify(parts), aborted ? 1 : 0, id, sessionId);
-    const session = this.getSession(sessionId);
-    if (!session) return;
-    this.db.query("DELETE FROM messages_fts WHERE message_id = ?").run(id);
-    this.indexMessage(id, sessionId, session.projectId, parts);
+    this.db.transaction(() => {
+      const row = this.db.query(`
+        SELECT m.rowid AS rowid, m.reverted AS reverted, s.project_id AS project_id
+        FROM messages AS m
+        JOIN sessions AS s ON s.id = m.session_id
+        WHERE m.id = ? AND m.session_id = ?
+      `).get(id, sessionId) as { rowid: number; reverted: number; project_id: string } | null;
+      if (!row) return;
+      this.db.query("UPDATE messages SET parts_json = ?, aborted = ? WHERE rowid = ?")
+        .run(JSON.stringify(parts), aborted ? 1 : 0, row.rowid);
+      this.db.query("DELETE FROM messages_fts WHERE rowid = ?").run(row.rowid);
+      if (!row.reverted) this.indexMessageRow(row.rowid, id, sessionId, row.project_id, extractSearchText(parts));
+    })();
   }
 
   reindexMessage(id: string, sessionId: string, parts: MessagePart[]): void {
-    const session = this.getSession(sessionId);
-    if (!session) return;
-    this.db.query("DELETE FROM messages_fts WHERE message_id = ?").run(id);
-    this.indexMessage(id, sessionId, session.projectId, parts);
+    this.db.transaction(() => {
+      const row = this.db.query(`
+        SELECT m.rowid AS rowid, m.reverted AS reverted, s.project_id AS project_id
+        FROM messages AS m
+        JOIN sessions AS s ON s.id = m.session_id
+        WHERE m.id = ? AND m.session_id = ?
+      `).get(id, sessionId) as { rowid: number; reverted: number; project_id: string } | null;
+      if (!row) return;
+      this.db.query("DELETE FROM messages_fts WHERE rowid = ?").run(row.rowid);
+      if (!row.reverted) this.indexMessageRow(row.rowid, id, sessionId, row.project_id, extractSearchText(parts));
+    })();
   }
 
   setReverted(sessionId: string, targetSeq: number): string[] {
-    const rows = this.db.query(`
-      SELECT id FROM messages WHERE session_id = ? AND seq > ? AND reverted = 0 ORDER BY seq
-    `).all(sessionId, targetSeq) as Array<{ id: string }>;
-    this.db.query("UPDATE messages SET reverted = 1 WHERE session_id = ? AND seq > ?")
-      .run(sessionId, targetSeq);
-    for (const { id } of rows) this.db.query("DELETE FROM messages_fts WHERE message_id = ?").run(id);
-    return rows.map(({ id }) => id);
+    return this.db.transaction(() => {
+      const rows = this.db.query(`
+        SELECT rowid, id FROM messages WHERE session_id = ? AND seq > ? AND reverted = 0 ORDER BY seq
+      `).all(sessionId, targetSeq) as Array<{ rowid: number; id: string }>;
+      if (rows.length === 0) return [];
+      this.db.query("UPDATE messages SET reverted = 1 WHERE session_id = ? AND seq > ? AND reverted = 0")
+        .run(sessionId, targetSeq);
+      const deleteFts = this.db.query("DELETE FROM messages_fts WHERE rowid = ?");
+      for (const { rowid } of rows) deleteFts.run(rowid);
+      return rows.map(({ id }) => id);
+    })();
   }
 
-  findMessages(text: string, options: { sessionId?: string; projectId?: string; sessionIds?: string[]; limit: number }): Array<{
+  static buildFtsQuery(text: string): string | null {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return null;
+    return words.map((word) => `"${word.replaceAll('"', '""')}"`).join(" AND ");
+  }
+
+  findMessagesChunk(match: string, options: {
+    sessionId?: string;
+    projectId?: string;
+    limit: number;
+    offset: number;
+  }): Array<{
     sessionId: string;
     messageId: string;
     seq: number;
     snippet: string;
+    ownerUserId: string;
   }> {
-    const words = text.trim().split(/\s+/).filter(Boolean);
-    if (words.length === 0) return [];
-    const match = words.map((word) => `"${word.replaceAll('"', '""')}"`).join(" AND ");
-    const clauses = ["messages_fts MATCH ?", "m.reverted = 0"];
-    const values: Array<string | number> = [match];
+    if (options.sessionId !== undefined && options.projectId !== undefined) {
+      return this.db.query(`
+        SELECT f.session_id AS sessionId, f.message_id AS messageId, m.seq AS seq,
+          snippet(messages_fts, 3, '', '', '…', 20) AS snippet, s.owner_user_id AS ownerUserId
+        FROM messages_fts AS f
+        JOIN messages AS m ON m.rowid = f.rowid
+        JOIN sessions AS s ON s.id = m.session_id
+        WHERE messages_fts MATCH ? AND m.reverted = 0 AND f.session_id = ? AND s.project_id = ?
+        ORDER BY rank, m.created_at DESC
+        LIMIT ? OFFSET ?
+      `).all(match, options.sessionId, options.projectId, options.limit, options.offset) as Array<{
+        sessionId: string; messageId: string; seq: number; snippet: string; ownerUserId: string;
+      }>;
+    }
     if (options.sessionId !== undefined) {
-      clauses.push("f.session_id = ?");
-      values.push(options.sessionId);
+      return this.db.query(`
+        SELECT f.session_id AS sessionId, f.message_id AS messageId, m.seq AS seq,
+          snippet(messages_fts, 3, '', '', '…', 20) AS snippet, s.owner_user_id AS ownerUserId
+        FROM messages_fts AS f
+        JOIN messages AS m ON m.rowid = f.rowid
+        JOIN sessions AS s ON s.id = m.session_id
+        WHERE messages_fts MATCH ? AND m.reverted = 0 AND f.session_id = ?
+        ORDER BY rank, m.created_at DESC
+        LIMIT ? OFFSET ?
+      `).all(match, options.sessionId, options.limit, options.offset) as Array<{
+        sessionId: string; messageId: string; seq: number; snippet: string; ownerUserId: string;
+      }>;
     }
     if (options.projectId !== undefined) {
-      clauses.push("s.project_id = ?");
-      values.push(options.projectId);
+      return this.db.query(`
+        SELECT f.session_id AS sessionId, f.message_id AS messageId, m.seq AS seq,
+          snippet(messages_fts, 3, '', '', '…', 20) AS snippet, s.owner_user_id AS ownerUserId
+        FROM messages_fts AS f
+        JOIN messages AS m ON m.rowid = f.rowid
+        JOIN sessions AS s ON s.id = m.session_id
+        WHERE messages_fts MATCH ? AND m.reverted = 0 AND s.project_id = ?
+        ORDER BY rank, m.created_at DESC
+        LIMIT ? OFFSET ?
+      `).all(match, options.projectId, options.limit, options.offset) as Array<{
+        sessionId: string; messageId: string; seq: number; snippet: string; ownerUserId: string;
+      }>;
     }
-    if (options.sessionIds !== undefined) {
-      if (options.sessionIds.length === 0) return [];
-      clauses.push(`f.session_id IN (${options.sessionIds.map(() => "?").join(", ")})`);
-      values.push(...options.sessionIds);
-    }
-    const rows = this.db.query(`
+    return this.db.query(`
       SELECT f.session_id AS sessionId, f.message_id AS messageId, m.seq AS seq,
-        snippet(messages_fts, 3, '', '', '…', 20) AS snippet
+        snippet(messages_fts, 3, '', '', '…', 20) AS snippet, s.owner_user_id AS ownerUserId
       FROM messages_fts AS f
-      JOIN messages AS m ON m.id = f.message_id
+      JOIN messages AS m ON m.rowid = f.rowid
       JOIN sessions AS s ON s.id = m.session_id
-      WHERE ${clauses.join(" AND ")}
+      WHERE messages_fts MATCH ? AND m.reverted = 0
       ORDER BY rank, m.created_at DESC
-      LIMIT ?
-    `).all(...values, options.limit) as Array<{ sessionId: string; messageId: string; seq: number; snippet: string }>;
-    return rows;
+      LIMIT ? OFFSET ?
+    `).all(match, options.limit, options.offset) as Array<{
+      sessionId: string; messageId: string; seq: number; snippet: string; ownerUserId: string;
+    }>;
   }
 
-  private indexMessage(id: string, sessionId: string, projectId: string, parts: MessagePart[]): void {
-    const content = parts.flatMap((part) => {
-      if (part.type === "text" || part.type === "reasoning" || part.type === "notice") return [part.text];
-      if (part.type === "tool_result") return part.content.filter((item) => item.type === "text").map((item) => item.text);
-      if (part.type === "compaction") return [part.summary];
-      return [];
-    }).join("\n");
+  private indexMessageRow(rowid: number, id: string, sessionId: string, projectId: string, content: string): void {
     this.db.query(`
-      INSERT INTO messages_fts (message_id, session_id, project_id, content) VALUES (?, ?, ?, ?)
-    `).run(id, sessionId, projectId, content);
+      INSERT INTO messages_fts (rowid, message_id, session_id, project_id, content) VALUES (?, ?, ?, ?, ?)
+    `).run(rowid, id, sessionId, projectId, content);
   }
 
   private projectFromRow(row: ProjectRow): Project {
@@ -833,7 +1033,7 @@ export function getRunRow(db: Database, runId: string): RunRow | null {
 
 type AttachmentInput = { data: string; mimeType: string; name?: string };
 
-function validateAttachment(input: AttachmentInput) {
+export function validateAttachment(input: AttachmentInput) {
   if (typeof input.data !== "string" || input.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(input.data)) {
     throw new TypeError("File data must be valid base64.");
   }
@@ -862,11 +1062,12 @@ export async function writeToolAttachments(blobsDir: string, values: unknown, si
     validateAttachment(input);
     inputs.push(input);
   }
-  const parts = [];
-  for (const input of inputs) {
+  signal.throwIfAborted();
+  const parts = await Promise.all(inputs.map(async (input) => {
     signal.throwIfAborted();
-    parts.push(await storeAttachment(blobsDir, input));
-  }
+    return storeAttachment(blobsDir, input);
+  }));
+  signal.throwIfAborted();
   return parts;
 }
 

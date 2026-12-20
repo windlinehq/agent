@@ -90,7 +90,7 @@ import type {
   UpdateSessionPatch,
 } from "@windline/sdk-dev";
 import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, configPermissions, inferencePermissions, type PluginContext } from "@windline/sdk";
-import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
+import { AgentStore, decodeRunRow, extractSearchText, getRunRow, newId, nowIso, readAttachment, validateAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
 import { projectContextId } from "./project-config.js";
 import { projectIcon } from "./project-icon.js";
@@ -134,7 +134,6 @@ type ToolAccess = {
   triggerContext?: TriggerExecutionContext;
 };
 type SubagentQuery = { parentSessionId: string; parentRunId: string; limit?: number };
-type ModelCatalogConfig = AgentConfigValues["modelCatalog"];
 class ToolResolutionError extends Error {}
 class CompactionUnavailableError extends Error {}
 class PermissionDeniedError extends Error {}
@@ -152,6 +151,7 @@ type HandoffMessageRow = {
   aborted: number;
   reverted: number;
   created_at: string;
+  headers_json?: string | null;
   run_kind: "turn" | "tool" | null;
   run_outcome: "completed" | "cancelled" | "failed" | null;
   run_status: "queued" | "running" | "completed" | "cancelled" | "failed" | null;
@@ -160,6 +160,23 @@ type HandoffMessageRow = {
   origin_provider: string | null;
   origin_model_json: string | null;
 };
+type CompiledTransformRule = {
+  id: string;
+  pattern: import("re2-wasm").RE2;
+  replace: string;
+  maxInputBytes: number;
+  onLimit: "skip" | "fail";
+};
+type CompiledTransformSet = {
+  version: number;
+  userRules: CompiledTransformRule[];
+  toolResultRules: CompiledTransformRule[];
+};
+let re2Ctor: typeof import("re2-wasm").RE2 | undefined;
+async function loadRE2(): Promise<typeof import("re2-wasm").RE2> {
+  if (!re2Ctor) re2Ctor = (await import("re2-wasm")).RE2;
+  return re2Ctor;
+}
 type ActiveRun = {
   approvalMode: ApprovalMode;
   runId: string;
@@ -307,13 +324,27 @@ function canonicalJson(value: unknown): string {
     if (!Number.isFinite(value)) throw new TypeError("Canonical JSON cannot contain non-finite numbers.");
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out += ",";
+      out += canonicalJson(value[i]);
+    }
+    return out + "]";
+  }
   if (isRecord(value)) {
-    const entries = Object.keys(value).sort().flatMap((key) => {
+    const keys = Object.keys(value).sort();
+    let out = "{";
+    let first = true;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
       const item = value[key];
-      return item === undefined ? [] : [`${JSON.stringify(key)}:${canonicalJson(item)}`];
-    });
-    return `{${entries.join(",")}}`;
+      if (item === undefined) continue;
+      if (!first) out += ",";
+      first = false;
+      out += JSON.stringify(key) + ":" + canonicalJson(item);
+    }
+    return out + "}";
   }
   throw new TypeError("Canonical JSON supports only JSON values.");
 }
@@ -363,6 +394,8 @@ export class WindlineAgent {
   private readonly settledInteractions = new Map<string, "expired" | "duplicate" | "not_found">();
   private transformSnapshot: TransformRulesSnapshot | undefined;
   private readonly compiledTransforms = new Map<string, import("re2-wasm").RE2>();
+  private compiledTransformSet: CompiledTransformSet | undefined;
+  private cachedScope: (AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent" | "stopSubagent">) | undefined;
   private transformReindex: Promise<void> = Promise.resolve();
   private closing = false;
   private closePromise: Promise<void> | undefined;
@@ -430,29 +463,29 @@ export class WindlineAgent {
   }
 
   scope(): AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent" | "stopSubagent"> {
-    return {
+    return this.cachedScope ??= {
       createProject: (call, input) => {
         this.requireDelegatedPermission(call, input.delegation, "agent.projects.write");
         return this.createProject(input);
       },
       listProjects: (call, opts) => {
         this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
-        return this.listProjects(opts);
+        return this.listProjects();
       },
       getProject: (call, projectId, opts) => {
         this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
-        return this.getProject(projectId, opts);
+        return this.getProject(projectId);
       },
       getProjectConfig: (call, projectId, plugin, opts) => this.getProjectConfig(call, projectId, plugin, opts),
       patchProjectConfig: (call, projectId, plugin, revision, patch, opts) =>
         this.patchProjectConfig(call, projectId, plugin, revision, patch, opts),
       updateProject: (call, projectId, patch, opts) => {
         this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
-        return this.updateProject(projectId, patch, opts);
+        return this.updateProject(projectId, patch);
       },
       deleteProject: (call, projectId, opts) => {
         this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
-        return this.deleteProject(projectId, opts);
+        return this.deleteProject(projectId);
       },
       createSession: (call, input) => this.createSession(call, input),
       listSessions: (call, filter) => this.listSessions(call, filter),
@@ -460,41 +493,42 @@ export class WindlineAgent {
       readSubagent: (call, query) => this.readSubagent(call, query),
       stopSubagent: (call, query) => this.stopSubagent(call, query),
       getSession: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
-        return this.getSession(sessionId, opts);
+        const { session } = this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        return Promise.resolve(session);
       },
       getSessionOwner: (call, sessionId) => {
         this.requirePrincipalPermission(call, "agent.triggers.execute");
         return this.getSessionOwner(sessionId);
       },
       updateSession: (call, sessionId, patch, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.updateSession(call, sessionId, patch, opts);
+        const { userId, session } = this.requireExistingSession(call, sessionId, opts?.delegation, "write");
+        return this.updateSession(call, session, userId, patch, opts);
       },
       deleteSession: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.deleteSession(call, sessionId, opts);
+        const { session } = this.requireExistingSession(call, sessionId, opts?.delegation, "write");
+        return this.deleteSession(call, session);
       },
       forkSession: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        this.requireDelegatedPermission(call, opts?.delegation, "agent.sessions.create");
-        return this.forkSession(call, sessionId, opts);
+        const { session } = this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
+        this.requireDelegatedPermissionChecked(opts!.delegation, "agent.sessions.create");
+        if (!session) throw new Error(`Session ${JSON.stringify(sessionId)} was not found.`);
+        return this.forkSession(call, session, opts);
       },
       rewindSession: (call, sessionId, targetMessageId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.rewindSession(call, sessionId, targetMessageId, opts);
+        const { session } = this.requireExistingSession(call, sessionId, opts?.delegation, "write");
+        return this.rewindSession(call, session, targetMessageId);
       },
       getSessionMessages: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        this.requireExistingSession(call, sessionId, opts?.delegation, "read");
         return this.getSessionMessages(sessionId, opts);
       },
       getMessageFile: (call, sessionId, messageId, blobId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
-        return this.getMessageFile(sessionId, messageId, blobId, opts);
+        this.requireExistingSession(call, sessionId, opts?.delegation, "read");
+        return this.getMessageFile(sessionId, messageId, blobId);
       },
       getSessionState: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
-        return this.getSessionState(sessionId, opts);
+        const { session } = this.requireExistingSession(call, sessionId, opts?.delegation, "read");
+        return this.getSessionState(session);
       },
       sendMessage: (call, input, opts) => this.sendMessage(call, input, opts),
       sendInterruption: (call, input, opts) => this.sendInterruption(call, input, opts),
@@ -504,21 +538,21 @@ export class WindlineAgent {
         return this.cancelRunForCaller(call, sessionId, runId, opts);
       },
       interruptSession: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.interruptSession(sessionId, opts);
+        this.requireExistingSession(call, sessionId, opts?.delegation, "write");
+        return this.interruptSessionInternal(sessionId);
       },
       cancelQueuedInput: (call, sessionId, inputId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.cancelQueuedInput(sessionId, inputId, opts);
+        this.requireExistingSession(call, sessionId, opts?.delegation, "write");
+        return this.cancelQueuedInput(sessionId, inputId);
       },
       listModels: (call, filter) => this.listModelsForCaller(call, filter),
       setSessionModel: (call, sessionId, model, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.setSessionModel(call, sessionId, model, opts);
+        const { session } = this.requireExistingSession(call, sessionId, opts?.delegation, "write");
+        return this.setSessionModel(call, session, model);
       },
       compactSession: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "write");
-        return this.compactSession(call, sessionId, opts);
+        const { session } = this.requireExistingSession(call, sessionId, opts?.delegation, "write");
+        return this.compactSession(call, session, opts);
       },
       requestInteraction: async (call, input) => {
         const sessionId = input.sessionId;
@@ -530,8 +564,8 @@ export class WindlineAgent {
         return this.respondToInteraction(call, interactionId, response);
       },
       getSessionUsage: (call, sessionId, opts) => {
-        this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
-        return this.getSessionUsage(sessionId, opts);
+        this.requireExistingSession(call, sessionId, opts?.delegation, "read");
+        return this.getSessionUsage(sessionId);
       },
       searchMessages: (call, query) => this.searchMessages(call, query),
     };
@@ -546,11 +580,16 @@ export class WindlineAgent {
     return this.context.tokens.verifyDelegation(delegation, { expectedPlugin: this.context.name }).userId;
   }
 
-  private requireDelegatedPermission(call: CallInfo, delegation: string | undefined, permission: string): string {
-    this.verify(delegation);
+  private requireDelegatedPermission(_call: CallInfo, delegation: string | undefined, permission: string): string {
+    const userId = this.verify(delegation);
     const result = this.context.permissions.check({ permission, delegation });
     if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
-    return result.userId ?? this.verify(delegation);
+    return result.userId ?? userId;
+  }
+
+  private requireDelegatedPermissionChecked(delegation: string, permission: string): void {
+    const result = this.context.permissions.check({ permission, delegation });
+    if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
   }
 
   private requirePrincipalPermission(call: CallInfo, permission: string): void {
@@ -601,23 +640,33 @@ export class WindlineAgent {
     return canonical;
   }
 
-  private modelCatalogConfig(): ModelCatalogConfig {
-    const { modelCatalog } = this.runtimeConfig.current();
-    return modelCatalog;
+  private requireSessionPermission(
+    _call: CallInfo,
+    sessionId: string,
+    delegation: string | undefined,
+    mode: "read" | "write",
+    knownUserId?: string,
+    knownSession?: Session | null,
+  ): { userId: string; session: Session | null } {
+    const userId = knownUserId ?? this.verify(delegation);
+    const session = knownSession !== undefined ? knownSession : this.store.getSession(sessionId);
+    if (!session || userId === "root" || session.ownerUserId === userId) return { userId, session };
+    const permission = `agent.sessions.${sessionId}.${mode}`;
+    const result = this.context.permissions.check({ permission, delegation });
+    if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
+    return { userId, session };
   }
 
-  private requireSessionPermission(
+  private requireExistingSession(
     call: CallInfo,
     sessionId: string,
     delegation: string | undefined,
     mode: "read" | "write",
-  ): void {
-    const userId = this.verify(delegation);
-    const session = this.store.getSession(sessionId);
-    if (!session || userId === "root" || session.ownerUserId === userId) return;
-    const permission = `agent.sessions.${sessionId}.${mode}`;
-    const result = this.context.permissions.check({ permission, delegation });
-    if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
+    knownUserId?: string,
+  ): { userId: string; session: Session } {
+    const { userId, session } = this.requireSessionPermission(call, sessionId, delegation, mode, knownUserId);
+    if (!session) throw new Error(`Session ${JSON.stringify(sessionId)} was not found.`);
+    return { userId, session };
   }
 
   private permissionPatternMatches(pattern: string, permission: string): boolean {
@@ -687,20 +736,7 @@ export class WindlineAgent {
     if (!result.allowed) throw new PermissionDeniedError(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
   }
 
-  private sessionForUser(sessionId: string, delegation: string | undefined): Session {
-    const userId = this.verify(delegation);
-    const session = this.store.getSession(sessionId);
-    if (!session) throw new Error(`Session ${JSON.stringify(sessionId)} was not found.`);
-    if (session.ownerUserId !== userId && userId !== "root") {
-      const read = this.context.permissions.check({ permission: `agent.sessions.${sessionId}.read`, userId });
-      const write = read.allowed ? read : this.context.permissions.check({ permission: `agent.sessions.${sessionId}.write`, userId });
-      if (!write.allowed) throw new Error(write.reason ?? "The verified user does not have access to this session.");
-    }
-    return session;
-  }
-
   private async createProject(input: CreateProjectInput): Promise<Project> {
-    this.verify(input.delegation);
     validateString(input.name, "Project name");
     const workspaceDir = await this.validateWorkspaceDir(input.workspaceDir);
     validateModel(input.defaultModel);
@@ -714,13 +750,11 @@ export class WindlineAgent {
     });
   }
 
-  private listProjects(opts: AgentAuthOptions): Promise<Project[]> {
-    this.verify(opts?.delegation);
+  private listProjects(): Promise<Project[]> {
     return Promise.resolve(this.store.listProjects());
   }
 
-  private getProject(projectId: string, opts: AgentAuthOptions): Promise<Project | null> {
-    this.verify(opts?.delegation);
+  private getProject(projectId: string): Promise<Project | null> {
     return Promise.resolve(this.store.getProject(projectId));
   }
 
@@ -753,10 +787,10 @@ export class WindlineAgent {
   ): Promise<ProjectConfigResult> {
     this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
     if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
-    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
+    this.requireDelegatedPermissionChecked(opts.delegation, configPermissions.read(plugin));
     const layer = await this.context.config.getContext(projectContextId(projectId));
     this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
-    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
+    this.requireDelegatedPermissionChecked(opts.delegation, configPermissions.read(plugin));
     if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
     return this.projectConfigResult(layer, plugin, this.projectConfigWritable(opts.delegation, plugin));
   }
@@ -771,9 +805,9 @@ export class WindlineAgent {
   ): Promise<ProjectConfigResult> {
     this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
     if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
-    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
-    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
-    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.override(plugin));
+    this.requireDelegatedPermissionChecked(opts.delegation, configPermissions.read(plugin));
+    this.requireDelegatedPermissionChecked(opts.delegation, "agent.projects.write");
+    this.requireDelegatedPermissionChecked(opts.delegation, configPermissions.override(plugin));
     if (plugin !== this.context.name && !this.context.permissions.check({
       permission: configPermissions.override(plugin), principal: `plugin:${this.context.name}`,
     }).allowed) {
@@ -806,15 +840,14 @@ export class WindlineAgent {
     }
     // Config validation can await plugin code, so repeat the caller checks before returning.
     this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
-    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
-    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
-    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.override(plugin));
+    this.requireDelegatedPermissionChecked(opts.delegation, configPermissions.read(plugin));
+    this.requireDelegatedPermissionChecked(opts.delegation, "agent.projects.write");
+    this.requireDelegatedPermissionChecked(opts.delegation, configPermissions.override(plugin));
     if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
     return this.projectConfigResult(layer, plugin, this.projectConfigWritable(opts.delegation, plugin));
   }
 
-  private async updateProject(projectId: string, patch: UpdateProjectPatch, opts: AgentAuthOptions): Promise<Project> {
-    this.verify(opts?.delegation);
+  private async updateProject(projectId: string, patch: UpdateProjectPatch): Promise<Project> {
     if (patch.name !== undefined) validateString(patch.name, "Project name");
     const normalizedPatch = {
       ...patch,
@@ -845,8 +878,7 @@ export class WindlineAgent {
     this.store.db.query("DELETE FROM background_tools WHERE intent_id IN (SELECT id FROM messages WHERE session_id = ?)").run(id);
   }
 
-  private async deleteProject(projectId: string, opts: AgentAuthOptions): Promise<void> {
-    this.verify(opts?.delegation);
+  private async deleteProject(projectId: string): Promise<void> {
     this.store.deleteProject(projectId);
     const layer = await this.context.config.getContext?.(projectContextId(projectId));
     await layer?.delete();
@@ -873,7 +905,7 @@ export class WindlineAgent {
       if (parentSessionId) {
         const parent = this.store.getSession(parentSessionId);
         if (!parent) throw new Error(`Parent session ${JSON.stringify(parentSessionId)} was not found.`);
-        this.requireSessionPermission(call, parentSessionId, input.delegation, "write");
+        this.requireSessionPermission(call, parentSessionId, input.delegation, "write", ownerUserId, parent);
       }
     } else if (input.parentRunId) {
       this.requirePrincipalPermission(call, "agent.subagents.spawn");
@@ -935,54 +967,54 @@ export class WindlineAgent {
     return created;
   }
 
-  private listSessions(call: CallInfo, filter: ListSessionsFilter): Promise<ListSessionsResult> {
+  private listSessions(_call: CallInfo, filter: ListSessionsFilter): Promise<ListSessionsResult> {
     const userId = this.verify(filter?.delegation);
     const limit = filter.limit ?? defaultPageSize;
     if (!Number.isInteger(limit) || limit < 1 || limit > maxPageSize) {
       throw new RangeError(`Session list limit must be between 1 and ${maxPageSize}.`);
     }
     const cursor = parseCursor(filter.cursor);
-    const clauses: string[] = [];
-    const values: string[] = [];
-    if (filter.projectId) { clauses.push("project_id = ?"); values.push(filter.projectId); }
-    if (filter.parentSessionId) { clauses.push("parent_session_id = ?"); values.push(filter.parentSessionId); }
-    if (filter.status) { clauses.push("status = ?"); values.push(filter.status); }
-    if (cursor) {
-      clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
-      values.push(cursor.createdAt, cursor.createdAt, cursor.id);
+    const baseOptions = {
+      ...(filter.projectId ? { projectId: filter.projectId } : {}),
+      ...(filter.parentSessionId ? { parentSessionId: filter.parentSessionId } : {}),
+      ...(filter.status ? { status: filter.status } : {}),
+    };
+    if (userId === "root") {
+      const page = this.store.listSessions({ ...baseOptions, limit, ...(cursor ? { cursor } : {}) });
+      return Promise.resolve({
+        sessions: page.sessions,
+        defaultApprovalMode: this.runtimeConfig.current().defaultApprovalMode,
+        ...(page.nextCursor ? { nextCursor: formatCursor(page.nextCursor) } : {}),
+      });
     }
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const candidates = this.store.db.query(`SELECT id FROM sessions ${where} ORDER BY created_at DESC, id DESC`)
-      .all(...values) as Array<{ id: string }>;
-    const readable = candidates.flatMap(({ id }) => {
-      const session = this.store.getSession(id);
-      if (!session) return [];
-      if (userId === "root" || session.ownerUserId === userId) return [session];
-      const allowed = this.context.permissions.check({
-        permission: `agent.sessions.${id}.read`, delegation: filter.delegation,
-      }).allowed;
-      return allowed ? [session] : [];
-    });
+    const readable: Session[] = [];
+    const batchSize = Math.min(Math.max(limit * 2, 64), maxPageSize);
+    let currentCursor = cursor;
+    while (readable.length <= limit) {
+      const batch = this.store.listSessions({
+        ...baseOptions,
+        limit: batchSize,
+        ...(currentCursor ? { cursor: currentCursor } : {}),
+      });
+      for (const session of batch.sessions) {
+        if (session.ownerUserId === userId || this.context.permissions.check({
+          permission: `agent.sessions.${session.id}.read`, delegation: filter.delegation,
+        }).allowed) {
+          readable.push(session);
+          if (readable.length > limit) break;
+        }
+      }
+      if (readable.length > limit || !batch.nextCursor) break;
+      currentCursor = batch.nextCursor;
+    }
     const hasNext = readable.length > limit;
-    const page = readable.slice(0, limit);
+    const page = hasNext ? readable.slice(0, limit) : readable;
     const last = page.at(-1);
     return Promise.resolve({
       sessions: page,
       defaultApprovalMode: this.runtimeConfig.current().defaultApprovalMode,
       ...(hasNext && last ? { nextCursor: formatCursor({ createdAt: last.createdAt, id: last.id }) } : {}),
     });
-  }
-
-  private getSession(sessionId: string, opts: AgentAuthOptions): Promise<Session | null> {
-    const userId = this.verify(opts?.delegation);
-    const session = this.store.getSession(sessionId);
-    if (session && session.ownerUserId !== userId && userId !== "root") {
-      const permission = this.context.permissions.check({
-        permission: `agent.sessions.${sessionId}.read`, delegation: opts.delegation,
-      });
-      if (!permission.allowed) throw new Error(permission.reason ?? "The verified user does not have read access to this session.");
-    }
-    return Promise.resolve(session);
   }
 
   private getSessionOwner(sessionId: string): Promise<SessionOwnerInfo> {
@@ -995,21 +1027,21 @@ export class WindlineAgent {
     } : { sessionId, exists: false });
   }
 
-  private updateSession(call: CallInfo, sessionId: string, patch: UpdateSessionPatch, opts: AgentAuthOptions): Promise<Session> {
-    const session = this.sessionForUser(sessionId, opts?.delegation);
+  private updateSession(call: CallInfo, session: Session, userId: string, patch: UpdateSessionPatch, opts: AgentAuthOptions): Promise<Session> {
+    const sessionId = session.id;
     if (patch.title !== undefined && typeof patch.title !== "string") throw new TypeError("Session title must be a string.");
     if (patch.status !== undefined && patch.status !== "active" && patch.status !== "archived") {
       throw new TypeError("Session status must be active or archived.");
     }
     if (patch.approvalMode !== undefined) {
       if (!isApprovalMode(patch.approvalMode)) throw new TypeError("Invalid approval mode.");
-      if (this.verify(opts.delegation) !== session.ownerUserId) {
+      if (userId !== session.ownerUserId) {
         throw new PermissionDeniedError("Only the session owner can change approvals.");
       }
     }
     if (patch.projectId !== undefined) validateString(patch.projectId, "Project id");
     if (patch.projectId !== undefined && patch.projectId !== session.projectId) {
-      this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
+      this.requireDelegatedPermissionChecked(opts.delegation, "agent.projects.write");
       if (!this.store.getProject(patch.projectId)) {
         throw new Error(`Project ${JSON.stringify(patch.projectId)} was not found.`);
       }
@@ -1021,8 +1053,7 @@ export class WindlineAgent {
       }
       if (patch.parentSessionId != null) {
         validateString(patch.parentSessionId, "Parent session id");
-        this.requireSessionPermission(call, patch.parentSessionId, opts.delegation, "write");
-        const parent = this.sessionForUser(patch.parentSessionId, opts.delegation);
+        const { session: parent } = this.requireExistingSession(call, patch.parentSessionId, opts.delegation, "write", userId);
         if (parent.projectId !== (patch.projectId ?? session.projectId)) throw new Error("Choose a parent in the same project.");
         const seen = new Set([sessionId]);
         for (let ancestor: Session | undefined = parent; ancestor; ) {
@@ -1046,8 +1077,8 @@ export class WindlineAgent {
     })());
   }
 
-  private async deleteSession(call: CallInfo, sessionId: string, opts: AgentAuthOptions): Promise<void> {
-    const session = this.sessionForUser(sessionId, opts?.delegation);
+  private async deleteSession(call: CallInfo, session: Session): Promise<void> {
+    const sessionId = session.id;
     const event: AgentSessionDeleteEvent = {
       sessionId,
       ownerUserId: session.ownerUserId,
@@ -1067,19 +1098,26 @@ export class WindlineAgent {
     if (emitted.cancelled) throw new Error("Session deletion was rejected.");
   }
 
-  private async forkSession(call: CallInfo, sessionId: string, opts: ForkSessionOptions): Promise<Session> {
-    const source = this.sessionForUser(sessionId, opts?.delegation);
+  private async forkSession(call: CallInfo, source: Session, opts: ForkSessionOptions): Promise<Session> {
+    const sessionId = source.id;
     const targetProjectId = opts.projectId ?? source.projectId;
     if (!this.store.getProject(targetProjectId)) throw new Error(`Project ${JSON.stringify(targetProjectId)} was not found.`);
     const sourceRows = this.store.db.query(`
-      SELECT * FROM messages WHERE session_id = ? AND reverted = 0 ORDER BY seq
+      SELECT m.*, mm.headers_json
+      FROM messages AS m
+      LEFT JOIN message_metadata AS mm ON mm.message_id = m.id
+      WHERE m.session_id = ? AND m.reverted = 0
+      ORDER BY m.seq
     `).all(sessionId) as Array<{ id: string; seq: number; role: Message["role"]; kind: Message["kind"];
       untrusted: number; caller: string; owner_user_id: string; trigger_owner_user_id: string | null;
-      run_id: string | null; parts_json: string; interruption_json: string | null; aborted: number; created_at: string }>;
+      run_id: string | null; parts_json: string; interruption_json: string | null; aborted: number;
+      created_at: string; headers_json: string | null }>;
     const selected = opts.upToMessageId === undefined
       ? sourceRows.at(-1)
       : sourceRows.find((message) => message.id === opts.upToMessageId);
     if (opts.upToMessageId !== undefined && !selected) throw new Error("upToMessageId was not found in the source transcript.");
+    const preEmitSnapshot = this.transformSnapshot;
+    const compiledTransforms = await this.ensureCompiledTransforms(preEmitSnapshot);
     const event: AgentSessionForkEvent = {
       sourceSessionId: sessionId,
       upToMessageId: selected?.id ?? "",
@@ -1090,6 +1128,7 @@ export class WindlineAgent {
       caller: call.caller,
     };
     let fork: Session | undefined;
+    const insertedForkMessages: Message[] = [];
     const emitted = await this.context.emit<AgentSessionForkEvent, {
       sessionId: string;
       sourceSessionId: string;
@@ -1101,66 +1140,102 @@ export class WindlineAgent {
         throw new TypeError("Session metadata must be an object.");
       }
       const forkId = newId();
-      fork = this.store.createSession({
-        id: forkId,
-        projectId: envelope.data.targetProjectId,
-        ...(envelope.data.title ? { title: envelope.data.title } : {}),
-        ...(source.model ? { model: source.model } : {}),
-        ownerUserId: source.ownerUserId,
-        caller: envelope.data.caller,
-        ...(selected ? { forkedFrom: { sessionId, upToMessageId: selected.id } } : {}),
-        ...(envelope.data.metadata ? { metadata: envelope.data.metadata } : {}),
-      });
-      if (selected) {
-        const selectedRows = sourceRows.filter((message) => {
-          if (message.seq > selected.seq) return false;
-          if (message.kind !== "compaction") return true;
-          const marker = (JSON.parse(message.parts_json) as MessagePart[]).find((part) => part.type === "compaction");
-          return !(marker?.type === "compaction" && marker.owner === "harness" && marker.summary == null);
+      const targetProject = envelope.data.targetProjectId;
+      this.store.db.transaction(() => {
+        fork = this.store.createSession({
+          id: forkId,
+          projectId: targetProject,
+          ...(envelope.data.title ? { title: envelope.data.title } : {}),
+          ...(source.model ? { model: source.model } : {}),
+          ownerUserId: source.ownerUserId,
+          caller: envelope.data.caller,
+          ...(selected ? { forkedFrom: { sessionId, upToMessageId: selected.id } } : {}),
+          ...(envelope.data.metadata ? { metadata: envelope.data.metadata } : {}),
         });
-        const messageIds = new Map(selectedRows.map((message) => [message.id, newId()]));
-        for (const message of selectedRows) {
-          const parts = (JSON.parse(message.parts_json) as MessagePart[]).map((part) => {
-            if (part.type !== "compaction") return part;
-            const resolved = this.resolveCompactionBoundary(sessionId, part.coversThroughMessageId);
-            const forkedBoundary = resolved ? messageIds.get(resolved.id) : undefined;
-            return forkedBoundary ? { ...part, coversThroughMessageId: forkedBoundary } : part;
-          });
-          const forkMessageId = messageIds.get(message.id)!;
-          const forkMessage = this.store.insertMessage({
-            id: forkMessageId,
-            sessionId: forkId,
-            role: message.role,
-            kind: message.kind,
-            ...(message.untrusted ? { untrusted: true } : {}),
-            caller: message.caller,
-            ownerUserId: message.owner_user_id,
-            ...(message.trigger_owner_user_id ? { triggerOwnerUserId: message.trigger_owner_user_id } : {}),
-            ...(message.run_id ? { runId: message.run_id } : {}),
-            parts,
-            ...(message.interruption_json && { interruption: JSON.parse(message.interruption_json) }),
-            ...(message.aborted ? { aborted: true } : {}),
-            createdAt: message.created_at,
-          });
-          this.scheduleMessageReindex(forkMessage);
-          const headers = this.store.getMessageHeaders(message.id);
-          if (headers) this.store.setMessageHeaders(forkMessageId, headers);
+        if (selected) {
+          const sourceById = new Map<string, (typeof sourceRows)[number]>();
+          for (const row of sourceRows) sourceById.set(row.id, row);
+          const resolveSourceBoundary = (messageId: string): { id: string; seq: number } | undefined => {
+            let row = sourceById.get(messageId);
+            const seen = new Set<string>();
+            while (row?.kind === "compaction") {
+              if (seen.has(row.id)) return undefined;
+              seen.add(row.id);
+              const part = (JSON.parse(row.parts_json) as MessagePart[]).find((item) => item.type === "compaction");
+              if (part?.type !== "compaction") return undefined;
+              row = sourceById.get(part.coversThroughMessageId);
+            }
+            return row ? { id: row.id, seq: row.seq } : undefined;
+          };
+
+          const selectedRows: Array<{ row: (typeof sourceRows)[number]; parts: MessagePart[] }> = [];
+          for (const message of sourceRows) {
+            if (message.seq > selected.seq) break;
+            const parsedParts = JSON.parse(message.parts_json) as MessagePart[];
+            if (message.kind === "compaction") {
+              const marker = parsedParts.find((part) => part.type === "compaction");
+              if (marker?.type === "compaction" && marker.owner === "harness" && marker.summary == null) continue;
+            }
+            selectedRows.push({ row: message, parts: parsedParts });
+          }
+          const messageIds = new Map(selectedRows.map(({ row }) => [row.id, newId()]));
+          const insertHeader = this.store.db.query(
+            "INSERT INTO message_metadata (message_id, headers_json) VALUES (?, ?)",
+          );
+          let nextSeq = 1;
+          for (const { row: message, parts: rawParts } of selectedRows) {
+            const parts = message.kind === "compaction"
+              ? rawParts.map((part) => {
+                if (part.type !== "compaction") return part;
+                const resolved = resolveSourceBoundary(part.coversThroughMessageId);
+                const forkedBoundary = resolved ? messageIds.get(resolved.id) : undefined;
+                return forkedBoundary ? { ...part, coversThroughMessageId: forkedBoundary } : part;
+              })
+              : rawParts;
+            const forkMessageId = messageIds.get(message.id)!;
+            const ftsContent = compiledTransforms
+              ? extractSearchText(this.transformHandoffPartsSync(message.role, parts, compiledTransforms))
+              : undefined;
+            const forkMessage = this.store.insertMessage({
+              id: forkMessageId,
+              sessionId: forkId,
+              projectId: targetProject,
+              seq: nextSeq++,
+              role: message.role,
+              kind: message.kind,
+              ...(message.untrusted ? { untrusted: true } : {}),
+              caller: message.caller,
+              ownerUserId: message.owner_user_id,
+              ...(message.trigger_owner_user_id ? { triggerOwnerUserId: message.trigger_owner_user_id } : {}),
+              ...(message.run_id ? { runId: message.run_id } : {}),
+              parts,
+              ...(ftsContent === undefined ? {} : { ftsContent }),
+              ...(message.interruption_json && { interruption: JSON.parse(message.interruption_json) }),
+              ...(message.aborted ? { aborted: true } : {}),
+              createdAt: message.created_at,
+            });
+            if (message.headers_json !== null) insertHeader.run(forkMessageId, message.headers_json);
+            if (this.transformSnapshot?.version !== preEmitSnapshot?.version && this.transformSnapshot?.rules.length) {
+              insertedForkMessages.push(forkMessage);
+            }
+          }
         }
-      }
+      })();
       return {
-        sessionId: fork.id,
+        sessionId: fork!.id,
         sourceSessionId: sessionId,
-        targetProjectId: fork.projectId,
-        createdAt: fork.createdAt,
+        targetProjectId: fork!.projectId,
+        createdAt: fork!.createdAt,
       };
     }, { editableFields: eventEditableFields["agent@1:SessionFork"] });
     if (emitted.cancelled) throw new Error("Session fork was rejected.");
     if (!fork) throw new Error("Session fork did not produce a session.");
+    for (const msg of insertedForkMessages) this.scheduleMessageReindex(msg);
     return fork;
   }
 
-  private async rewindSession(call: CallInfo, sessionId: string, targetMessageId: string, opts: AgentAuthOptions): Promise<RewindSessionResult> {
-    const session = this.sessionForUser(sessionId, opts?.delegation);
+  private async rewindSession(call: CallInfo, session: Session, targetMessageId: string): Promise<RewindSessionResult> {
+    const sessionId = session.id;
     const worker = this.workers.get(sessionId);
     if (worker) await worker;
     return this.withSessionOperationLock(sessionId, async () => {
@@ -1212,7 +1287,6 @@ export class WindlineAgent {
   }
 
   private getSessionMessages(sessionId: string, opts: GetSessionMessagesOptions): Promise<Message[]> {
-    this.sessionForUser(sessionId, opts?.delegation);
     const limit = opts.limit ?? maxMessagePageSize;
     if (!Number.isInteger(limit) || limit < 1 || limit > maxMessagePageSize) {
       throw new RangeError(`Message list limit must be between 1 and ${maxMessagePageSize}.`);
@@ -1235,9 +1309,7 @@ export class WindlineAgent {
     sessionId: string,
     messageId: string,
     blobId: string,
-    opts: AgentAuthOptions,
   ): Promise<{ data: string; mimeType: string; name?: string } | null> {
-    this.sessionForUser(sessionId, opts?.delegation);
     validateString(messageId, "Message id");
     validateString(blobId, "Blob id");
     const message = this.store.getMessage(messageId, sessionId);
@@ -1254,9 +1326,8 @@ export class WindlineAgent {
     return operation();
   }
 
-  private getSessionState(sessionId: string, opts: AgentAuthOptions): Promise<SessionState> {
-    const session = this.sessionForUser(sessionId, opts?.delegation);
-    if (session.model || this.activeRuns.has(sessionId)) return Promise.resolve(this.sessionState(session));
+  private getSessionState(session: Session): Promise<SessionState> {
+    if (session.model || this.activeRuns.has(session.id)) return Promise.resolve(this.sessionState(session));
     return this.withProjectConfig(session.projectId, () => this.sessionState(session));
   }
 
@@ -1347,8 +1418,67 @@ export class WindlineAgent {
       spawnedBy: call.caller, limit: query.limit ?? 25, cursor: parseCursor(query.cursor),
     });
     page.sessions.forEach(checkAccess);
+    if (page.sessions.length === 0) {
+      return { subagents: [], ...(page.nextCursor && { nextCursor: formatCursor(page.nextCursor) }) };
+    }
+    const project = this.store.getProject(parent.projectId) ?? undefined;
+    const defaultConfig = this.runtimeConfig.current();
+    const now = Date.now();
+    const waitingSessions = new Set<string>();
+    for (const pending of this.pendingInteractions.values()) {
+      if (pending.expiresAt > now) waitingSessions.add(pending.sessionId);
+    }
+    const runningRows = this.store.db.query(`
+      SELECT session_id, id FROM runs
+      WHERE session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?) AND status = 'running'
+      ORDER BY started_at DESC
+    `).all(parent.id) as Array<{ session_id: string; id: string }>;
+    const runningBySession = new Map<string, string>();
+    for (const row of runningRows) {
+      if (!runningBySession.has(row.session_id)) runningBySession.set(row.session_id, row.id);
+    }
+    const queuedRows = this.store.db.query(`
+      SELECT session_id, COUNT(*) AS count FROM queue
+      WHERE session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?)
+      GROUP BY session_id
+    `).all(parent.id) as Array<{ session_id: string; count: number }>;
+    const queuedBySession = new Map<string, number>();
+    for (const row of queuedRows) queuedBySession.set(row.session_id, row.count);
+    const lastTurnRows = this.store.db.query(`
+      SELECT session_id, id, status, error_code FROM (
+        SELECT session_id, id, status, error_code,
+          ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at DESC, id DESC) AS rn
+        FROM runs
+        WHERE kind = 'turn' AND session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?)
+      ) WHERE rn = 1
+    `).all(parent.id) as Array<{ session_id: string; id: string; status: RunRecord["status"]; error_code: string | null }>;
+    const lastTurnBySession = new Map<string, { runId: string; status: RunRecord["status"]; errorCode: string | undefined }>();
+    for (const row of lastTurnRows) {
+      lastTurnBySession.set(row.session_id, {
+        runId: row.id,
+        status: row.status,
+        errorCode: row.error_code ?? undefined,
+      });
+    }
     return {
-      subagents: page.sessions.map(child => this.subagentStatus(child)),
+      subagents: page.sessions.map((child) => {
+        const effectiveModel = this.resolveSessionModel(child, project, this.activeRuns.get(child.id)?.runtimeConfig ?? defaultConfig);
+        const activeRunId = runningBySession.get(child.id);
+        const queuedCount = queuedBySession.get(child.id) ?? 0;
+        const lastRun = lastTurnBySession.get(child.id);
+        const compacting = this.compactingSessions.has(child.id);
+        const status = child.status === "archived" ? "archived"
+          : waitingSessions.has(child.id) ? "waiting"
+          : compacting ? "compacting"
+          : activeRunId ? "running"
+          : queuedCount ? "queued"
+          : lastRun?.status ?? "idle";
+        return {
+          sessionId: child.id, title: child.title, model: effectiveModel, status, activeRunId,
+          queuedCount, updatedAt: child.updatedAt,
+          ...(lastRun && { lastRun }),
+        };
+      }),
       ...(page.nextCursor && { nextCursor: formatCursor(page.nextCursor) }),
     };
   }
@@ -1375,8 +1505,9 @@ export class WindlineAgent {
       }
     }
     const status = this.subagentStatus(child);
-    const messages = await Promise.all(rows.map(async row => {
-      const parts = await this.transformHandoffParts(row.role, row.parts, this.transformSnapshot);
+    const compiled = await this.ensureCompiledTransforms(this.transformSnapshot);
+    const messages = rows.map(row => {
+      const parts = this.transformHandoffPartsSync(row.role, row.parts, compiled);
       return {
         seq: row.seq, role: row.role, kind: row.kind, runId: row.runId, createdAt: row.createdAt,
         aborted: row.aborted, untrusted: row.untrusted,
@@ -1386,7 +1517,7 @@ export class WindlineAgent {
             item.type === "image" ? { type: item.type, mimeType: item.mimeType } : item) };
         }),
       };
-    }));
+    });
     return { ...status, messages, ...next };
   }
 
@@ -1437,9 +1568,9 @@ export class WindlineAgent {
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
       effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
     } else if (input.delegation) {
-      this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
-      session = this.sessionForUser(input.sessionId, input.delegation);
-      ownerInitiated = this.verify(input.delegation) === session.ownerUserId && !input.untrusted;
+      const auth = this.requireExistingSession(call, input.sessionId, input.delegation, "write");
+      session = auth.session;
+      ownerInitiated = auth.userId === session.ownerUserId && !input.untrusted;
       effectiveUserId = session.ownerUserId;
     } else if (input.parentRunId) {
       this.requirePrincipalPermission(call, "agent.subagents.spawn");
@@ -1465,16 +1596,32 @@ export class WindlineAgent {
       throw new TypeError("Message headers must be a record of strings.");
     }
 
-    const parts: MessagePart[] = [];
-    for (const part of input.parts) {
+    const fileIndices: number[] = [];
+    for (let i = 0; i < input.parts.length; i++) {
+      const part = input.parts[i];
       if (!part || typeof part !== "object") throw new TypeError("Each message part must be an object.");
       if (part.type === "text") {
         if (typeof part.text !== "string") throw new TypeError("Text parts must contain a string.");
-        parts.push({ type: "text", text: part.text });
       } else if (part.type === "file") {
-        parts.push(await saveAttachment(this.store.blobsDir, part));
+        validateAttachment(part);
+        fileIndices.push(i);
       } else {
         throw new TypeError("Message part type must be text or file.");
+      }
+    }
+    const parts: MessagePart[] = new Array(input.parts.length);
+    if (fileIndices.length === 0) {
+      for (let i = 0; i < input.parts.length; i++) {
+        parts[i] = { type: "text", text: (input.parts[i] as { type: "text"; text: string }).text };
+      }
+    } else {
+      const savedFiles = await Promise.all(fileIndices.map((idx) =>
+        saveAttachment(this.store.blobsDir, input.parts[idx] as Extract<SendMessageInput["parts"][number], { type: "file" }>)));
+      let fileCursor = 0;
+      for (let i = 0; i < input.parts.length; i++) {
+        const part = input.parts[i]!;
+        if (part.type === "text") parts[i] = { type: "text", text: part.text };
+        else parts[i] = savedFiles[fileCursor++]!;
       }
     }
     return this.enqueueTurn(call, session, effectiveUserId, runApprovalMode(session.approvalMode, ownerInitiated),
@@ -1588,63 +1735,67 @@ export class WindlineAgent {
     const messageId = newId();
     const runCreatedAt = nowIso();
     const triggerOwnerUserId = input.triggerContext?.triggerOwnerUserId;
-    const inputMessage = this.store.insertMessage({
-      id: messageId,
-      sessionId: input.sessionId,
-      role: "user",
-      kind,
-      interruption,
-      ...(input.untrusted ? { untrusted: true } : {}),
-      caller: call.caller,
-      ownerUserId: session.ownerUserId,
-      ...(triggerOwnerUserId ? { triggerOwnerUserId } : {}),
-      runId,
-      parts,
-    });
+    const payloadJson = JSON.stringify({
+      inputId,
+      approvalMode,
+      ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
+      ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
+      effectiveUserId,
+    } satisfies TurnPayload);
+    const { inputMessage, queued } = this.store.db.transaction(() => {
+      const inserted = this.store.insertMessage({
+        id: messageId,
+        sessionId: input.sessionId,
+        projectId: session.projectId,
+        role: "user",
+        kind,
+        interruption,
+        ...(input.untrusted ? { untrusted: true } : {}),
+        caller: call.caller,
+        ownerUserId: session.ownerUserId,
+        ...(triggerOwnerUserId ? { triggerOwnerUserId } : {}),
+        runId,
+        parts,
+      });
+      if (input.headers) this.store.setMessageHeaders(messageId, input.headers);
+      this.store.db.query(`
+        INSERT INTO runs (
+          id, session_id, parent_run_id, kind, inference_provider, model_json, owner_user_id,
+          trigger_owner_user_id, trigger_id, grant_id, caller, untrusted, message_id,
+          status, outcome, created_at
+        ) VALUES (?, ?, ?, 'turn', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?)
+      `).run(
+        runId,
+        input.sessionId,
+        input.parentRunId ?? null,
+        session.ownerUserId,
+        triggerOwnerUserId ?? null,
+        input.triggerContext?.triggerId ?? null,
+        input.triggerContext?.grantId ?? null,
+        call.caller,
+        input.untrusted ? 1 : 0,
+        messageId,
+        runCreatedAt,
+      );
+      const hasExisting = Boolean(this.store.db.query("SELECT 1 FROM queue WHERE session_id = ? LIMIT 1").get(input.sessionId));
+      const active = this.activeRuns.get(input.sessionId);
+      const isQueued = hasExisting || active !== undefined || this.compactingSessions.has(input.sessionId);
+      this.store.db.query(`
+        INSERT INTO queue (id, run_id, session_id, kind, message_id, payload_json, delivery, caller, created_at)
+        VALUES (?, ?, ?, 'turn', ?, ?, ?, ?, ?)
+      `).run(
+        runId,
+        runId,
+        input.sessionId,
+        messageId,
+        payloadJson,
+        delivery,
+        call.caller,
+        runCreatedAt,
+      );
+      return { inputMessage: inserted, queued: isQueued };
+    })();
     this.scheduleMessageReindex(inputMessage);
-    if (input.headers) this.store.setMessageHeaders(messageId, input.headers);
-    this.store.db.query(`
-      INSERT INTO runs (
-        id, session_id, parent_run_id, kind, inference_provider, model_json, owner_user_id,
-        trigger_owner_user_id, trigger_id, grant_id, caller, untrusted, message_id,
-        status, outcome, created_at
-      ) VALUES (?, ?, ?, 'turn', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?)
-    `).run(
-      runId,
-      input.sessionId,
-      input.parentRunId ?? null,
-      session.ownerUserId,
-      triggerOwnerUserId ?? null,
-      input.triggerContext?.triggerId ?? null,
-      input.triggerContext?.grantId ?? null,
-      call.caller,
-      input.untrusted ? 1 : 0,
-      messageId,
-      runCreatedAt,
-    );
-    const existingCount = (this.store.db.query("SELECT COUNT(*) AS count FROM queue WHERE session_id = ?")
-      .get(input.sessionId) as { count: number }).count;
-    const active = this.activeRuns.get(input.sessionId);
-    const queued = existingCount > 0 || active !== undefined || this.compactingSessions.has(input.sessionId);
-    this.store.db.query(`
-      INSERT INTO queue (id, run_id, session_id, kind, message_id, payload_json, delivery, caller, created_at)
-      VALUES (?, ?, ?, 'turn', ?, ?, ?, ?, ?)
-    `).run(
-      runId,
-      runId,
-      input.sessionId,
-      messageId,
-      JSON.stringify({
-        inputId,
-        approvalMode,
-        ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
-        ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
-        effectiveUserId,
-      } satisfies TurnPayload),
-      delivery,
-      call.caller,
-      runCreatedAt,
-    );
     if (opts?.onDelta) this.callbacks.set(runId, opts.onDelta);
     if (delivery === "interrupt") {
       const active = this.activeRuns.get(input.sessionId);
@@ -1668,9 +1819,9 @@ export class WindlineAgent {
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
       effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
     } else if (input.delegation) {
-      this.requireSessionPermission(call, input.sessionId, input.delegation, "write");
-      session = this.sessionForUser(input.sessionId, input.delegation);
-      ownerInitiated = this.verify(input.delegation) === session.ownerUserId && !input.untrusted;
+      const auth = this.requireExistingSession(call, input.sessionId, input.delegation, "write");
+      session = auth.session;
+      ownerInitiated = auth.userId === session.ownerUserId && !input.untrusted;
       effectiveUserId = session.ownerUserId;
     } else {
       throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
@@ -1701,33 +1852,35 @@ export class WindlineAgent {
       throw new TypeError("Tool input must be JSON serializable.");
     }
 
-    this.store.db.query(`
-      INSERT INTO runs (
-        id, session_id, kind, inference_provider, model_json, owner_user_id,
-        trigger_owner_user_id, trigger_id, grant_id, caller, untrusted, message_id,
-        call_id, status, outcome, created_at
-      ) VALUES (?, ?, 'tool', NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, 'queued', NULL, ?)
-    `).run(
-      runId,
-      input.sessionId,
-      session.ownerUserId,
-      input.triggerContext?.triggerOwnerUserId ?? null,
-      input.triggerContext?.triggerId ?? null,
-      input.triggerContext?.grantId ?? null,
-      call.caller,
-      input.untrusted ? 1 : 0,
-      callId,
-      createdAt,
-    );
+    const queued = this.store.db.transaction(() => {
+      this.store.db.query(`
+        INSERT INTO runs (
+          id, session_id, kind, inference_provider, model_json, owner_user_id,
+          trigger_owner_user_id, trigger_id, grant_id, caller, untrusted, message_id,
+          call_id, status, outcome, created_at
+        ) VALUES (?, ?, 'tool', NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, 'queued', NULL, ?)
+      `).run(
+        runId,
+        input.sessionId,
+        session.ownerUserId,
+        input.triggerContext?.triggerOwnerUserId ?? null,
+        input.triggerContext?.triggerId ?? null,
+        input.triggerContext?.grantId ?? null,
+        call.caller,
+        input.untrusted ? 1 : 0,
+        callId,
+        createdAt,
+      );
 
-    const existingCount = (this.store.db.query("SELECT COUNT(*) AS count FROM queue WHERE session_id = ?")
-      .get(input.sessionId) as { count: number }).count;
-    const active = this.activeRuns.get(input.sessionId);
-    const queued = existingCount > 0 || active !== undefined || this.compactingSessions.has(input.sessionId);
-    this.store.db.query(`
-      INSERT INTO queue (id, run_id, session_id, kind, message_id, payload_json, delivery, caller, created_at)
-      VALUES (?, ?, ?, 'tool', NULL, ?, ?, ?, ?)
-    `).run(runId, runId, input.sessionId, payloadJson, delivery, call.caller, createdAt);
+      const hasExisting = Boolean(this.store.db.query("SELECT 1 FROM queue WHERE session_id = ? LIMIT 1").get(input.sessionId));
+      const active = this.activeRuns.get(input.sessionId);
+      const isQueued = hasExisting || active !== undefined || this.compactingSessions.has(input.sessionId);
+      this.store.db.query(`
+        INSERT INTO queue (id, run_id, session_id, kind, message_id, payload_json, delivery, caller, created_at)
+        VALUES (?, ?, ?, 'tool', NULL, ?, ?, ?, ?)
+      `).run(runId, runId, input.sessionId, payloadJson, delivery, call.caller, createdAt);
+      return isQueued;
+    })();
     if (delivery === "interrupt") {
       const current = this.activeRuns.get(input.sessionId);
       current?.controller.abort();
@@ -2042,41 +2195,34 @@ export class WindlineAgent {
   }
 
 
-  private getRun(runId: string, opts?: GetRunOptions): Promise<RunRecord | null> {
-    if (opts?.delegation) this.verify(opts.delegation);
-    const row = getRunRow(this.store.db, runId);
-    if (!row) return Promise.resolve(null);
-    if (opts?.delegation) {
-      const userId = this.verify(opts.delegation);
-      if (userId !== row.owner_user_id && userId !== "root") {
-        const permission = this.context.permissions.check({
-          permission: `agent.sessions.${row.session_id}.read`, delegation: opts.delegation,
-        });
-        if (!permission.allowed) throw new Error(permission.reason ?? "The verified user does not have read access to this run.");
-      }
-    }
-    return Promise.resolve(decodeRunRow(row));
-  }
-
   private getRunForCaller(call: CallInfo, runId: string, opts?: GetRunOptions): Promise<RunRecord | null> {
-    if (opts?.delegation) this.verify(opts.delegation);
+    let userId: string | undefined;
+    if (opts?.delegation) userId = this.verify(opts.delegation);
     else this.requirePrincipalPermission(call, "agent.triggers.execute");
     const row = getRunRow(this.store.db, runId);
     if (!row) return Promise.resolve(null);
     if (opts?.delegation) {
-      this.requireSessionPermission(call, row.session_id, opts.delegation, "read");
-      return this.getRun(runId, opts);
+      const session = this.store.getSession(row.session_id);
+      const isOwner = userId === "root" || (session ? session.ownerUserId === userId : row.owner_user_id === userId);
+      if (!isOwner) {
+        const permission = `agent.sessions.${row.session_id}.read`;
+        const result = this.context.permissions.check({ permission, delegation: opts.delegation });
+        if (!result.allowed) throw new Error(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
+      }
+      return Promise.resolve(decodeRunRow(row));
     }
     if (row.caller === call.caller && row.trigger_id) {
-      this.requirePrincipalPermission(call, "agent.triggers.execute");
       return Promise.resolve(decodeRunRow(row));
     }
     throw new PermissionDeniedError("A delegation proof is required to read this run.");
   }
 
-  private async cancelRun(sessionId: string, runId: string, opts?: CancelRunOptions): Promise<{ cancelled: boolean; wasQueued: boolean }> {
-    if (opts?.delegation) this.sessionForUser(sessionId, opts.delegation);
-    const row = getRunRow(this.store.db, runId);
+  private async cancelRun(
+    sessionId: string,
+    runId: string,
+    row: ReturnType<typeof getRunRow>,
+    opts?: CancelRunOptions,
+  ): Promise<{ cancelled: boolean; wasQueued: boolean }> {
     if (!row || row.session_id !== sessionId || row.status === "completed" || row.status === "failed" || row.status === "cancelled") {
       return { cancelled: false, wasQueued: false };
     }
@@ -2110,22 +2256,13 @@ export class WindlineAgent {
     opts?: CancelRunOptions,
   ): Promise<{ cancelled: boolean; wasQueued: boolean }> {
     const row = getRunRow(this.store.db, runId);
-    if (opts?.delegation) this.requireSessionPermission(call, sessionId, opts.delegation, "write");
+    if (opts?.delegation) this.requireExistingSession(call, sessionId, opts.delegation, "write");
     else if (row && row.session_id === sessionId && row.caller === call.caller && row.trigger_id) {
       this.requirePrincipalPermission(call, "agent.triggers.execute");
     } else {
       throw new PermissionDeniedError("A delegation proof is required to cancel this run.");
     }
-    return this.cancelRun(sessionId, runId, opts);
-  }
-
-  private async interruptSession(sessionId: string, opts: { delegation: string }): Promise<{
-    cancelledRunId?: string;
-    droppedRunIds: string[];
-    cancelledSubagentIds: string[];
-  }> {
-    this.sessionForUser(sessionId, opts?.delegation);
-    return this.interruptSessionInternal(sessionId);
+    return this.cancelRun(sessionId, runId, row, opts);
   }
 
   private async interruptSessionInternal(
@@ -2163,12 +2300,17 @@ export class WindlineAgent {
       LEFT JOIN queue AS q ON q.session_id = s.id
       WHERE s.parent_session_id = ? AND (r.id IS NOT NULL OR q.id IS NOT NULL)
     `).all(sessionId) as Array<{ id: string }>;
+    const stoppableChildren = canStopChild
+      ? children.filter((child) => canStopChild(sessionId, child.id))
+      : children;
+    const childResults = stoppableChildren.length > 0
+      ? await Promise.all(stoppableChildren.map((child) => this.interruptSessionInternal(child.id, canStopChild)))
+      : [];
     const cancelledSubagentIds: string[] = [];
-    for (const child of children) {
-      if (canStopChild && !canStopChild(sessionId, child.id)) continue;
-      const result = await this.interruptSessionInternal(child.id, canStopChild);
+    for (let i = 0; i < stoppableChildren.length; i++) {
+      const result = childResults[i]!;
       if (result.cancelledRunId || result.droppedRunIds.length > 0 || result.cancelledSubagentIds.length > 0) {
-        cancelledSubagentIds.push(child.id, ...result.cancelledSubagentIds);
+        cancelledSubagentIds.push(stoppableChildren[i]!.id, ...result.cancelledSubagentIds);
       }
     }
     const worker = this.workers.get(sessionId);
@@ -2180,8 +2322,7 @@ export class WindlineAgent {
     };
   }
 
-  private cancelQueuedInput(sessionId: string, inputId: string, opts: AgentAuthOptions): Promise<boolean> {
-    this.sessionForUser(sessionId, opts?.delegation);
+  private cancelQueuedInput(sessionId: string, inputId: string): Promise<boolean> {
     const rows = this.store.db.query("SELECT id, run_id, kind, payload_json FROM queue WHERE session_id = ?")
       .all(sessionId) as Array<{ id: string; run_id: string; kind: "turn" | "tool"; payload_json: string }>;
     const row = rows.find((item) => item.kind === "turn" && (JSON.parse(item.payload_json) as TurnPayload).inputId === inputId);
@@ -2282,7 +2423,8 @@ export class WindlineAgent {
   }
 
   private applyModelCatalog(models: ModelInfo[], providerFilter?: string): ModelInfo[] {
-    const configured = this.modelCatalogConfig();
+    const config = this.runtimeConfig.current();
+    const configured = config.modelCatalog;
     const byKey = new Map<string, ModelInfo>();
     for (const model of models) {
       if (providerFilter && model.provider !== providerFilter) continue;
@@ -2310,7 +2452,7 @@ export class WindlineAgent {
       });
     }
     for (const [key, model] of byKey) {
-      if (this.runtimeConfig.isModelHidden(model.provider, model.id)) {
+      if (this.runtimeConfig.isModelHidden(model.provider, model.id, config)) {
         byKey.set(key, { ...model, metadata: { ...model.metadata, hidden: true } });
       }
     }
@@ -2321,8 +2463,8 @@ export class WindlineAgent {
     });
   }
 
-  private async setSessionModel(call: CallInfo, sessionId: string, model: ModelRef | null, opts: AgentAuthOptions): Promise<Session> {
-    const session = this.sessionForUser(sessionId, opts?.delegation);
+  private async setSessionModel(call: CallInfo, session: Session, model: ModelRef | null): Promise<Session> {
+    const sessionId = session.id;
     validateModel(model ?? undefined);
     const event: AgentModelSwitchEvent = {
       sessionId,
@@ -2331,27 +2473,28 @@ export class WindlineAgent {
       ownerUserId: session.ownerUserId,
       caller: call.caller,
     };
+    let updated: Session | undefined;
     const emitted = await this.context.emit<AgentModelSwitchEvent, { sessionId: string; model: ModelRef | null }>(
       "agent@1",
       "ModelSwitch",
       event,
       (envelope) => {
         validateModel(envelope.data.toModel ?? undefined);
-        this.store.updateSession(sessionId, { model: envelope.data.toModel });
+        updated = this.store.updateSession(sessionId, { model: envelope.data.toModel });
         return { sessionId, model: envelope.data.toModel };
       },
       { editableFields: eventEditableFields["agent@1:ModelSwitch"] },
     );
     if (emitted.cancelled) throw new Error("Model switch was rejected.");
-    return this.store.getSession(sessionId)!;
+    return updated ?? this.store.getSession(sessionId)!;
   }
 
   private resolveSessionModel(session: Session, project?: Project, config = this.runtimeConfig.current()): ModelRef | undefined {
     return session.model ?? project?.defaultModel ?? config.defaultModel;
   }
 
-  private compactSession(call: CallInfo, sessionId: string, opts: CompactSessionOptions): Promise<CompactSessionResult> {
-    const session = this.sessionForUser(sessionId, opts?.delegation);
+  private compactSession(call: CallInfo, session: Session, opts: CompactSessionOptions): Promise<CompactSessionResult> {
+    const sessionId = session.id;
     if (opts.instructions !== undefined && typeof opts.instructions !== "string") {
       throw new TypeError("Compaction instructions must be a string.");
     }
@@ -2523,22 +2666,18 @@ export class WindlineAgent {
       prompt = `${prompt}\n\nAdditional instructions:\n${input.instructions}`;
     }
 
-    if (input.triggerMessageId && input.contextWindow && input.contextWindow > 0) {
-      const protectedRow = this.store.getMessageRow(input.triggerMessageId, input.session.id);
-      if (protectedRow && await this.estimateTranscriptTokens(this.compactionMessageText(protectedRow)) >= input.contextWindow) {
-        throw new CompactionUnavailableError("The current input alone exceeds the model context window.");
-      }
+    const protectedRow = input.triggerMessageId ? this.store.getMessageRow(input.triggerMessageId, input.session.id) : null;
+    const protectedTailTokens = protectedRow
+      ? await this.estimateTranscriptTokens(this.compactionMessageText(protectedRow), contextProvider ?? null)
+      : 0;
+    if (protectedRow && input.contextWindow && input.contextWindow > 0 && protectedTailTokens >= input.contextWindow) {
+      throw new CompactionUnavailableError("The current input alone exceeds the model context window.");
     }
 
     let targetHistoryTokens = input.targetHistoryTokens;
     if (contextProvider && targetHistoryTokens === undefined) {
-      let modelInfo: ModelInfo | undefined;
-      try {
-        const models = await this.context.scopes.call("inference@1", input.model.provider, "listModels") as ModelInfo[];
-        if (Array.isArray(models)) modelInfo = models.find((item) => item.id === input.model.model);
-      } catch {
-        modelInfo = undefined;
-      }
+      const models = await this.listModelsForProvider(input.model.provider);
+      const modelInfo = models.find((item) => item.id === input.model.model);
       if (modelInfo?.contextWindow && modelInfo.contextWindow >= 1) {
         const toolCatalog = await this.discoverTurnTools(input);
         const attachmentRefs = history.rows.flatMap((row) =>
@@ -2556,7 +2695,7 @@ export class WindlineAgent {
         };
         const [systemPromptTokens, historyTokens, toolSchemaTokens, attachmentTokens] = await Promise.all([
           estimateTokens(prompt),
-          this.estimateTranscriptTokens(history.rows.map((row) => this.compactionMessageText(row)).join("\n")),
+          this.estimateTranscriptTokens(history.rows.map((row) => this.compactionMessageText(row)).join("\n"), contextProvider),
           estimateTokens(JSON.stringify(toolCatalog.specs)),
           estimateTokens(JSON.stringify(attachmentRefs)),
         ]);
@@ -2575,11 +2714,7 @@ export class WindlineAgent {
       }
     }
 
-    const protectedInput = input.triggerMessageId ? this.store.getMessageRow(input.triggerMessageId, input.session.id) : null;
-    const protectedTailTokens = protectedInput
-      ? await this.estimateTranscriptTokens(this.compactionMessageText(protectedInput))
-      : 0;
-    const selected = await this.selectCompactionPrefix(history.rows, undefined, preserveRecentTokens, targetHistoryTokens, protectedTailTokens);
+    const selected = await this.selectCompactionPrefix(history.rows, undefined, preserveRecentTokens, targetHistoryTokens, protectedTailTokens, contextProvider ?? null);
     const selectedRows = selected.rows;
     if (input.signal.aborted) throw new Error("Compaction was cancelled.");
     const lastSelected = selectedRows.at(-1);
@@ -2743,16 +2878,17 @@ export class WindlineAgent {
         };
       }
       if (selectedRows.length === 0) throw new CompactionUnavailableError("There is not enough older conversation history to compact.");
-      const summaryInput = await Promise.all(selectedRows.map(async (row) => {
+      const compiled = await this.ensureCompiledTransforms(this.transformSnapshot);
+      const summaryInput = selectedRows.map((row) => {
         const storedParts = JSON.parse(row.parts_json) as MessagePart[];
-        const transformedParts = await this.transformHandoffParts(row.role, storedParts, this.transformSnapshot);
+        const transformedParts = this.transformHandoffPartsSync(row.role, storedParts, compiled);
         return {
           id: row.id,
           role: row.role,
           ...(row.untrusted ? { untrusted: true } : {}),
           parts: [{ type: "text" as const, text: this.compactionMessageText(row, transformedParts) }],
         };
-      })) as InferenceMessage[];
+      }) as InferenceMessage[];
       const capabilities = await getCapabilities(selectedModel.provider);
       if (!capabilities || typeof capabilities.canDisableNativeTools !== "boolean" ||
           typeof capabilities.nativeToolsDisabled !== "boolean" || !Array.isArray(capabilities.unmediatedNativeTools)) {
@@ -2783,7 +2919,7 @@ export class WindlineAgent {
         throw new Error(summaryResult.error?.message ?? "The compaction provider returned no summary.");
       }
       const tokensBefore = selected.totalTokens;
-      const summaryTokens = await this.estimateTranscriptTokens(summaryResult.text);
+      const summaryTokens = await this.estimateTranscriptTokens(summaryResult.text, contextProvider ?? null);
       const tokensAfter = Math.max(summaryTokens, selected.remainingTokens);
       if (input.signal.aborted) throw new Error("Compaction was cancelled.");
       const resolvedBoundary = this.resolveCompactionBoundary(input.session.id, coversThroughMessageId);
@@ -2883,11 +3019,13 @@ export class WindlineAgent {
 
   private orderedActiveTranscriptRows(sessionId: string): HandoffMessageRow[] {
     const allRows = this.store.db.query(`
-      SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
+      SELECT m.*, mm.headers_json, r.kind AS run_kind, r.outcome AS run_outcome,
         r.status AS run_status, r.rowid AS run_order,
         r.session_id AS origin_session_id,
         r.inference_provider AS origin_provider, r.model_json AS origin_model_json
-      FROM messages AS m LEFT JOIN runs AS r ON r.id = m.run_id
+      FROM messages AS m
+      LEFT JOIN message_metadata AS mm ON mm.message_id = m.id
+      LEFT JOIN runs AS r ON r.id = m.run_id
       WHERE m.session_id = ? AND m.reverted = 0 ORDER BY m.seq
     `).all(sessionId) as HandoffMessageRow[];
     const visibleRows = allRows.filter((row) => !row.run_id || row.run_status !== "queued");
@@ -2920,39 +3058,58 @@ export class WindlineAgent {
     runId: string | undefined,
     rows: HandoffMessageRow[],
   ): Promise<ContextHandoff> {
-    const entries: HandoffEntry[] = [];
     const { session } = access;
-    const toolCatalog = await this.discoverTurnTools(access);
     let contextProvider: string | undefined;
     for (const candidate of this.context.scopes.providers("context@1")) {
       if (await this.providerAvailable("context@1", candidate)) { contextProvider = candidate; break; }
     }
+    const [toolCatalog, rawSnapshot, models] = await Promise.all([
+      this.discoverTurnTools(access),
+      contextProvider
+        ? this.context.scopes.call("context@1", contextProvider, "listTransformRules") as Promise<TransformRulesSnapshot>
+        : Promise.resolve(this.transformSnapshot),
+      this.listModelsForProvider(model.provider),
+    ]);
     let transformSnapshot = this.transformSnapshot;
     if (contextProvider) {
-      const candidate = await this.context.scopes.call("context@1", contextProvider, "listTransformRules") as TransformRulesSnapshot;
-      if (!candidate || !Number.isInteger(candidate.version) || !Array.isArray(candidate.rules)) {
+      if (!rawSnapshot || !Number.isInteger(rawSnapshot.version) || !Array.isArray(rawSnapshot.rules)) {
         throw new TypeError("context@1 returned an invalid transform rule snapshot.");
       }
-      transformSnapshot = candidate;
+      transformSnapshot = rawSnapshot;
     }
-    for (const row of rows) {
+    const compiled = await this.ensureCompiledTransforms(transformSnapshot);
+    const transformedPerRow: MessagePart[][] = new Array(rows.length);
+    const metadatas: MessageDecoratorMetadata[] | undefined = contextProvider ? new Array(rows.length) : undefined;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
       const stored = JSON.parse(row.parts_json) as MessagePart[];
-      const transformed = await this.transformHandoffParts(row.role, stored, transformSnapshot);
-      const metadata: MessageDecoratorMetadata = {
-        caller: row.caller,
-        ownerUserId: row.owner_user_id,
-        timestamp: row.created_at,
-        role: row.role,
-        ...(row.untrusted ? { untrusted: true } : {}),
-        ...(this.store.getMessageHeaders(row.id) ? { meta: this.store.getMessageHeaders(row.id) } : {}),
-      };
-      const decorations = contextProvider
-        ? await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[]
-        : [];
-      if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
-        throw new TypeError("context@1 returned invalid message decorations.");
+      transformedPerRow[i] = this.transformHandoffPartsSync(row.role, stored, compiled);
+      if (metadatas) {
+        const headers = row.headers_json !== undefined
+          ? (row.headers_json ? JSON.parse(row.headers_json) as Record<string, string> : undefined)
+          : this.store.getMessageHeaders(row.id);
+        metadatas[i] = {
+          caller: row.caller,
+          ownerUserId: row.owner_user_id,
+          timestamp: row.created_at,
+          role: row.role,
+          ...(row.untrusted ? { untrusted: true } : {}),
+          ...(headers ? { meta: headers } : {}),
+        };
       }
-      entries.push(this.serializeHandoffEntry(row, entries.length + 1, decorations, transformed));
+    }
+    const decorationsPerRow: string[][] = contextProvider && metadatas
+      ? await Promise.all(metadatas.map(async (metadata) => {
+        const decorations = await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[];
+        if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
+          throw new TypeError("context@1 returned invalid message decorations.");
+        }
+        return decorations;
+      }))
+      : [];
+    const entries: HandoffEntry[] = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      entries[i] = this.serializeHandoffEntry(rows[i]!, i + 1, decorationsPerRow[i] ?? [], transformedPerRow[i]!);
     }
     const last = entries.at(-1);
     if (!last) throw new CompactionUnavailableError("There is no transcript history to compact.");
@@ -2966,11 +3123,7 @@ export class WindlineAgent {
       entries,
       tools: toolCatalog.specs,
     };
-    let modelInfo: ModelInfo | undefined;
-    try {
-      const models = await this.context.scopes.call("inference@1", model.provider, "listModels") as ModelInfo[];
-      if (Array.isArray(models)) modelInfo = models.find((item) => item.id === model.model);
-    } catch { modelInfo = undefined; }
+    const modelInfo = models.find((item) => item.id === model.model);
     if (contextProvider) {
       const project = this.store.getProject(session.projectId);
       const estimateTokens = async (value: string): Promise<number> => {
@@ -2981,14 +3134,15 @@ export class WindlineAgent {
         return estimate;
       };
       const attachmentRefs = entries.flatMap((entry) => entry.parts.filter((part) => part.type === "attachment_ref"));
-      const [toolSchemaTokens, attachmentTokens] = await Promise.all([
+      const [toolSchemaTokens, attachmentTokens, workspaceDir] = await Promise.all([
         estimateTokens(JSON.stringify(toolCatalog.specs)),
         estimateTokens(JSON.stringify(attachmentRefs)),
+        project ? this.validateWorkspaceDir(project.workspaceDir, project.workspaceDir) : Promise.resolve(""),
       ]);
       const prompt = await this.context.scopes.call("context@1", contextProvider, "buildSystemPrompt", {
         sessionId: session.id,
         projectId: session.projectId,
-        workspaceDir: project ? await this.validateWorkspaceDir(project.workspaceDir, project.workspaceDir) : "",
+        workspaceDir,
         ownerUserId: session.ownerUserId,
         model: {
           id: model.model,
@@ -3012,8 +3166,11 @@ export class WindlineAgent {
     preserveRecentTokens: number,
     targetHistoryTokens: number | undefined,
     protectedTailTokens = 0,
+    resolvedContextProvider?: string | null,
   ): Promise<{ rows: HandoffMessageRow[]; totalTokens: number; remainingTokens: number }> {
-    const tokenCounts = await Promise.all(rows.map((row) => this.estimateTranscriptTokens(this.compactionMessageText(row))));
+    const tokenCounts = await Promise.all(
+      rows.map((row) => this.estimateTranscriptTokens(this.compactionMessageText(row), resolvedContextProvider)),
+    );
     const totalTokens = tokenCounts.reduce((sum, value) => sum + value, protectedTailTokens);
     const keepAtLeast = Math.max(preserveRecentTokens, targetHistoryTokens ?? 0);
     const selected: HandoffMessageRow[] = [];
@@ -3039,17 +3196,22 @@ export class WindlineAgent {
     return `${row.role.toUpperCase()}: ${content}`;
   }
 
-  private async estimateTranscriptTokens(text: string): Promise<number> {
+  private async estimateTranscriptTokens(text: string, resolvedContextProvider?: string | null): Promise<number> {
     let provider: string | undefined;
-    for (const candidate of this.context.scopes.providers("context@1")) {
-      if (await this.providerAvailable("context@1", candidate)) { provider = candidate; break; }
+    if (resolvedContextProvider !== undefined) {
+      provider = resolvedContextProvider ?? undefined;
+    } else {
+      for (const candidate of this.context.scopes.providers("context@1")) {
+        if (await this.providerAvailable("context@1", candidate)) { provider = candidate; break; }
+      }
     }
+    const byteLen = Buffer.byteLength(text, "utf8");
     if (provider) {
-      const redacted = "x".repeat(Buffer.byteLength(text, "utf8"));
+      const redacted = "x".repeat(byteLen);
       const estimate = await this.context.scopes.call("context@1", provider, "estimateTokens", redacted) as number;
       if (typeof estimate === "number" && Number.isFinite(estimate) && estimate >= 0) return estimate;
     }
-    return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+    return Math.ceil(byteLen / 4);
   }
 
   private persistCompaction(input: {
@@ -3339,6 +3501,7 @@ export class WindlineAgent {
   handleTransformRulesChanged(): Promise<void> {
     this.transformSnapshot = undefined;
     this.compiledTransforms.clear();
+    this.compiledTransformSet = undefined;
     const task = this.transformReindex.then(() => this.reindexSearchView());
     this.transformReindex = task.catch(() => {
       this.warn("Message search reindex failed.");
@@ -3347,8 +3510,9 @@ export class WindlineAgent {
   }
 
   private scheduleMessageReindex(message: Message): void {
+    if (!this.transformSnapshot?.rules.length) return;
     const task = this.transformReindex.then(async () => {
-      if (!this.transformSnapshot) return;
+      if (!this.transformSnapshot?.rules.length) return;
       const transformed = await this.transformHandoffParts(message.role, message.parts, this.transformSnapshot);
       this.store.reindexMessage(message.id, message.sessionId, transformed);
     });
@@ -3373,14 +3537,25 @@ export class WindlineAgent {
       }
     }
     this.transformSnapshot = selected;
-    const rows = this.store.db.query(`
-      SELECT id, session_id, role, parts_json FROM messages WHERE reverted = 0 ORDER BY seq
-    `).all() as Array<{ id: string; session_id: string; role: Message["role"]; parts_json: string }>;
-    for (const row of rows) {
-      const stored = JSON.parse(row.parts_json) as MessagePart[];
-      const transformed = await this.transformHandoffParts(row.role, stored, selected);
-      this.store.reindexMessage(row.id, row.session_id, transformed);
-    }
+    const compiled = await this.ensureCompiledTransforms(selected);
+    this.store.db.transaction(() => {
+      this.store.db.exec("DELETE FROM messages_fts");
+      const rows = this.store.db.query(`
+        SELECT m.rowid AS rowid, m.id, m.session_id, s.project_id, m.role, m.parts_json
+        FROM messages AS m
+        JOIN sessions AS s ON s.id = m.session_id
+        WHERE m.reverted = 0
+        ORDER BY m.seq
+      `).all() as Array<{ rowid: number; id: string; session_id: string; project_id: string; role: Message["role"]; parts_json: string }>;
+      const insertFts = this.store.db.query(
+        "INSERT INTO messages_fts (rowid, message_id, session_id, project_id, content) VALUES (?, ?, ?, ?, ?)",
+      );
+      for (const row of rows) {
+        const stored = JSON.parse(row.parts_json) as MessagePart[];
+        const transformed = this.transformHandoffPartsSync(row.role, stored, compiled);
+        insertFts.run(row.rowid, row.id, row.session_id, row.project_id, extractSearchText(transformed));
+      }
+    })();
   }
 
   private async providerAvailable(scope: "inference@1" | "tools@1" | "context@1", provider: string): Promise<boolean> {
@@ -3401,8 +3576,7 @@ export class WindlineAgent {
     }
   }
 
-  private getSessionUsage(sessionId: string, opts: AgentAuthOptions): Promise<SessionUsage> {
-    this.sessionForUser(sessionId, opts?.delegation);
+  private getSessionUsage(sessionId: string): Promise<SessionUsage> {
     const rows = this.store.db.query(`
       SELECT id, model_json, usage_json, ended_at FROM runs
       WHERE session_id = ? AND kind = 'turn' AND outcome = 'completed' AND usage_json IS NOT NULL
@@ -3430,7 +3604,6 @@ export class WindlineAgent {
     seq: number;
     snippet: string;
   }>> {
-    let permittedSessionIds: Set<string> | undefined;
     let userId: string | undefined;
     let triggerContext: TriggerExecutionContext | undefined;
     let callerSession: Session | null = null;
@@ -3448,60 +3621,96 @@ export class WindlineAgent {
     } else {
       throw new TypeError("A delegation proof or active parent run is required.");
     }
-    if (userId === "root") {
-      permittedSessionIds = undefined;
-    } else {
-      const rows = this.store.db.query("SELECT id FROM sessions").all() as Array<{ id: string }>;
-      permittedSessionIds = new Set();
-      for (const { id } of rows) {
-        const session = this.store.getSession(id);
-        if (!session) continue;
-        if (userId && session.ownerUserId === userId) {
-          permittedSessionIds.add(id);
-          continue;
-        }
-        if (userId) {
-          const permission = `agent.sessions.${id}.read`;
-          const result = this.context.permissions.check({ permission, delegation: query.delegation });
-          if (result.allowed) permittedSessionIds.add(id);
-          continue;
-        }
-        if (!callerSession) continue;
-        const permission = `agent.sessions.${id}.read`;
-        const triggerOwner = triggerContext?.triggerOwnerUserId ?? callerSession.ownerUserId;
-        if (!triggerContext || triggerOwner === callerSession.ownerUserId) {
-          const result = session.ownerUserId === triggerOwner
-            ? { allowed: true }
-            : this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller });
-          if (result.allowed) permittedSessionIds.add(id);
-          continue;
-        }
-        const firstOwns = session.ownerUserId === triggerOwner;
-        const secondOwns = session.ownerUserId === callerSession.ownerUserId;
-        const result = firstOwns && secondOwns
-          ? { allowed: true }
-          : firstOwns
-            ? this.context.permissions.check({ permission, userId: callerSession.ownerUserId, caller: call.caller })
-            : secondOwns
-              ? this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller })
-              : this.context.permissions.checkBoth({
-                permissions: [permission],
-                first: { userId: triggerOwner, caller: call.caller },
-                second: { userId: callerSession.ownerUserId, caller: call.caller },
-              });
-        if (result.allowed) permittedSessionIds.add(id);
-      }
-    }
     const limit = query.limit ?? defaultPageSize;
     if (!Number.isInteger(limit) || limit < 1 || limit > maxPageSize) throw new RangeError("Search limit is out of range.");
+
+    const canReadSession = (sessionId: string, ownerUserId: string): boolean => {
+      if (userId === "root") return true;
+      if (userId) {
+        if (ownerUserId === userId) return true;
+        return this.context.permissions.check({
+          permission: `agent.sessions.${sessionId}.read`, delegation: query.delegation,
+        }).allowed;
+      }
+      if (!callerSession) return false;
+      const permission = `agent.sessions.${sessionId}.read`;
+      const triggerOwner = triggerContext?.triggerOwnerUserId ?? callerSession.ownerUserId;
+      if (!triggerContext || triggerOwner === callerSession.ownerUserId) {
+        return ownerUserId === triggerOwner ||
+          this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller }).allowed;
+      }
+      const firstOwns = ownerUserId === triggerOwner;
+      const secondOwns = ownerUserId === callerSession.ownerUserId;
+      if (firstOwns && secondOwns) return true;
+      if (firstOwns) {
+        return this.context.permissions.check({ permission, userId: callerSession.ownerUserId, caller: call.caller }).allowed;
+      }
+      if (secondOwns) {
+        return this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller }).allowed;
+      }
+      return this.context.permissions.checkBoth({
+        permissions: [permission],
+        first: { userId: triggerOwner, caller: call.caller },
+        second: { userId: callerSession.ownerUserId, caller: call.caller },
+      }).allowed;
+    };
+
+    const match = AgentStore.buildFtsQuery(query.text);
+    if (!match) return [];
+
+    if (query.sessionId) {
+      if (userId !== "root") {
+        const targetSession = this.store.db.query("SELECT owner_user_id FROM sessions WHERE id = ?")
+          .get(query.sessionId) as { owner_user_id: string } | null;
+        if (!targetSession || !canReadSession(query.sessionId, targetSession.owner_user_id)) return [];
+      }
+      await this.transformReindex;
+      const rows = this.store.findMessagesChunk(match, {
+        sessionId: query.sessionId,
+        ...(query.projectId ? { projectId: query.projectId } : {}),
+        limit,
+        offset: 0,
+      });
+      return rows.map(({ sessionId, messageId, seq, snippet }) => ({ sessionId, messageId, seq, snippet }));
+    }
+
     await this.transformReindex;
-    const matches = this.store.findMessages(query.text, {
-      ...(query.sessionId ? { sessionId: query.sessionId } : {}),
-      ...(query.projectId ? { projectId: query.projectId } : {}),
-      ...(permittedSessionIds ? { sessionIds: [...permittedSessionIds] } : {}),
-      limit,
-    });
-    return matches;
+
+    if (userId === "root") {
+      const rows = this.store.findMessagesChunk(match, {
+        ...(query.projectId ? { projectId: query.projectId } : {}),
+        limit,
+        offset: 0,
+      });
+      return rows.map(({ sessionId, messageId, seq, snippet }) => ({ sessionId, messageId, seq, snippet }));
+    }
+
+    const permissionCache = new Map<string, boolean>();
+    const results: Array<{ sessionId: string; messageId: string; seq: number; snippet: string }> = [];
+    let offset = 0;
+    let chunkSize = Math.min(Math.max(limit * 2, 64), maxPageSize);
+    while (results.length < limit) {
+      const chunk = this.store.findMessagesChunk(match, {
+        ...(query.projectId ? { projectId: query.projectId } : {}),
+        limit: chunkSize,
+        offset,
+      });
+      for (const row of chunk) {
+        let allowed = permissionCache.get(row.sessionId);
+        if (allowed === undefined) {
+          allowed = canReadSession(row.sessionId, row.ownerUserId);
+          permissionCache.set(row.sessionId, allowed);
+        }
+        if (allowed) {
+          results.push({ sessionId: row.sessionId, messageId: row.messageId, seq: row.seq, snippet: row.snippet });
+          if (results.length >= limit) break;
+        }
+      }
+      if (chunk.length < chunkSize) break;
+      offset += chunk.length;
+      if (chunkSize < maxPageSize) chunkSize = Math.min(chunkSize * 2, maxPageSize);
+    }
+    return results;
   }
 
   private scheduleRun(sessionId: string, runId: string): void {
@@ -4141,11 +4350,12 @@ export class WindlineAgent {
   }> {
     if (project) project = { ...project, workspaceDir: await this.validateWorkspaceDir(project.workspaceDir, project.workspaceDir) };
     const allRows = this.store.db.query(`
-      SELECT m.*, r.kind AS run_kind, r.outcome AS run_outcome,
+      SELECT m.*, mm.headers_json, r.kind AS run_kind, r.outcome AS run_outcome,
         r.status AS run_status, r.rowid AS run_order,
         r.session_id AS origin_session_id,
         r.inference_provider AS origin_provider, r.model_json AS origin_model_json
       FROM messages AS m
+      LEFT JOIN message_metadata AS mm ON mm.message_id = m.id
       LEFT JOIN runs AS r ON r.id = m.run_id
       WHERE m.session_id = ? AND m.reverted = 0
       ORDER BY m.seq
@@ -4160,23 +4370,30 @@ export class WindlineAgent {
     }
     rows = rows.slice(0, inputIndex + 1);
 
-    const toolCatalog = await this.discoverTurnTools({
-      session, caller: runRow.caller, effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
-      triggerContext: payload.triggerContext,
-    });
     let contextProvider: string | undefined;
     for (const provider of this.context.scopes.providers("context@1")) {
       if (await this.providerAvailable("context@1", provider)) { contextProvider = provider; break; }
     }
+    const [toolCatalog, rawSnapshot, models] = await Promise.all([
+      this.discoverTurnTools({
+        session, caller: runRow.caller, effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
+        triggerContext: payload.triggerContext,
+      }),
+      contextProvider
+        ? this.context.scopes.call("context@1", contextProvider, "listTransformRules") as Promise<TransformRulesSnapshot>
+        : Promise.resolve(this.transformSnapshot),
+      this.listModelsForProvider(model.provider),
+    ]);
     let transformSnapshot = this.transformSnapshot;
     if (contextProvider) {
-      const snapshot = await this.context.scopes.call("context@1", contextProvider, "listTransformRules") as TransformRulesSnapshot;
+      const snapshot = rawSnapshot;
       if (!snapshot || !Number.isInteger(snapshot.version) || !Array.isArray(snapshot.rules)) {
         throw new TypeError("context@1 returned an invalid transform rule snapshot.");
       }
       transformSnapshot = snapshot;
       if (this.transformSnapshot?.version !== snapshot.version) {
         this.compiledTransforms.clear();
+        this.compiledTransformSet = undefined;
         this.transformSnapshot = snapshot;
         const task = this.transformReindex.then(() => this.reindexSearchView(snapshot));
         this.transformReindex = task.catch(() => {
@@ -4187,38 +4404,56 @@ export class WindlineAgent {
       this.transformSnapshot = snapshot;
     }
 
+    const compiledTransforms = await this.ensureCompiledTransforms(transformSnapshot);
+    const firstUserRow = allRows.find((r) => r.kind === "user");
     const attachments = new Map<string, string>();
-    const entries: HandoffEntry[] = [];
+    const transformedPerRow: MessagePart[][] = new Array(rows.length);
+    const metadatas: MessageDecoratorMetadata[] | undefined = contextProvider ? new Array(rows.length) : undefined;
     let titleInput: string | undefined;
-    for (const row of rows) {
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
       const storedParts = JSON.parse(row.parts_json) as MessagePart[];
-      const transformedParts = await this.transformHandoffParts(row.role, storedParts, transformSnapshot);
-      if (row.id === fromEntryId && row.kind === "user" && allRows.find(r => r.kind === "user") === row) {
+      const transformedParts = this.transformHandoffPartsSync(row.role, storedParts, compiledTransforms);
+      transformedPerRow[i] = transformedParts;
+      if (row.id === fromEntryId && row.kind === "user" && firstUserRow === row) {
         // The web client seeds new chats with a preview of the original message.
         if (!session.title || (session.caller === "plugin:windline-ui" &&
             session.title === messageText(storedParts).replace(/\s+/g, " ").slice(0, 90))) {
           titleInput = messageText(transformedParts);
         }
       }
-      const metadata: MessageDecoratorMetadata = {
-        caller: row.caller,
-        ownerUserId: row.owner_user_id,
-        timestamp: row.created_at,
-        role: row.role,
-        ...(row.untrusted ? { untrusted: true } : {}),
-        ...(this.store.getMessageHeaders(row.id) ? { meta: this.store.getMessageHeaders(row.id) } : {}),
-      };
-      let decorations: string[] = [];
-      if (contextProvider) {
-        decorations = await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[];
-        if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
-          throw new TypeError("context@1 returned invalid message decorations.");
-        }
+      if (metadatas) {
+        const headers = row.headers_json !== undefined
+          ? (row.headers_json ? JSON.parse(row.headers_json) as Record<string, string> : undefined)
+          : this.store.getMessageHeaders(row.id);
+        metadatas[i] = {
+          caller: row.caller,
+          ownerUserId: row.owner_user_id,
+          timestamp: row.created_at,
+          role: row.role,
+          ...(row.untrusted ? { untrusted: true } : {}),
+          ...(headers ? { meta: headers } : {}),
+        };
       }
       for (const part of transformedParts) {
         if (row.role !== "assistant" && part.type === "file" && !attachments.has(part.blobId)) attachments.set(part.blobId, part.mimeType);
       }
-      entries.push(this.serializeHandoffEntry(row, entries.length + 1, decorations, transformedParts));
+    }
+
+    const decorationsPerRow: string[][] = contextProvider && metadatas
+      ? await Promise.all(metadatas.map(async (metadata) => {
+        const decorations = await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[];
+        if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
+          throw new TypeError("context@1 returned invalid message decorations.");
+        }
+        return decorations;
+      }))
+      : [];
+
+    const entries: HandoffEntry[] = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      entries[i] = this.serializeHandoffEntry(rows[i]!, i + 1, decorationsPerRow[i] ?? [], transformedPerRow[i]!);
     }
 
     const previous = this.findPreviousTurn(rows, model, session.id, queue.run_id);
@@ -4233,20 +4468,13 @@ export class WindlineAgent {
       tools: toolCatalog.specs,
     };
 
+    const modelInfo = models.find((item) => item.id === model.model);
     let systemPrompt: string | undefined;
-    let modelInfo: ModelInfo | undefined;
-    try {
-      const models = await this.context.scopes.call("inference@1", model.provider, "listModels") as ModelInfo[];
-      if (Array.isArray(models)) modelInfo = models.find((item) => item.id === model.model);
-    } catch {
-      modelInfo = undefined;
-    }
-    const estimateFallback = (value: string): number => Math.ceil(Buffer.byteLength(value, "utf8") / 4);
-    let historyTokens = estimateFallback(canonicalJson(entries));
-    let systemPromptTokens = 0;
-    let toolSchemaTokens = estimateFallback(JSON.stringify(toolCatalog.specs));
+    let historyTokens: number;
+    let systemPromptTokens: number;
+    let toolSchemaTokens: number;
+    let attachmentTokens: number;
     const attachmentRefs = entries.flatMap((entry) => entry.parts.filter((part) => part.type === "attachment_ref"));
-    let attachmentTokens = estimateFallback(JSON.stringify(attachmentRefs));
     let toolBridge: InferenceToolBridge | undefined;
     if (toolCatalog.specs.length > 0) {
       toolBridge = {
@@ -4265,6 +4493,10 @@ export class WindlineAgent {
       };
     }
 
+    const entriesJson = JSON.stringify(entries);
+    const toolSpecsJson = JSON.stringify(toolCatalog.specs);
+    const attachmentRefsJson = JSON.stringify(attachmentRefs);
+
     if (contextProvider) {
       const estimateTokens = async (text: string): Promise<number> => {
         const value = await this.context.scopes.call("context@1", contextProvider, "estimateTokens", text) as number;
@@ -4273,8 +4505,11 @@ export class WindlineAgent {
         }
         return value;
       };
-      toolSchemaTokens = await estimateTokens(JSON.stringify(toolCatalog.specs));
-      attachmentTokens = await estimateTokens(JSON.stringify(attachmentRefs));
+      [toolSchemaTokens, attachmentTokens, historyTokens] = await Promise.all([
+        estimateTokens(toolSpecsJson),
+        estimateTokens(attachmentRefsJson),
+        this.estimateTranscriptTokens(entriesJson, contextProvider),
+      ]);
       const promptRequest: ContextPullRequest = {
         sessionId: session.id,
         projectId: session.projectId,
@@ -4294,15 +4529,18 @@ export class WindlineAgent {
       systemPrompt = prompt.rendered;
       handoff.systemPromptHash = sha256(systemPrompt);
       systemPromptTokens = await estimateTokens(systemPrompt);
-      historyTokens = await this.estimateTranscriptTokens(canonicalJson(entries));
       handoff.estimates = {
         systemPromptTokens,
         toolSchemaTokens,
         inputTokens: historyTokens,
       };
     } else {
+      const estimateFallback = (value: string): number => Math.ceil(Buffer.byteLength(value, "utf8") / 4);
       systemPrompt = "You are an assistant. Follow the user's instructions and use available tools only when needed.";
       systemPromptTokens = estimateFallback(systemPrompt);
+      historyTokens = estimateFallback(entriesJson);
+      toolSchemaTokens = estimateFallback(toolSpecsJson);
+      attachmentTokens = estimateFallback(attachmentRefsJson);
       handoff.systemPromptHash = sha256(systemPrompt);
     }
 
@@ -4412,53 +4650,119 @@ export class WindlineAgent {
     };
   }
 
+  private async ensureCompiledTransforms(
+    snapshot: TransformRulesSnapshot | undefined,
+  ): Promise<CompiledTransformSet | undefined> {
+    if (!snapshot?.rules.length) return undefined;
+    if (this.compiledTransformSet?.version === snapshot.version) return this.compiledTransformSet;
+    const RE2 = await loadRE2();
+    const userRules: CompiledTransformRule[] = [];
+    const toolResultRules: CompiledTransformRule[] = [];
+    for (const rule of snapshot.rules) {
+      const key = `${snapshot.version}:${rule.id}`;
+      let pattern = this.compiledTransforms.get(key);
+      if (!pattern) {
+        pattern = new RE2(rule.pattern, "gu");
+        this.compiledTransforms.set(key, pattern);
+      }
+      const compiled: CompiledTransformRule = {
+        id: rule.id,
+        pattern,
+        replace: rule.replace,
+        maxInputBytes: rule.maxInputBytes ?? 65_536,
+        onLimit: rule.onLimit ?? "skip",
+      };
+      if (!rule.targets || rule.targets.includes("user")) userRules.push(compiled);
+      if (!rule.targets || rule.targets.includes("toolResult")) toolResultRules.push(compiled);
+    }
+    const set: CompiledTransformSet = { version: snapshot.version, userRules, toolResultRules };
+    this.compiledTransformSet = set;
+    return set;
+  }
+
+  private applyCompiledRules(text: string, rules: CompiledTransformRule[]): string {
+    let output = text;
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i]!;
+      if (output.length * 3 > rule.maxInputBytes && Buffer.byteLength(output, "utf8") > rule.maxInputBytes) {
+        if (rule.onLimit === "fail") throw new Error(`Message transform ${JSON.stringify(rule.id)} exceeded its input size limit.`);
+        this.warn(`Skipped context transform ${JSON.stringify(rule.id)} because its input exceeded ${rule.maxInputBytes} bytes.`);
+        continue;
+      }
+      output = rule.pattern.replace(output, rule.replace);
+    }
+    return output;
+  }
+
+  private transformHandoffPartsSync(
+    role: Message["role"],
+    parts: MessagePart[],
+    compiled: CompiledTransformSet | undefined,
+  ): MessagePart[] {
+    let normalized = parts;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (part.type === "compaction" && !part.owner) {
+        normalized = parts.map((item) => item.type === "compaction" && !item.owner
+          ? { ...item, owner: "plugin" as const }
+          : item);
+        break;
+      }
+    }
+    if (!compiled) return normalized;
+    const applyUser = role === "user" && compiled.userRules.length > 0;
+    const applyTool = compiled.toolResultRules.length > 0;
+    if (!applyUser && !applyTool) return normalized;
+
+    let changed = false;
+    const transformed: MessagePart[] = new Array(normalized.length);
+    for (let i = 0; i < normalized.length; i++) {
+      const part = normalized[i]!;
+      if (part.type === "text" && applyUser) {
+        const nextText = this.applyCompiledRules(part.text, compiled.userRules);
+        if (nextText !== part.text) {
+          transformed[i] = { ...part, text: nextText };
+          changed = true;
+        } else {
+          transformed[i] = part;
+        }
+      } else if (part.type === "tool_result" && applyTool) {
+        let contentChanged = false;
+        const nextContent = new Array(part.content.length);
+        for (let j = 0; j < part.content.length; j++) {
+          const contentPart = part.content[j]!;
+          if (contentPart.type === "text") {
+            const nextText = this.applyCompiledRules(contentPart.text, compiled.toolResultRules);
+            if (nextText !== contentPart.text) {
+              nextContent[j] = { ...contentPart, text: nextText };
+              contentChanged = true;
+            } else {
+              nextContent[j] = contentPart;
+            }
+          } else {
+            nextContent[j] = contentPart;
+          }
+        }
+        if (contentChanged) {
+          transformed[i] = { ...part, content: nextContent };
+          changed = true;
+        } else {
+          transformed[i] = part;
+        }
+      } else {
+        transformed[i] = part;
+      }
+    }
+    return changed ? transformed : normalized;
+  }
+
   private async transformHandoffParts(
     role: Message["role"],
     parts: MessagePart[],
     snapshot: TransformRulesSnapshot | undefined,
   ): Promise<MessagePart[]> {
-    const normalized = parts.map((part) => part.type === "compaction" && !part.owner
-      ? { ...part, owner: "plugin" as const }
-      : part);
-    if (!snapshot?.rules.length) return normalized;
-    const applyRules = async (text: string, target: "user" | "toolResult"): Promise<string> => {
-      let output = text;
-      for (const rule of snapshot.rules) {
-        if (rule.targets && !rule.targets.includes(target)) continue;
-        const maxInputBytes = rule.maxInputBytes ?? 65_536;
-        if (Buffer.byteLength(output, "utf8") > maxInputBytes) {
-          if ((rule.onLimit ?? "skip") === "fail") throw new Error(`Message transform ${JSON.stringify(rule.id)} exceeded its input size limit.`);
-          this.warn(`Skipped context transform ${JSON.stringify(rule.id)} because its input exceeded ${maxInputBytes} bytes.`);
-          continue;
-        }
-        const key = `${snapshot.version}:${rule.id}`;
-        let pattern = this.compiledTransforms.get(key);
-        if (!pattern) {
-          const { RE2 } = await import("re2-wasm");
-          pattern = new RE2(rule.pattern, "gu");
-          this.compiledTransforms.set(key, pattern);
-        }
-        output = pattern.replace(output, rule.replace);
-      }
-      return output;
-    };
-
-    const transformed: MessagePart[] = [];
-    for (const part of normalized) {
-      if (part.type === "text" && role === "user") {
-        transformed.push({ ...part, text: await applyRules(part.text, "user") });
-      } else if (part.type === "tool_result") {
-        transformed.push({
-          ...part,
-          content: await Promise.all(part.content.map(async (contentPart) => contentPart.type === "text"
-            ? { ...contentPart, text: await applyRules(contentPart.text, "toolResult") }
-            : contentPart)),
-        });
-      } else {
-        transformed.push(part);
-      }
-    }
-    return transformed;
+    const compiled = await this.ensureCompiledTransforms(snapshot);
+    return this.transformHandoffPartsSync(role, parts, compiled);
   }
 
   private async callTurnTool(
@@ -4507,6 +4811,10 @@ export class WindlineAgent {
     try {
       if (discovery) {
         const args = payload.input;
+        const access = {
+          session, caller: runRow.caller, effectiveUserId: active.effectiveUserId ?? session.ownerUserId,
+          triggerContext: active.triggerContext,
+        };
         if (search) {
           // Reserve the search's place before catalog refresh can race another call.
           const input = {
@@ -4514,17 +4822,11 @@ export class WindlineAgent {
             ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
           };
           this.persistToolCall(session, queue, { ...payload, input }, name);
-        }
-        // Refresh grants and tool definitions even when a caller already knows the name.
-        const access = {
-          session, caller: runRow.caller, effectiveUserId: active.effectiveUserId ?? session.ownerUserId,
-          triggerContext: active.triggerContext,
-        };
-        const current = await this.awaitAbortable(this.discoverTurnTools(access), toolActive.controller.signal);
-        toolActive.controller.signal.throwIfAborted();
-        // Update the mapping for live tool events without changing the advertised schemas.
-        catalog.deferred = current.deferred;
-        if (search) {
+          // Refresh grants and tool definitions across providers.
+          const current = await this.awaitAbortable(this.discoverTurnTools(access), toolActive.controller.signal);
+          toolActive.controller.signal.throwIfAborted();
+          // Update the mapping for live tool events without changing the advertised schemas.
+          catalog.deferred = current.deferred;
           const tools = [...current.deferred.values()].map(tool => tool.spec);
           const { result, history } = searchTools(this.toolIndex ??= new ToolSearchIndex(), tools, args, current.settings);
           this.persistToolResult(session, queue, payload, history, name);
@@ -4534,8 +4836,42 @@ export class WindlineAgent {
             Object.keys(args).some(key => key !== "name" && key !== "arguments")) {
           return failedToolResult("TOOL_INVALID_INPUT", "Provide an exact provider/tool name and an arguments object.");
         }
-        const target = current.deferred.get(args.name);
-        if (!target) return failedToolResult("TOOL_NOT_FOUND", "Unknown or unavailable deferred tool.");
+        const slash = args.name.indexOf("/");
+        if (slash <= 0 || slash === args.name.length - 1) {
+          return failedToolResult("TOOL_NOT_FOUND", "Unknown or unavailable deferred tool.");
+        }
+        const targetProvider = args.name.slice(0, slash);
+        const targetToolName = args.name.slice(slash + 1);
+        const config = this.configForSession(session.id);
+        const providerTools = await this.awaitAbortable(
+          this.listProviderTools(targetProvider, config),
+          toolActive.controller.signal,
+        );
+        toolActive.controller.signal.throwIfAborted();
+        const seenNames = new Set<string>();
+        let matched: ToolSpec | undefined;
+        for (const spec of providerTools) {
+          if (seenNames.has(spec.name)) throw new TypeError(`Duplicate tool ${targetProvider}/${spec.name}.`);
+          seenNames.add(spec.name);
+          if (spec.name === targetToolName) matched = spec;
+        }
+        if (!matched || !isDeferred(matched, config.discovery)) {
+          catalog.deferred.delete(args.name);
+          return failedToolResult("TOOL_NOT_FOUND", "Unknown or unavailable deferred tool.");
+        }
+        if (matched.permission) {
+          try {
+            this.requireEffectivePermission(access.session, access.effectiveUserId, access.caller, access.triggerContext, matched.permission);
+          } catch (error) {
+            if (error instanceof PermissionDeniedError) {
+              catalog.deferred.delete(args.name);
+              return failedToolResult("TOOL_NOT_FOUND", "Unknown or unavailable deferred tool.");
+            }
+            throw error;
+          }
+        }
+        const target: ResolvedTool = { provider: targetProvider, spec: matched };
+        catalog.deferred.set(args.name, target);
         resolved = structuredClone(target);
         payload = { callId, toolName: resolved.spec.name, input: args.arguments };
         if (!validToolArguments(resolved.spec, payload.input)) {
@@ -4836,10 +5172,24 @@ export class WindlineAgent {
         if (!retriedOverflow && built.titleInput) {
           const { utilityModel, utilityModelEnabled } = active.runtimeConfig;
           if (utilityModelEnabled && utilityModel) {
-            const signal = AbortSignal.any([controller.signal, this.titleShutdown.signal, AbortSignal.timeout(30_000)]);
-            void this.generateTitle(session, message.id, built.titleInput, utilityModel, signal).catch(() => {
-              if (!signal.aborted) this.warn("Chat title generation failed.");
-            });
+            const titleController = new AbortController();
+            const abortTitle = () => titleController.abort();
+            const titleTimeout = setTimeout(abortTitle, 30_000);
+            if (controller.signal.aborted || this.titleShutdown.signal.aborted) {
+              titleController.abort();
+            } else {
+              controller.signal.addEventListener("abort", abortTitle, { once: true });
+              this.titleShutdown.signal.addEventListener("abort", abortTitle, { once: true });
+            }
+            void this.generateTitle(session, message.id, built.titleInput, utilityModel, titleController.signal)
+              .catch(() => {
+                if (!titleController.signal.aborted) this.warn("Chat title generation failed.");
+              })
+              .finally(() => {
+                clearTimeout(titleTimeout);
+                controller.signal.removeEventListener("abort", abortTitle);
+                this.titleShutdown.signal.removeEventListener("abort", abortTitle);
+              });
           }
         }
         const reports: CompactionReport[] = [];

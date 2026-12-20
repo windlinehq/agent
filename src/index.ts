@@ -231,26 +231,17 @@ const methodNames = [
   "searchMessages",
 ] as const satisfies ReadonlyArray<keyof AgentScopeProvider>;
 let agent: WindlineAgent | undefined;
+let agentScopeImpl: AgentScopeProvider | undefined;
 let pluginContext: PluginContext | undefined;
 const configExtension = createAgentConfigExtension(() => pluginContext);
 
-const agentScope = new Proxy(Object.create(null) as AgentScopeProvider, {
-  ownKeys: () => [...methodNames],
-  getOwnPropertyDescriptor(_target, property) {
-    if (typeof property !== "string" || !methodNames.includes(property as typeof methodNames[number])) {
-      return undefined;
-    }
-    return {
-      configurable: true,
-      enumerable: true,
-      value: (...args: unknown[]) => {
-        if (!agent) throw new Error("windline-agent has not finished initializing.");
-        const implementation = agent.scope()[property as keyof AgentScopeProvider] as (...values: unknown[]) => unknown;
-        return implementation(...args);
-      },
-    };
-  },
-});
+const agentScope = Object.create(null) as AgentScopeProvider;
+for (const method of methodNames) {
+  (agentScope as Record<string, (...args: unknown[]) => unknown>)[method] = (...args: unknown[]) => {
+    if (!agentScopeImpl) throw new Error("windline-agent has not finished initializing.");
+    return (agentScopeImpl[method] as (...values: unknown[]) => unknown)(...args);
+  };
+}
 
 export default {
   scopes: { "agent@1": agentScope },
@@ -290,16 +281,19 @@ export default {
     }
     // Core does not expose a self-scope handle. This plugin entry point calls its own guarded scope implementation under the principal bound to its Core context.
     const callInfo: CallInfo = { caller: `plugin:${invocation.context.name}` };
+    const scope = agentScopeImpl ?? agent.scope();
     return runAgentCli(invocation, async <T>(method: keyof AgentScope, ...args: unknown[]): Promise<T> => {
-      const implementation = agent!.scope()[method] as (...values: unknown[]) => unknown;
+      const implementation = scope[method] as (...values: unknown[]) => unknown;
       return await implementation(callInfo, ...args) as T;
     });
   },
   async init(context: PluginContext): Promise<void> {
     pluginContext = context;
     agent = await WindlineAgent.open(context);
+    agentScopeImpl = agent.scope();
   },
   async unload(): Promise<void> {
+    agentScopeImpl = undefined;
     await agent?.close();
     agent = undefined;
     pluginContext = undefined;

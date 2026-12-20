@@ -218,7 +218,29 @@ function parseQueueMode(value: unknown): "queue" | "interrupt" {
   throw new Error("Invalid Agent queue mode.");
 }
 
-export function readAgentConfig(values: ConfigRecord): AgentConfigValues {
+type PrecomputedConfigSets = {
+  hiddenModels: ReadonlySet<string>;
+  hiddenTools: ReadonlySet<string>;
+  exposedTools?: ReadonlySet<string>;
+};
+
+const parsedConfigCache = new WeakMap<ConfigRecord, AgentConfigValues>();
+const configSetsCache = new WeakMap<AgentConfigValues, PrecomputedConfigSets>();
+
+function getConfigSets(values: AgentConfigValues): PrecomputedConfigSets {
+  let sets = configSetsCache.get(values);
+  if (!sets) {
+    sets = {
+      hiddenModels: new Set(values.hiddenModels),
+      hiddenTools: new Set(values.hiddenTools),
+      ...(values.exposedTools === undefined ? {} : { exposedTools: new Set(values.exposedTools) }),
+    };
+    configSetsCache.set(values, sets);
+  }
+  return sets;
+}
+
+function parseAgentConfig(values: ConfigRecord): AgentConfigValues {
   const { defaultApprovalMode = "manual" } = values;
   if (!isApprovalMode(defaultApprovalMode)) throw new Error("Invalid Agent default approval mode.");
   const timeout = values.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT_MS;
@@ -237,15 +259,18 @@ export function readAgentConfig(values: ConfigRecord): AgentConfigValues {
   const defaultModel = parseModelRef(values.defaultModel, "default model");
   const utilityModel = parseModelRef(values.utilityModel, "utility model");
   const summarizerModel = parseModelRef(values.summarizerModel, "summarizer model");
-  return {
+  const hiddenModels = parseStringList(values.hiddenModels, "hidden model list");
+  const hiddenTools = parseStringList(values.hiddenTools, "hidden tool list");
+  const exposedTools = values.exposedTools === undefined ? undefined : parseStringList(values.exposedTools, "exposed tool list");
+  const parsed: AgentConfigValues = {
     ...(defaultModel ? { defaultModel } : {}),
     ...(utilityModel ? { utilityModel } : {}),
     utilityModelEnabled,
     ...(summarizerModel ? { summarizerModel } : {}),
     modelCatalog: parseModelCatalog(values.modelCatalog),
-    hiddenModels: parseStringList(values.hiddenModels, "hidden model list"),
-    hiddenTools: parseStringList(values.hiddenTools, "hidden tool list"),
-    ...(values.exposedTools === undefined ? {} : { exposedTools: parseStringList(values.exposedTools, "exposed tool list") }),
+    hiddenModels,
+    hiddenTools,
+    ...(exposedTools === undefined ? {} : { exposedTools }),
     defaultApprovalMode,
     autoApproveTools: parseApprovalTargets(values.autoApproveTools),
     allowUnmediatedNativeTools: values.allowUnmediatedNativeTools === true,
@@ -254,10 +279,24 @@ export function readAgentConfig(values: ConfigRecord): AgentConfigValues {
     compactionThreshold: threshold,
     discovery: parseDiscoverySettings(values.discovery),
   };
+  configSetsCache.set(parsed, {
+    hiddenModels: new Set(hiddenModels),
+    hiddenTools: new Set(hiddenTools),
+    ...(exposedTools === undefined ? {} : { exposedTools: new Set(exposedTools) }),
+  });
+  return parsed;
+}
+
+export function readAgentConfig(values: ConfigRecord): AgentConfigValues {
+  const cached = parsedConfigCache.get(values);
+  if (cached) return cached;
+  const parsed = parseAgentConfig(values);
+  parsedConfigCache.set(values, parsed);
+  return parsed;
 }
 
 export function validateAgentConfig(values: ConfigRecord): void {
-  readAgentConfig(values);
+  parseAgentConfig(values);
 }
 
 export class AgentRuntimeConfig {
@@ -268,14 +307,16 @@ export class AgentRuntimeConfig {
   }
 
   isModelHidden(provider: string, model: string, values = this.current()): boolean {
-    return values.hiddenModels.includes(modelKey(provider, model));
+    return getConfigSets(values).hiddenModels.has(modelKey(provider, model));
   }
 
   isToolExposed(provider: string, name: string, values = this.current()): boolean {
-    const exposed = values.exposedTools;
-    const allowed = exposed === undefined || exposed.includes(name) || exposed.includes(modelKey(provider, name)) ||
-      exposed.includes(`${provider}_${name}`);
-    return allowed && !values.hiddenTools.includes(modelKey(provider, name));
+    const sets = getConfigSets(values);
+    const key = modelKey(provider, name);
+    const exposed = sets.exposedTools;
+    const allowed = exposed === undefined || exposed.has(name) || exposed.has(key) ||
+      exposed.has(`${provider}_${name}`);
+    return allowed && !sets.hiddenTools.has(key);
   }
 
   autoApproveTools(values = this.current()): ApprovalTarget[] {
@@ -316,10 +357,16 @@ function safeConfiguredStringList(values: ConfigRecord, key: string): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
 }
 
-function modelHiddenByCatalog(values: ConfigRecord, provider: string, id: string): boolean {
-  return isRecord(values.modelCatalog) && Array.isArray(values.modelCatalog.overrides) &&
-    values.modelCatalog.overrides.some((override) => isRecord(override) && override.provider === provider &&
-      override.id === id && override.show === false);
+function hiddenCatalogKeys(values: ConfigRecord): Set<string> {
+  const hidden = new Set<string>();
+  if (isRecord(values.modelCatalog) && Array.isArray(values.modelCatalog.overrides)) {
+    for (const override of values.modelCatalog.overrides) {
+      if (isRecord(override) && typeof override.provider === "string" && typeof override.id === "string" && override.show === false) {
+        hidden.add(modelKey(override.provider, override.id));
+      }
+    }
+  }
+  return hidden;
 }
 
 function visibleByMetadata(model: ModelInfo): boolean {
@@ -334,16 +381,26 @@ async function describeModels(
   if (!modelReadAllowed(context, userId)) return { modelRefs: [], modelKeys: [] };
   const byKey = new Map<string, ModelInfo>();
   const providers = context.scopes.providers("inference@1");
+  const catalogHidden = hiddenCatalogKeys(values);
+  const runAllowedByProvider = new Map<string, boolean>();
+  const isRunAllowed = (provider: string): boolean => {
+    let allowed = runAllowedByProvider.get(provider);
+    if (allowed === undefined) {
+      allowed = modelRunAllowed(context, provider, userId);
+      runAllowedByProvider.set(provider, allowed);
+    }
+    return allowed;
+  };
   await Promise.all(providers.map(async (provider) => {
-    if (!modelRunAllowed(context, provider, userId)) return;
+    if (!isRunAllowed(provider)) return;
     try {
       const result = await context.scopes.call("inference@1", provider, "listModels");
       if (!Array.isArray(result)) return;
       for (const item of result) {
         if (!isRecord(item) || typeof item.id !== "string" || !item.id.trim() ||
             typeof item.label !== "string" || !item.label.trim()) continue;
-        const model = { ...item, provider } as unknown as ModelInfo;
-        if (!modelHiddenByCatalog(values, provider, model.id)) byKey.set(modelKey(provider, model.id), model);
+        const key = modelKey(provider, item.id);
+        if (!catalogHidden.has(key)) byKey.set(key, { ...item, provider } as unknown as ModelInfo);
       }
     } catch {
       // One unavailable inference provider must not hide choices from the others.
@@ -351,7 +408,7 @@ async function describeModels(
   }));
   const installed = new Set(providers);
   for (const custom of safeConfiguredModels(values)) {
-    if (installed.has(custom.provider) && modelRunAllowed(context, custom.provider, userId)) {
+    if (installed.has(custom.provider) && isRunAllowed(custom.provider)) {
       byKey.set(modelKey(custom.provider, custom.id), custom);
     }
   }
@@ -396,12 +453,6 @@ async function describeModels(
   return { modelRefs, modelKeys };
 }
 
-function toolAllowedByConfig(values: ConfigRecord, provider: string, name: string): boolean {
-  const exposed = safeConfiguredStringList(values, "exposedTools");
-  return values.exposedTools === undefined || exposed.includes(name) || exposed.includes(modelKey(provider, name)) ||
-    exposed.includes(`${provider}_${name}`);
-}
-
 function userCanUseTool(context: PluginContext, tool: ToolSpec, userId: string): boolean {
   if (!tool.permission) return true;
   return permissionAllowed(context, tool.permission, userId) &&
@@ -410,14 +461,19 @@ function userCanUseTool(context: PluginContext, tool: ToolSpec, userId: string):
 
 async function describeTools(context: PluginContext, values: ConfigRecord, userId: string): Promise<ConfigOption[]> {
   const tools = new Map<string, ConfigOption>();
+  const exposedSet = values.exposedTools === undefined
+    ? undefined
+    : new Set(safeConfiguredStringList(values, "exposedTools"));
   await Promise.all(context.scopes.providers("tools@1").map(async (provider) => {
     try {
       const result = await context.scopes.call("tools@1", provider, "listTools");
       if (!Array.isArray(result)) return;
       for (const tool of result) {
-        if (!isRecord(tool) || typeof tool.name !== "string" || !tool.name.trim() ||
-            !toolAllowedByConfig(values, provider, tool.name) || !userCanUseTool(context, tool as unknown as ToolSpec, userId)) continue;
+        if (!isRecord(tool) || typeof tool.name !== "string" || !tool.name.trim()) continue;
         const value = modelKey(provider, tool.name);
+        if (exposedSet !== undefined && !exposedSet.has(tool.name) && !exposedSet.has(value) &&
+            !exposedSet.has(`${provider}_${tool.name}`)) continue;
+        if (!userCanUseTool(context, tool as unknown as ToolSpec, userId)) continue;
         tools.set(value, { value, provider, label: tool.name });
       }
     } catch {
