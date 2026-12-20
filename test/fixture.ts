@@ -44,6 +44,7 @@ interface FixtureOptions {
   approveTools?: boolean;
   config?: ConfigRecord;
   userGrants?: Readonly<Record<string, readonly string[]>>;
+  principalUsers?: Readonly<Record<string, string>>;
   principalGrants?: Readonly<Record<string, readonly string[]>>;
   tools?: Readonly<Record<string, ToolsScopeProvider>>;
   contextProvider?: Pick<ContextScopeProvider, "buildSystemPrompt" | "decorateMessage" | "listTransformRules" | "estimateTokens">
@@ -66,7 +67,7 @@ function context(
   dataDir: string,
   providers: Readonly<Record<string, InferenceScopeProvider>>,
   {
-    log, tools = {}, config = {}, userGrants = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent,
+    log, tools = {}, config = {}, userGrants = {}, principalUsers = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent,
     validateProjectConfigPatch,
   }: FixtureOptions,
 ): PluginContext {
@@ -262,7 +263,7 @@ function context(
       getUserGroups: unexpected,
       attachPrincipal: unexpected,
       detachPrincipal: unexpected,
-      resolvePrincipal: unexpected,
+      resolvePrincipal: principal => principalUsers[principal] ?? null,
       attachAuth: unexpected,
       detachAuth: unexpected,
       resolveAuthAttachment: unexpected,

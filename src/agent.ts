@@ -20,6 +20,7 @@ import type {
   AgentToolRunEndResult,
   AgentToolRunEvent,
   AgentAuthOptions,
+  AgentSessionAuth,
   AgentScopeProvider,
   CallInfo,
   ConfigExecution,
@@ -111,6 +112,7 @@ type QueueRow = {
 };
 
 type TurnPayload = {
+  principalUserId?: string;
   ownerInitiated?: boolean;
   approvalMode?: ApprovalMode;
   inputId: string;
@@ -496,7 +498,7 @@ export class WindlineAgent {
       readSubagent: (call, query) => this.readSubagent(call, query),
       stopSubagent: (call, query) => this.stopSubagent(call, query),
       getSession: (call, sessionId, opts) => {
-        const { session } = this.requireSessionPermission(call, sessionId, opts?.delegation, "read");
+        const { session } = this.channelSession(call, sessionId, opts, "read");
         return Promise.resolve(session);
       },
       getSessionOwner: (call, sessionId) => {
@@ -522,15 +524,15 @@ export class WindlineAgent {
         return this.rewindSession(call, session, targetMessageId);
       },
       getSessionMessages: (call, sessionId, opts) => {
-        this.requireExistingSession(call, sessionId, opts?.delegation, "read");
+        this.existingChannelSession(call, sessionId, opts, "read");
         return this.getSessionMessages(sessionId, opts);
       },
       getMessageFile: (call, sessionId, messageId, blobId, opts) => {
-        this.requireExistingSession(call, sessionId, opts?.delegation, "read");
+        this.existingChannelSession(call, sessionId, opts, "read");
         return this.getMessageFile(sessionId, messageId, blobId);
       },
       getSessionState: (call, sessionId, opts) => {
-        const { session } = this.requireExistingSession(call, sessionId, opts?.delegation, "read");
+        const { session } = this.existingChannelSession(call, sessionId, opts, "read");
         return this.getSessionState(session);
       },
       sendMessage: (call, input, opts) => this.sendMessage(call, input, opts),
@@ -641,6 +643,46 @@ export class WindlineAgent {
       throw new Error("Workspace directory changed on disk. Select the project folder again.");
     }
     return canonical;
+  }
+
+  // Core stamps the nested caller. The supplied user only pins the binding across
+  // retries and async work. A plugin cannot choose an arbitrary account by ID.
+  private principalIdentity(call: CallInfo, auth: { principalUserId?: string; delegation?: string }) {
+    const userId = auth.principalUserId;
+    const parent = /^(plugin:[^:]+):[^:]+$/.exec(call.caller)?.[1];
+    if (!parent || !userId || userId === "root" || auth.delegation !== undefined ||
+        !this.context.permissions.resolvePrincipal(parent) ||
+        this.context.permissions.resolvePrincipal(call.caller) !== userId) {
+      throw new PermissionDeniedError("Expected an attached service and matching non-root sender principal.");
+    }
+    return { parent, userId };
+  }
+
+  private channelSession(call: CallInfo, sessionId: string, auth: AgentSessionAuth, mode: "read" | "write") {
+    if (auth?.principalUserId === undefined) {
+      return this.requireSessionPermission(call, sessionId, auth?.delegation, mode);
+    }
+    const { parent, userId } = this.principalIdentity(call, auth);
+    const session = this.store.getSession(sessionId);
+    const permission = `agent.sessions.${sessionId}.${mode}`;
+    // Ownership is implicit for the human. The service still needs an explicit
+    // grant, or permission to manage sessions created through this exact caller.
+    if (session && session.ownerUserId === userId) {
+      if (session.caller === call.caller &&
+          this.context.permissions.check({ principal: parent, permission: "agent.sessions.create" }).allowed) {
+        return { userId, session };
+      }
+      this.requirePrincipalPermission({ caller: parent }, permission);
+    } else if (session) {
+      this.requirePrincipalPermission(call, permission);
+    }
+    return { userId, session };
+  }
+
+  private existingChannelSession(call: CallInfo, sessionId: string, auth: AgentSessionAuth, mode: "read" | "write") {
+    const { userId, session } = this.channelSession(call, sessionId, auth, mode);
+    if (!session) throw new Error(`Session ${JSON.stringify(sessionId)} was not found.`);
+    return { userId, session };
   }
 
   private requireSessionPermission(
@@ -916,7 +958,13 @@ export class WindlineAgent {
     let ownerUserId: string;
     let parentSessionId = input.parentSessionId;
     let parentRunId: string | undefined;
-    if (input.delegation) {
+    if (input.principalUserId !== undefined) {
+      if (input.parentRunId !== undefined || input.parentSessionId !== undefined) {
+        throw new PermissionDeniedError("A sender principal cannot create a child session.");
+      }
+      ownerUserId = this.principalIdentity(call, input).userId;
+      this.requirePrincipalPermission(call, "agent.sessions.create");
+    } else if (input.delegation) {
       ownerUserId = this.requireDelegatedPermission(call, input.delegation, "agent.sessions.create");
       if (parentSessionId) {
         const parent = this.store.getSession(parentSessionId);
@@ -1579,7 +1627,16 @@ export class WindlineAgent {
     let effectiveUserId: string;
     let ownerInitiated = false;
     let parentRunId: string | undefined;
-    if (input.backgroundContext) {
+    if (input.principalUserId !== undefined) {
+      if (input.backgroundContext !== undefined || input.parentRunId !== undefined || input.delegation !== undefined) {
+        throw new PermissionDeniedError("A sender principal cannot be combined with other credentials.");
+      }
+      const auth = this.existingChannelSession(call, input.sessionId, { principalUserId: input.principalUserId }, "write");
+      session = auth.session;
+      ownerInitiated = auth.userId === session.ownerUserId && input.untrusted === false;
+      effectiveUserId = session.ownerUserId;
+      input = { ...input, untrusted: !ownerInitiated };
+    } else if (input.backgroundContext) {
       session = this.store.getSession(input.sessionId)!;
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
       effectiveUserId = this.authorizeBackground(call, session, input.backgroundContext);
@@ -1768,6 +1825,7 @@ export class WindlineAgent {
     const backgroundOwnerUserId = input.backgroundContext?.backgroundOwnerUserId;
     const payloadJson = JSON.stringify({
       ownerInitiated,
+      principalUserId: input.principalUserId,
       inputId,
       approvalMode,
       ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
@@ -2124,7 +2182,17 @@ export class WindlineAgent {
   ): Promise<RespondToInteractionResult> {
     let responderUserId: string;
     try {
-      responderUserId = this.verify(response?.delegation);
+      if (response?.principalUserId !== undefined) {
+        const { userId, session } = this.existingChannelSession(call, response.sessionId, response, "write");
+        const run = response.runId && getRunRow(this.store.db, response.runId);
+        if (userId !== session.ownerUserId || !run || run.session_id !== session.id ||
+            run.caller !== call.caller || run.untrusted || !this.activeRuns.get(session.id)?.ownerInitiated) {
+          return { accepted: false, reason: "unauthorized" };
+        }
+        responderUserId = userId;
+      } else {
+        responderUserId = this.verify(response?.delegation);
+      }
     } catch {
       return { accepted: false, reason: "unauthorized" };
     }
@@ -2240,6 +2308,13 @@ export class WindlineAgent {
 
   private getRunForCaller(call: CallInfo, runId: string, opts?: GetRunOptions): Promise<RunRecord | null> {
     let userId: string | undefined;
+    if (opts?.principalUserId !== undefined) {
+      const { userId } = this.principalIdentity(call, opts);
+      const row = getRunRow(this.store.db, runId);
+      if (!row) return Promise.resolve(null);
+      this.existingChannelSession(call, row.session_id, { principalUserId: userId }, "read");
+      return Promise.resolve(decodeRunRow(row));
+    }
     if (opts?.delegation) userId = this.verify(opts.delegation);
     else this.requirePrincipalPermission(call, "agent.background.execute");
     const row = getRunRow(this.store.db, runId);
@@ -5152,6 +5227,9 @@ export class WindlineAgent {
     let errorCode: string | undefined;
     let allowNativeTools = false;
     try {
+      if (payload.principalUserId !== undefined) {
+        this.existingChannelSession({ caller: runRow.caller }, session.id, { principalUserId: payload.principalUserId }, "write");
+      }
       this.requireEffectivePermission(
         session,
         payload.effectiveUserId ?? session.ownerUserId,

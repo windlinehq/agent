@@ -95,6 +95,26 @@ Both strings must contain text. Supply a delegation with session write access or
 
 In `getSessionMessages`, display `message.interruption.title` as the collapsed label and `message.interruption.content` as the expanded plain text. Skip rendering the model-facing `parts` for that message. Registered jobs and subagents also provide a level and source IDs. Ordinary user messages with `delivery: "interrupt"` remain user prompts.
 
+## Channel principals in SDK 0.5.0
+
+Core can attach a verified sender to a Windline user independently of the channel plugin's service account.
+For example, attach `plugin:windline-photon:pho_usr_ID` to the human account.
+Use one stable suffix without colons. Attach `plugin:windline-photon` to a separate service account.
+Only attach senders for plugins you trust to verify that identity.
+
+Call `context.scope("agent@1").as(senderId)` and pass `principalUserId` with the expected account ID
+on each call. Agent checks the exact nested caller and its parent service binding. Detached, reassigned,
+root and mixed credential requests fail. No login or token mint grant is needed.
+This path supports session creation, session and run reads, message and file reads, sending a message,
+and answering interactions on the same caller's trusted owner turn. Administrative operations still require delegation.
+
+Grant the service `agent.sessions.SESSION_ID.read` and `agent.sessions.SESSION_ID.write` for an existing session.
+Shared writers need those grants as well. To create a new session, both accounts need `agent.sessions.create`.
+The service can use that grant to continue sessions created through that sender for that owner.
+Execution still checks inference and tool permissions against the session owner and calling principals.
+Only an explicit `untrusted: false` from the attached owner can use Auto or Bypass. All other principal messages
+are untrusted. Newly created channel sessions cannot request Auto or Bypass.
+
 ## Background callers in SDK 0.4.0
 
 An authorized plugin can supply a `backgroundContext` with a job ID (`backgroundId`),
