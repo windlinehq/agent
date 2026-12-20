@@ -450,7 +450,7 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
     createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", defaultModel: { provider: "p", model: "m" },
   }];
   const sessions: Session[] = [{
-    id: "sess_1", projectId: "proj_1", title: "Planning", ownerUserId: "root",
+    id: "sess_1", projectId: "proj_1", title: "Planning", ownerUserId: "root", caller: "plugin:windline-ui",
     status: "active", approvalMode: "manual", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
   }];
   const updated: Array<{ id: string; approvalMode: string }> = [];
