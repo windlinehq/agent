@@ -139,6 +139,12 @@ function context(
   const configChangeListeners = new Set<Parameters<PluginContext["config"]["onChange"]>[0]>();
   const configInvalidateListeners = new Set<Parameters<PluginContext["config"]["onInvalidate"]>[0]>();
   const configHandle: PluginContext["config"] = {
+    createContext: unexpected,
+    getContext: async () => undefined,
+    listContexts: async () => [],
+    capture: () => operation => operation(),
+    run: unexpected,
+    explain: unexpected,
     get: () => structuredClone(currentConfig),
     onChange(listener) {
       configChangeListeners.add(listener);

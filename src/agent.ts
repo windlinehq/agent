@@ -22,6 +22,7 @@ import type {
   AgentAuthOptions,
   AgentScopeProvider,
   CallInfo,
+  ConfigExecution,
   CancelRunOptions,
   CompactSessionOptions,
   CompactSessionResult,
@@ -88,6 +89,7 @@ import type {
 import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, inferencePermissions, type PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
+import { projectContextId } from "./project-config.js";
 import { projectIcon } from "./project-icon.js";
 import { AgentRuntimeConfig, type AgentConfigValues } from "./config.js";
 import { ToolSearchIndex } from "./tool-search.js";
@@ -337,6 +339,7 @@ export class WindlineAgent {
   private readonly context: PluginContext;
   private readonly titleShutdown = new AbortController();
   private readonly callbacks = new Map<string, SendMessageOptions["onDelta"]>();
+  private readonly queuedConfig = new Map<string, ConfigExecution>();
   private readonly workers = new Map<string, Promise<void>>();
   private readonly activeRuns = new Map<string, ActiveRun>();
   // Run IDs in the current owner-initiated Bypass turn and its job continuations.
@@ -414,6 +417,7 @@ export class WindlineAgent {
     this.closePromise = (async () => {
       await Promise.allSettled([...this.workers.values(), ...this.manualCompactions.values()]);
       this.callbacks.clear();
+      this.queuedConfig.clear();
       this.invalidateToolIndex();
       this.removeConfigChangeListener();
       this.removeConfigInvalidateListener();
@@ -749,6 +753,8 @@ export class WindlineAgent {
   private async deleteProject(projectId: string, opts: AgentAuthOptions): Promise<void> {
     this.verify(opts?.delegation);
     this.store.deleteProject(projectId);
+    const layer = await this.context.config.getContext?.(projectContextId(projectId));
+    await layer?.delete();
   }
 
   private async createSession(call: CallInfo, input: CreateSessionInput): Promise<Session> {
@@ -1146,8 +1152,17 @@ export class WindlineAgent {
     return { ...attachment, ...(file.name === undefined ? {} : { name: file.name }) };
   }
 
+  private async withProjectConfig<T>(projectId: string, operation: () => T | Promise<T>): Promise<T> {
+    const config = this.context.config;
+    const layer = await config.getContext?.(projectContextId(projectId));
+    if (layer && Object.keys(layer.overrides).length) return config.run([layer], operation);
+    return operation();
+  }
+
   private getSessionState(sessionId: string, opts: AgentAuthOptions): Promise<SessionState> {
-    return Promise.resolve(this.sessionState(this.sessionForUser(sessionId, opts?.delegation)));
+    const session = this.sessionForUser(sessionId, opts?.delegation);
+    if (session.model || this.activeRuns.has(sessionId)) return Promise.resolve(this.sessionState(session));
+    return this.withProjectConfig(session.projectId, () => this.sessionState(session));
   }
 
   private sessionState(session: Session): SessionState {
@@ -1160,7 +1175,7 @@ export class WindlineAgent {
       WHERE session_id = ? ORDER BY CASE delivery WHEN 'interrupt' THEN 0 ELSE 1 END, created_at, rowid
     `).all(sessionId) as Array<{ run_id: string; delivery: "queue" | "interrupt"; caller: string; created_at: string; payload_json: string }>;
     const project = this.store.getProject(session.projectId);
-    const effectiveModel = this.resolveSessionModel(session, project ?? undefined);
+    const effectiveModel = this.resolveSessionModel(session, project ?? undefined, this.configForSession(session.id));
     const last = this.store.db.query(`
       SELECT usage_json FROM runs WHERE session_id = ? AND usage_json IS NOT NULL ORDER BY ended_at DESC LIMIT 1
     `).get(sessionId) as { usage_json: string } | null;
@@ -1544,7 +1559,7 @@ export class WindlineAgent {
         this.cancelToolProvider(active, "Session interrupted by a new input.");
       }
     }
-    this.scheduleDrain(input.sessionId);
+    this.scheduleRun(input.sessionId, runId);
     return { messageId, inputId, runId, queued };
   }
 
@@ -1623,7 +1638,7 @@ export class WindlineAgent {
       current?.controller.abort();
       if (current) this.cancelToolProvider(current, "Session interrupted by a new tool run.");
     }
-    this.scheduleDrain(input.sessionId);
+    this.scheduleRun(input.sessionId, runId);
     return Promise.resolve({ runId, callId, queued });
   }
 
@@ -2276,20 +2291,22 @@ export class WindlineAgent {
         ? { ...storedProject, workspaceDir: await this.validateWorkspaceDir(storedProject.workspaceDir, storedProject.workspaceDir) }
         : undefined;
       this.ensureCompactionActive(controller.signal);
-      const model = opts.model ?? this.configuredSummarizerModel() ?? this.resolveSessionModel(session, project ?? undefined);
-      if (!model) throw new Error("No model is configured for this session, project, or plugin.");
-      this.compactionProviders.set(session.id, model.provider);
-      return await this.withSessionOperationLock(session.id, async () => {
-        this.ensureCompactionActive(controller.signal);
-        return this.performCompaction({
-          session,
-          project: project ?? undefined,
-          model,
-          trigger: "manual",
-          caller,
-          effectiveUserId: session.ownerUserId,
-          ...(opts.instructions === undefined ? {} : { instructions: opts.instructions }),
-          signal: controller.signal,
+      return await this.withProjectConfig(session.projectId, async () => {
+        const model = opts.model ?? this.configuredSummarizerModel() ?? this.resolveSessionModel(session, project ?? undefined);
+        if (!model) throw new Error("No model is configured for this session, project, or plugin.");
+        this.compactionProviders.set(session.id, model.provider);
+        return await this.withSessionOperationLock(session.id, async () => {
+          this.ensureCompactionActive(controller.signal);
+          return this.performCompaction({
+            session,
+            project: project ?? undefined,
+            model,
+            trigger: "manual",
+            caller,
+            effectiveUserId: session.ownerUserId,
+            ...(opts.instructions === undefined ? {} : { instructions: opts.instructions }),
+            signal: controller.signal,
+          });
         });
       });
     } finally {
@@ -3392,6 +3409,13 @@ export class WindlineAgent {
     return matches;
   }
 
+  private scheduleRun(sessionId: string, runId: string): void {
+    // Older 0.3 runtimes only have installation settings.
+    const execute: ConfigExecution = this.context.config.capture?.() ?? (operation => operation());
+    this.queuedConfig.set(runId, execute);
+    this.scheduleDrain(sessionId);
+  }
+
   private scheduleDrain(sessionId: string): void {
     if (this.workers.has(sessionId) || this.compactingSessions.has(sessionId)) return;
     let failed = false;
@@ -3423,14 +3447,24 @@ export class WindlineAgent {
         LIMIT 1
       `).get(sessionId) as QueueRow | null;
       if (!row) return;
-      this.store.db.query("DELETE FROM queue WHERE id = ?").run(row.id);
-      const run = getRunRow(this.store.db, row.run_id);
-      if (!run || run.status !== "queued") continue;
-      if (!this.bypassRuns.get(sessionId)?.has(row.run_id)) this.bypassRuns.delete(sessionId);
-      try {
+      // A worker can outlive its creator and drain requests from unrelated callers.
+      const execute = this.queuedConfig.get(row.run_id);
+      this.queuedConfig.delete(row.run_id);
+      const dispatch = async () => {
+        // Leave the row cancellable until context resolution and validation finish.
+        if (!this.store.db.query("DELETE FROM queue WHERE id = ?").run(row.id).changes) return;
+        const run = getRunRow(this.store.db, row.run_id);
+        if (!run || run.status !== "queued") return;
+        if (!this.bypassRuns.get(sessionId)?.has(row.run_id)) this.bypassRuns.delete(sessionId);
         if (row.kind === "turn") await this.runTurn(row, run);
         else await this.runQueuedTool(row, run);
+      };
+      try {
+        if (!execute) throw new Error("Missing execution context for queued run.");
+        const session = this.store.getSession(sessionId);
+        await execute(() => session ? this.withProjectConfig(session.projectId, dispatch) : dispatch());
       } catch (error) {
+        this.store.db.query("DELETE FROM queue WHERE id = ?").run(row.id);
         const message = error instanceof Error ? error.message : String(error);
         this.failRun(row.run_id, message, "agent_error");
       }
@@ -5073,6 +5107,7 @@ export class WindlineAgent {
   }
 
   private finishQueuedRun(runId: string, outcome: "cancelled" | "failed", error: string, errorCode: string = outcome): void {
+    this.queuedConfig.delete(runId);
     const endedAt = nowIso();
     const result = this.store.db.query(`
       UPDATE runs SET status = ?, outcome = ?, error_code = ?, error = ?, ended_at = ?

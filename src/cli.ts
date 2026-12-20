@@ -13,6 +13,7 @@ import type {
   SendMessageResult,
   TurnStreamDelta,
 } from "@windline/sdk";
+import { projectConfig } from "./project-config.js";
 import { isApprovalMode } from "./approvals.js";
 
 type Io = { out(line: string): void; err(line: string): void };
@@ -25,6 +26,8 @@ const help = `Windline Agent
 Usage
   windline plugin agent project create [--name NAME] [--workspace DIR] [--provider ID --model ID] [--json]
   windline plugin agent project list [--json]
+  windline plugin agent project config PROJECT_ID PLUGIN [JSON_PATCH] [--json]
+    Omit JSON_PATCH to show overrides. Set a key to null to inherit it again.
   windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--approval-mode MODE] [--json]
   windline plugin agent session approvals SESSION_ID MODE [--json]
     MODE is manual, auto, bypass or restricted. Bypass accepts all permitted tool prompts.
@@ -267,6 +270,23 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
       const project = await call<Project>("createProject", input);
       if (jsonMode(parsed)) io.out(JSON.stringify(project));
       else io.out(`Created project ${project.id} (${project.name}).`);
+      return 0;
+    }
+
+    if (group === "project" && subcommand === "config") {
+      const parsed = parseOptions(args.slice(2), new Set(["--json"]));
+      if (![2, 3].includes(parsed.positional.length)) {
+        throw new UsageError("Usage: project config PROJECT_ID PLUGIN [JSON_PATCH] [--json]");
+      }
+      const [projectId, plugin, input] = parsed.positional;
+      if (!await call<Project | null>("getProject", projectId, auth)) throw new CliOperationError("Project not found.");
+      let patch;
+      if (input !== undefined) {
+        try { patch = JSON.parse(input); } catch { throw new UsageError("Expected a JSON object patch."); }
+        if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new UsageError("Expected a JSON object patch.");
+      }
+      const overrides = await projectConfig(invocation, projectId, plugin, patch);
+      io.out(JSON.stringify(overrides, null, jsonMode(parsed) ? undefined : 2));
       return 0;
     }
 

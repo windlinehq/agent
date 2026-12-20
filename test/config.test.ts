@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -269,4 +270,33 @@ test("detects a changed cwd when a missing directory becomes a symlink", async (
   } finally {
     discardTemporaryDirectory(parent);
   }
+});
+
+test("each queued turn runs in the submitting caller's config execution", async () => {
+  const controlled = controlledInference();
+  const execution = new AsyncLocalStorage<string | undefined>();
+  await withAgent(async ({ context, scope }) => {
+    context.config.capture = () => {
+      const captured = execution.getStore();
+      return operation => execution.run(captured, operation);
+    };
+    context.config.get = () => ({
+      defaultModel: { provider: model.provider, model: execution.getStore() ?? "global" },
+    });
+    const { session } = await createSession(scope, { selectedModel: null });
+    const submit = () => send(scope, session.id, [{ type: "text", text: "hello" }], { delivery: "queue" });
+    const first = await execution.run("model-a", submit);
+    const active = await controlled.waitForCall(0);
+    const second = await execution.run("model-b", submit);
+    const third = await submit();
+    expect(active.request.model).toBe("model-a");
+    active.finish({ reason: "stop", text: "a" });
+    const next = await controlled.waitForCall(1);
+    expect(next.request.model).toBe("model-b");
+    next.finish({ reason: "stop", text: "b" });
+    const last = await controlled.waitForCall(2);
+    expect(last.request.model).toBe("global");
+    last.finish({ reason: "stop", text: "c" });
+    await Promise.all([first.done, second.done, third.done]);
+  }, { [model.provider]: controlled.provider });
 });

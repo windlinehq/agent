@@ -49,6 +49,9 @@ async function createCliHome(options: { projectWrite?: boolean } = {}): Promise<
     name: providerName,
     entry: "provider.ts",
     provides: ["inference@1"],
+    config: { type: "object", properties: {
+      prefix: { type: "string", "x-windline": { live: true, editable: true, contextual: true } },
+    } },
     want: ["agent@1"],
   }));
   await writeFile(join(fakePlugin, "provider.ts"), `
@@ -106,7 +109,7 @@ async function createCliHome(options: { projectWrite?: boolean } = {}): Promise<
         }
         const inputId = request.handoff.input?.fromEntryId;
         const input = request.handoff.entries.find((entry) => entry.id === inputId) ?? request.handoff.entries.at(-1);
-        const text = "reply: " + (input?.parts ?? []).filter((part) => part.type === "text").map((part) => part.text).join("");
+        const text = (context.config.get().prefix ?? "reply: ") + (input?.parts ?? []).filter((part) => part.type === "text").map((part) => part.text).join("");
         options.onEvent?.({ type: "text_delta", text });
         options.onEvent?.({ type: "finish", reason: "stop" });
         return { reason: "stop", text };
@@ -401,6 +404,40 @@ test("piped JSON resume declines interactions without consuming the next message
       expect.objectContaining({ outcome: "completed", text: "approved: false" }),
       expect.objectContaining({ outcome: "completed", text: "reply: yes" }),
     ]);
+  } finally {
+    await env.dispose();
+  }
+}, 30_000);
+
+test("project config reaches downstream calls across restarts and null restores inheritance", async () => {
+  const env = await createCliHome({ projectWrite: true });
+  const cli = (...args: string[]) => runCli(env.home, ["plugin", "agent", ...args, "--json"], env);
+  const makeSession = async (name: string) => {
+    const result = await cli("project", "create", "--name", name, "--workspace", env.root,
+      "--provider", providerName, "--model", modelName);
+    const project = JSON.parse(result.stdout) as Project;
+    const session = await cli("session", "create", "--project", project.id);
+    return JSON.parse(session.stdout) as Session;
+  };
+  try {
+    const a = await makeSession("A");
+    const b = await makeSession("B");
+    const config = (...args: string[]) => cli("project", "config", a.projectId, providerName, ...args);
+    const send = async (session: Session) => {
+      const result = await cli("session", "send", session.id, "hi");
+      expect(result).toMatchObject({ code: 0, stderr: "" });
+      return JSON.parse(result.stdout).text;
+    };
+    await env.grant(`config.plugins.${providerName}.read`);
+    const patch = JSON.stringify({ prefix: "scoped: " });
+    expect((await config(patch)).code).toBe(1);
+    await env.grant(`config.plugins.${providerName}.override`);
+    expect(await config(patch)).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse((await config()).stdout)).toEqual({ prefix: "scoped: " });
+    expect(await send(a)).toBe("scoped: hi");
+    expect(await send(b)).toBe("reply: hi");
+    expect((await config('{"prefix":null}')).code).toBe(0);
+    expect(await send(a)).toBe("reply: hi");
   } finally {
     await env.dispose();
   }

@@ -224,12 +224,45 @@ custom = [
 
 The interaction timeout defaults to five minutes. The compaction threshold is Agent's fallback when no Context provider supplies a budget. Providers that manage their own compaction, including Codex and Devin, choose when to compact independently. A manual compaction request can select its own summarizer model.
 
+## Project config contexts
+
+With SDK 0.3.2, Agent opens a persistent config context for each project that
+has overrides. It applies that layer after the caller's layers when a queued
+turn or direct tool run starts, and for manual compaction. Explicit session
+and project model selections still take precedence over `defaultModel`.
+Changing a layer affects future executions. A queued request retains its
+caller's execution even when another request started the worker.
+
+Read, set or remove an override using the project ID and full plugin name.
+
+```sh
+windline plugin agent project config PROJECT_ID windline-files
+windline plugin agent project config PROJECT_ID windline-files '{"defaultReadLines":500}'
+windline plugin agent project config PROJECT_ID windline-files '{"defaultReadLines":null}'
+```
+
+Output contains only the project's overrides for that plugin. A patch replaces
+each named field as a whole. Only editable, live fields marked `contextual`
+are accepted. Agent opts in the default model, utility model, title generation,
+summarizer model and compaction threshold. Approval policy stays installation-wide.
+Overrides are shared by sessions in that project, including sessions created
+by other users. Two projects can share a working directory without sharing overrides.
+
+The CLI user and Agent service need `agent.projects.read` and the target's
+`config.plugins.<encoded-plugin>.read`. Edits also require `agent.projects.write`
+and `config.plugins.<encoded-plugin>.override`. For cross-plugin overrides, bind
+the Agent principal to a service user with the override permission. No tool,
+inference or installation write access is granted by an override. A missing
+target or invalid layer prevents dispatch. To recover after removing a plugin,
+clear all of its project overrides in one patch using null values.
+
 ## Commands
 
 ```text
 windline plugin agent
 windline plugin agent project create [--name NAME] [--workspace DIR] [--provider ID --model ID] [--json]
 windline plugin agent project list [--json]
+windline plugin agent project config PROJECT_ID PLUGIN [JSON_PATCH] [--json]
 windline plugin agent session create [--project ID] [--title TITLE] [--provider ID --model ID] [--approval-mode MODE] [--json]
 windline plugin agent session approvals SESSION_ID MODE [--json]
 windline plugin agent session list [--project ID] [--json]
