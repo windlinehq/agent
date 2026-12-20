@@ -57,6 +57,14 @@ export class ToolSearchIndex {
   private readonly insertTool: ReturnType<Database["query"]>;
   private readonly searchTools: ReturnType<Database["query"]>;
   private catalogSignature: string | undefined;
+  private lastCatalogRefs: Array<{
+    provider: string;
+    name: string;
+    tags: ToolSpec["tags"];
+    description: string;
+    inputSchema: ToolSpec["inputSchema"];
+  }> | undefined;
+  private exactIndex = new Map<string, number>();
   private closed = false;
 
   constructor() {
@@ -97,26 +105,47 @@ export class ToolSearchIndex {
     if (this.closed) throw new Error("ToolSearchIndex is closed");
 
     // Compare the visible catalog before tokenizing. Permissions can differ between turns.
-    const nextSignature = JSON.stringify(tools.map(({ provider, name, tags, description, inputSchema }) =>
-      [provider, name, tags, description, inputSchema]));
-    if (nextSignature !== this.catalogSignature) {
-      this.database.transaction(() => {
-        this.database.exec("DELETE FROM tool_search");
-        for (const [index, tool] of tools.entries()) {
-          const tags = Array.isArray(tool.tags) ? tool.tags.filter(tag => typeof tag === "string") : [];
-          this.insertTool.run(
-            index + 1, `${tool.provider}/${tool.name}`,
-            tokens(tool.name).join(" "), tokens(tool.provider).join(" "),
-            tokens(tags.join(" ")).join(" "), tokens(tool.description).join(" "),
-            inputPropertyText(tool.inputSchema),
-          );
+    let sameRefs = this.lastCatalogRefs !== undefined && this.lastCatalogRefs.length === tools.length;
+    if (sameRefs) {
+      for (let i = 0; i < tools.length; i++) {
+        const prev = this.lastCatalogRefs![i]!;
+        const cur = tools[i]!;
+        if (prev.provider !== cur.provider || prev.name !== cur.name || prev.description !== cur.description ||
+            prev.tags !== cur.tags || prev.inputSchema !== cur.inputSchema) {
+          sameRefs = false;
+          break;
         }
-      })();
-      this.catalogSignature = nextSignature;
+      }
+    }
+    if (!sameRefs) {
+      const nextSignature = JSON.stringify(tools.map(({ provider, name, tags, description, inputSchema }) =>
+        [provider, name, tags, description, inputSchema]));
+      if (nextSignature !== this.catalogSignature) {
+        const exactIndex = new Map<string, number>();
+        this.database.transaction(() => {
+          this.database.exec("DELETE FROM tool_search");
+          for (let index = 0; index < tools.length; index++) {
+            const tool = tools[index]!;
+            const canonical = `${tool.provider}/${tool.name}`;
+            if (!exactIndex.has(canonical)) exactIndex.set(canonical, index);
+            const tags = Array.isArray(tool.tags) ? tool.tags.filter(tag => typeof tag === "string") : [];
+            this.insertTool.run(
+              index + 1, canonical,
+              tokens(tool.name).join(" "), tokens(tool.provider).join(" "),
+              tokens(tags.join(" ")).join(" "), tokens(tool.description).join(" "),
+              inputPropertyText(tool.inputSchema),
+            );
+          }
+        })();
+        this.catalogSignature = nextSignature;
+        this.exactIndex = exactIndex;
+      }
+      this.lastCatalogRefs = tools.map(({ provider, name, tags, description, inputSchema }) =>
+        ({ provider, name, tags, description, inputSchema }));
     }
 
     // Exact names also work when the entire identifier consists of filler words.
-    const exact = tools.findIndex(tool => `${tool.provider}/${tool.name}` === query.trim());
+    const exact = this.exactIndex.get(query.trim()) ?? -1;
     const ranked = exact < 0 ? [] : [exact];
     const terms = [...new Set(tokens(query))];
     if (terms.length) {
@@ -130,18 +159,25 @@ export class ToolSearchIndex {
     const maxBytes = Math.max(0, Math.floor(maxResultTokens * 4));
     const selected: Array<{ name: string; description: string; inputSchema: ToolSpec["inputSchema"] }> = [];
     let truncated = ranked.length > limit;
+    // Exact JSON framing overhead of {"tools":[...],"truncated":false|true}:
+    // 30 bytes when truncated is false, 29 bytes when truncated is true, plus 1 byte per comma.
+    let selectedBytes = 0;
 
-    for (const index of ranked.slice(0, limit)) {
-      const tool = tools[index];
+    const upper = Math.min(ranked.length, limit);
+    for (let i = 0; i < upper; i++) {
+      const tool = tools[ranked[i]!];
       if (!tool) continue;
       const candidate = {
         name: `${tool.provider}/${tool.name}`,
         description: tool.description,
         inputSchema: tool.inputSchema,
       };
-      const proposed = [...selected, candidate];
-      if (Buffer.byteLength(JSON.stringify({ tools: proposed, truncated })) <= maxBytes) {
+      const candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+      const commaBytes = selected.length > 0 ? 1 : 0;
+      const frameBytes = truncated ? 29 : 30;
+      if (frameBytes + selectedBytes + commaBytes + candidateBytes <= maxBytes) {
         selected.push(candidate);
+        selectedBytes += commaBytes + candidateBytes;
       } else {
         truncated = true;
       }

@@ -1,7 +1,10 @@
-import Ajv2020 from "ajv/dist/2020.js";
+import Ajv2020, { type ValidateFunction } from "ajv/dist/2020.js";
 import type { InferenceToolSpec, ToolResult, ToolSpec } from "@windline/sdk";
 import type { DiscoverySettings } from "./config.js";
 import type { ToolSearchIndex } from "./tool-search.js";
+
+const MAX_VALIDATOR_CACHE = 256;
+const validatorCache = new Map<string, ValidateFunction | null>();
 
 export type ResolvedTool = { provider: string; spec: ToolSpec };
 export type TurnToolCatalog = {
@@ -13,10 +16,19 @@ export type TurnToolCatalog = {
 
 export function isDeferred(tool: ToolSpec, settings: DiscoverySettings): boolean {
   if (!settings.enabled) return false;
-  const matches = (pattern: string) => pattern === tool.name ||
-    pattern === `${tool.provider}/${tool.name}` || pattern === `${tool.provider}/*`;
-  if (settings.alwaysExpose.some(matches)) return false;
-  return settings.alwaysDefer.some(matches) || tool.deferred === true;
+  if (settings.alwaysExpose.length === 0 && settings.alwaysDefer.length === 0) return tool.deferred === true;
+  const full = `${tool.provider}/${tool.name}`;
+  const wildcard = `${tool.provider}/*`;
+  for (let i = 0; i < settings.alwaysExpose.length; i++) {
+    const pattern = settings.alwaysExpose[i]!;
+    if (pattern === tool.name || pattern === full || pattern === wildcard) return false;
+  }
+  if (tool.deferred === true) return true;
+  for (let i = 0; i < settings.alwaysDefer.length; i++) {
+    const pattern = settings.alwaysDefer[i]!;
+    if (pattern === tool.name || pattern === full || pattern === wildcard) return true;
+  }
+  return false;
 }
 
 function discoverySpecs(deferred: Map<string, ResolvedTool>, settings: DiscoverySettings): InferenceToolSpec[] {
@@ -104,9 +116,34 @@ export function searchTools(
 
 // The inference adapter can validate only the outer tool_call envelope.
 export function validToolArguments(spec: ToolSpec, input: Record<string, unknown>): boolean {
+  let key: string;
   try {
-    const validate = new Ajv2020({ strict: false, validateFormats: false, ownProperties: true }).compile(spec.inputSchema);
-    return !("$async" in validate) && validate(input) === true;
+    key = JSON.stringify(spec.inputSchema);
+  } catch {
+    return false;
+  }
+  let validate = validatorCache.get(key);
+  if (validate !== undefined) {
+    // Refresh LRU order.
+    validatorCache.delete(key);
+    validatorCache.set(key, validate);
+  } else {
+    try {
+      // Fresh Ajv instance per unique schema keeps $id namespaces completely isolated.
+      const compiled = new Ajv2020({ strict: false, validateFormats: false, ownProperties: true }).compile(spec.inputSchema);
+      validate = "$async" in compiled ? null : compiled;
+    } catch {
+      validate = null;
+    }
+    validatorCache.set(key, validate);
+    if (validatorCache.size > MAX_VALIDATOR_CACHE) {
+      const oldest = validatorCache.keys().next().value;
+      if (oldest !== undefined) validatorCache.delete(oldest);
+    }
+  }
+  if (!validate) return false;
+  try {
+    return validate(input) === true;
   } catch {
     return false;
   }
