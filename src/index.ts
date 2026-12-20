@@ -197,6 +197,8 @@ const methodNames = [
   "createProject",
   "listProjects",
   "getProject",
+  "getProjectConfig",
+  "patchProjectConfig",
   "updateProject",
   "deleteProject",
   "createSession",
