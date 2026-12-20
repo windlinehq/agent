@@ -385,7 +385,7 @@ export async function send(
   scope: AgentScopeProvider,
   sessionId: string,
   parts: SendMessageInput["parts"],
-  options?: Pick<SendMessageInput, "delivery" | "untrusted" | "outputSchema">,
+  options?: Pick<SendMessageInput, "delivery" | "untrusted" | "outputSchema" | "headers">,
 ) {
   const deltas: TurnStreamDelta[] = [];
   const done = Promise.withResolvers<Extract<TurnStreamDelta, { type: "finish" }>>();

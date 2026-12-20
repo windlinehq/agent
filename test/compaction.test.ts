@@ -431,7 +431,9 @@ test("native compaction receives instructions and persists readable and opaque h
   };
   await withAgent(async ({ scope, agent }) => {
     const { session } = await createSession(scope);
-    const turn = await send(scope, session.id, [{ type: "text", text: "native source" }]);
+    const turn = await send(scope, session.id, [{ type: "text", text: "native source" }], {
+      headers: { channel: "chat", sender: "alice" },
+    });
     const turnCall = await controlled.waitForCall(0);
     const runHandoff = turnCall.request.handoff!;
     turnCall.finish({ reason: "stop", text: "native answer" });
@@ -442,6 +444,7 @@ test("native compaction receives instructions and persists readable and opaque h
     expect(compactRequests[0]).toMatchObject({ trigger: "manual", instructions: "Keep decisions", model: model.model });
     const compactHandoff = (compactRequests[0] as { handoff: ContextHandoff }).handoff;
     expect(compactHandoff.input).toBeUndefined();
+    expect(compactHandoff.entries[0]?.parts[0]).toEqual({ type: "text", text: "From alice" });
     const compactEntries = new Map(compactHandoff.entries.map(({ id, hash }) => [id, hash]));
     expect(runHandoff.entries.every(({ id, hash }) => compactEntries.get(id) === hash)).toBe(true);
     expect(compactHandoff.tools).toEqual(runHandoff.tools);
@@ -460,6 +463,9 @@ test("native compaction receives instructions and persists readable and opaque h
   }, { [model.provider]: withCapabilities(provider, { native: true }) }, {
     contextProvider: {
       ...contextProvider,
+      async decorateMessage(_call, metadata) {
+        return metadata.channel === "chat" ? [`From ${metadata.meta?.sender}`] : [];
+      },
       async listTransformRules() {
         return { version: 2, rules: [{ id: "native-transform", targets: ["user"], pattern: "native source", replace: "filtered native source" }] };
       },

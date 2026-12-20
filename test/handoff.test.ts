@@ -435,7 +435,7 @@ test("passes the caller's header metadata to the context decorator", async () =>
       sessionId: session.id, ...ownerProof, headers, parts: [{ type: "text", text: "input" }],
     }, { onDelta(delta) { if (delta.type === "finish") finished.resolve(); } });
     await finished.promise;
-    expect(metadata[0]?.meta).toMatchObject({ sender: headers.sender });
+    expect(metadata[0]).toMatchObject({ channel: headers.channel, meta: headers, caller: surface.caller });
   }, { [model.provider]: inference(async () => ({ reason: "stop", text: "answer" })) }, {
     contextProvider: {
       ...contextProvider,

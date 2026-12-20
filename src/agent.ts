@@ -3078,6 +3078,21 @@ export class WindlineAgent {
     return { rows: this.assembleHandoffRows(orderedRows, targetProvider) };
   }
 
+  private decoratorMetadata(row: HandoffMessageRow): MessageDecoratorMetadata {
+    const headers = row.headers_json !== undefined
+      ? (row.headers_json ? JSON.parse(row.headers_json) as Record<string, string> : undefined)
+      : this.store.getMessageHeaders(row.id);
+    return {
+      caller: row.caller,
+      ownerUserId: row.owner_user_id,
+      timestamp: row.created_at,
+      role: row.role,
+      ...(row.untrusted ? { untrusted: true } : {}),
+      ...(headers?.channel !== undefined ? { channel: headers.channel } : {}),
+      ...(headers ? { meta: headers } : {}),
+    };
+  }
+
   private async buildCompactionHandoff(
     access: ToolAccess,
     model: ModelRef,
@@ -3110,19 +3125,7 @@ export class WindlineAgent {
       const row = rows[i]!;
       const stored = JSON.parse(row.parts_json) as MessagePart[];
       transformedPerRow[i] = this.transformHandoffPartsSync(row.role, stored, compiled);
-      if (metadatas) {
-        const headers = row.headers_json !== undefined
-          ? (row.headers_json ? JSON.parse(row.headers_json) as Record<string, string> : undefined)
-          : this.store.getMessageHeaders(row.id);
-        metadatas[i] = {
-          caller: row.caller,
-          ownerUserId: row.owner_user_id,
-          timestamp: row.created_at,
-          role: row.role,
-          ...(row.untrusted ? { untrusted: true } : {}),
-          ...(headers ? { meta: headers } : {}),
-        };
-      }
+      if (metadatas) metadatas[i] = this.decoratorMetadata(row);
     }
     const decorationsPerRow: string[][] = contextProvider && metadatas
       ? await Promise.all(metadatas.map(async (metadata) => {
@@ -4451,19 +4454,7 @@ export class WindlineAgent {
           titleInput = messageText(transformedParts);
         }
       }
-      if (metadatas) {
-        const headers = row.headers_json !== undefined
-          ? (row.headers_json ? JSON.parse(row.headers_json) as Record<string, string> : undefined)
-          : this.store.getMessageHeaders(row.id);
-        metadatas[i] = {
-          caller: row.caller,
-          ownerUserId: row.owner_user_id,
-          timestamp: row.created_at,
-          role: row.role,
-          ...(row.untrusted ? { untrusted: true } : {}),
-          ...(headers ? { meta: headers } : {}),
-        };
-      }
+      if (metadatas) metadatas[i] = this.decoratorMetadata(row);
       for (const part of transformedParts) {
         if (row.role !== "assistant" && part.type === "file" && !attachments.has(part.blobId)) attachments.set(part.blobId, part.mimeType);
       }
