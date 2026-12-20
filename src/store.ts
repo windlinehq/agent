@@ -152,6 +152,7 @@ const schema = `
     UNIQUE(session_id, seq)
   );
   CREATE INDEX IF NOT EXISTS messages_run ON messages(run_id);
+  CREATE INDEX IF NOT EXISTS messages_session_active_seq ON messages(session_id, seq) WHERE reverted = 0;
 
   CREATE TABLE IF NOT EXISTS background_tools (
     intent_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -548,8 +549,8 @@ export class AgentStore {
       values.push(options.status);
     }
     if (options.cursor !== undefined) {
-      clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
-      values.push(options.cursor.createdAt, options.cursor.createdAt, options.cursor.id);
+      clauses.push("(created_at, id) < (?, ?)");
+      values.push(options.cursor.createdAt, options.cursor.id);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db.query(`
@@ -999,9 +1000,7 @@ export class AgentStore {
   }
 
   private messageFromRow(row: MessageRow): Message {
-    const parts = (JSON.parse(row.parts_json) as MessagePart[]).map((part) =>
-      part.type === "compaction" ? { ...part, owner: part.owner ?? "plugin" } : part,
-    );
+    const parts = normalizeMessageParts(JSON.parse(row.parts_json) as MessagePart[]);
     return {
       id: row.id,
       sessionId: row.session_id,
