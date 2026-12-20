@@ -27,6 +27,8 @@ import type {
   CompactSessionOptions,
   CompactSessionResult,
   CompactionOwner,
+  ConfigContext,
+  ConfigPatch,
   ContextHandoff,
   CompactionReport,
   ContextPullRequest,
@@ -57,6 +59,7 @@ import type {
   ModelInfo,
   ModelRef,
   Project,
+  ProjectConfigResult,
   ProviderCapabilities,
   RewindSessionResult,
   RunId,
@@ -86,7 +89,7 @@ import type {
   UpdateProjectPatch,
   UpdateSessionPatch,
 } from "@windline/sdk-dev";
-import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, inferencePermissions, type PluginContext } from "@windline/sdk";
+import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, configPermissions, inferencePermissions, type PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, getRunRow, newId, nowIso, readAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";
 import { projectContextId } from "./project-config.js";
@@ -440,6 +443,9 @@ export class WindlineAgent {
         this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
         return this.getProject(projectId, opts);
       },
+      getProjectConfig: (call, projectId, plugin, opts) => this.getProjectConfig(call, projectId, plugin, opts),
+      patchProjectConfig: (call, projectId, plugin, revision, patch, opts) =>
+        this.patchProjectConfig(call, projectId, plugin, revision, patch, opts),
       updateProject: (call, projectId, patch, opts) => {
         this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
         return this.updateProject(projectId, patch, opts);
@@ -716,6 +722,95 @@ export class WindlineAgent {
   private getProject(projectId: string, opts: AgentAuthOptions): Promise<Project | null> {
     this.verify(opts?.delegation);
     return Promise.resolve(this.store.getProject(projectId));
+  }
+
+  private projectConfigWritable(delegation: string, plugin: string): boolean {
+    const userWritable = this.context.permissions.check({ permission: "agent.projects.write", delegation }).allowed &&
+      this.context.permissions.check({ permission: configPermissions.override(plugin), delegation }).allowed;
+    if (!userWritable) return false;
+    return plugin === this.context.name || this.context.permissions.check({
+      permission: configPermissions.override(plugin), principal: `plugin:${this.context.name}`,
+    }).allowed;
+  }
+
+  private projectConfigResult(
+    layer: ConfigContext | undefined,
+    plugin: string,
+    writable: boolean,
+  ): ProjectConfigResult {
+    return {
+      revision: layer?.revision ?? null,
+      overrides: structuredClone(layer?.overrides[plugin] ?? {}),
+      writable,
+    };
+  }
+
+  private async getProjectConfig(
+    call: CallInfo,
+    projectId: string,
+    plugin: string,
+    opts: AgentAuthOptions,
+  ): Promise<ProjectConfigResult> {
+    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
+    if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
+    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
+    const layer = await this.context.config.getContext(projectContextId(projectId));
+    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
+    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
+    if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
+    return this.projectConfigResult(layer, plugin, this.projectConfigWritable(opts.delegation, plugin));
+  }
+
+  private async patchProjectConfig(
+    call: CallInfo,
+    projectId: string,
+    plugin: string,
+    revision: number | null,
+    patch: ConfigPatch,
+    opts: AgentAuthOptions,
+  ): Promise<ProjectConfigResult> {
+    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
+    if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
+    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
+    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
+    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.override(plugin));
+    if (plugin !== this.context.name && !this.context.permissions.check({
+      permission: configPermissions.override(plugin), principal: `plugin:${this.context.name}`,
+    }).allowed) {
+      throw new Error("Permission denied for contextual config override.");
+    }
+    if (revision !== null && (!Number.isSafeInteger(revision) || revision < 0)) {
+      throw new Error("Invalid project config revision.");
+    }
+
+    const config = this.context.config;
+    if (!config.createContext) throw new Error("Project config requires Core with SDK 0.3.2 or later.");
+    const id = projectContextId(projectId);
+    let layer = await config.getContext(id);
+    if (revision === null) {
+      if (layer) throw new Error("Config context revision is stale. Reload and retry.");
+      layer = await config.createContext({ id, persistent: true });
+    } else if (!layer || layer.revision !== revision) {
+      throw new Error("Config context revision is stale. Reload and retry.");
+    }
+
+    const expectedRevision = revision ?? layer.revision;
+    try {
+      await layer.patch(plugin, patch, expectedRevision);
+    } catch (error) {
+      if (revision === null) {
+        // Do not leave a saved empty context after a rejected first patch.
+        try { await layer.delete(); } catch { /* A concurrent writer may have advanced the context. */ }
+      }
+      throw error;
+    }
+    // Config validation can await plugin code, so repeat the caller checks before returning.
+    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.read");
+    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.read(plugin));
+    this.requireDelegatedPermission(call, opts?.delegation, "agent.projects.write");
+    this.requireDelegatedPermission(call, opts?.delegation, configPermissions.override(plugin));
+    if (!this.store.getProject(projectId)) throw new Error(`Project ${JSON.stringify(projectId)} was not found.`);
+    return this.projectConfigResult(layer, plugin, this.projectConfigWritable(opts.delegation, plugin));
   }
 
   private async updateProject(projectId: string, patch: UpdateProjectPatch, opts: AgentAuthOptions): Promise<Project> {

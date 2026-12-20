@@ -4,17 +4,19 @@ import { basename, resolve } from "node:path";
 import type {
   AgentInteractionEvent,
   AgentScope,
+  ConfigPatch,
   CreateProjectInput,
   CreateSessionInput,
   ModelRef,
   PluginRunInvocation,
   Project,
+  ProjectConfigResult,
   Session,
   SendMessageResult,
   TurnStreamDelta,
 } from "@windline/sdk";
-import { projectConfig } from "./project-config.js";
 import { isApprovalMode } from "./approvals.js";
+import { configPermissions } from "@windline/sdk";
 
 type Io = { out(line: string): void; err(line: string): void };
 type Parsed = { flags: Map<string, string | true>; positional: string[] };
@@ -208,14 +210,14 @@ async function interactionResponse(
   return answer === undefined ? { approved: false } : { text: answer };
 }
 
-async function createDelegation(invocation: PluginRunInvocation): Promise<string> {
+async function createDelegation(invocation: PluginRunInvocation, extraPermissions: readonly string[] = []): Promise<string> {
   if (invocation.context.name !== "windline-agent") {
     throw new CliOperationError("The Agent CLI must run as the windline-agent plugin.");
   }
   const signed = invocation.context.tokens.signDelegation({
     token: invocation.token,
     plugin: invocation.context.name,
-    permissions: [...permissionScope],
+    permissions: [...permissionScope, ...extraPermissions],
   });
   if (signed.userId !== invocation.userId) {
     throw new CliOperationError("Core supplied a token for a different CLI user.");
@@ -280,13 +282,21 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
       }
       const [projectId, plugin, input] = parsed.positional;
       if (!await call<Project | null>("getProject", projectId, auth)) throw new CliOperationError("Project not found.");
-      let patch;
+      let patch: ConfigPatch | undefined;
       if (input !== undefined) {
         try { patch = JSON.parse(input); } catch { throw new UsageError("Expected a JSON object patch."); }
         if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new UsageError("Expected a JSON object patch.");
       }
-      const overrides = await projectConfig(invocation, projectId, plugin, patch);
-      io.out(JSON.stringify(overrides, null, jsonMode(parsed) ? undefined : 2));
+      const configDelegation = await createDelegation(invocation, [
+        configPermissions.read(plugin),
+        ...(patch === undefined ? [] : [configPermissions.override(plugin)]),
+      ]);
+      const configAuth = { delegation: configDelegation };
+      const current = await call<ProjectConfigResult>("getProjectConfig", projectId, plugin, configAuth);
+      const result = patch === undefined
+        ? current
+        : await call<ProjectConfigResult>("patchProjectConfig", projectId, plugin, current.revision, patch, configAuth);
+      io.out(JSON.stringify(result.overrides, null, jsonMode(parsed) ? undefined : 2));
       return 0;
     }
 

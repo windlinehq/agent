@@ -6,6 +6,8 @@ import type {
   AgentScopeProvider,
   CallInfo,
   ConfigRecord,
+  ConfigContext,
+  ConfigContextOptions,
   ConfigDescription,
   ContextScopeProvider,
   EmitOptions,
@@ -48,6 +50,7 @@ interface FixtureOptions {
     & Partial<Pick<ContextScopeProvider, "computeBudget" | "getCompactionPrompt">>;
   beforeEvent?: (envelope: EventEnvelope, options?: EmitOptions) => boolean | void | Promise<boolean | void>;
   afterEvent?: (end: EventEnd) => void;
+  validateProjectConfigPatch?: (plugin: string, patch: ConfigRecord) => void | Promise<void>;
 }
 
 const configUpdaters = new WeakMap<PluginContext, (next: ConfigRecord) => Promise<void>>();
@@ -62,7 +65,10 @@ const defaultPrincipalGrants = {
 function context(
   dataDir: string,
   providers: Readonly<Record<string, InferenceScopeProvider>>,
-  { log, tools = {}, config = {}, userGrants = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent }: FixtureOptions,
+  {
+    log, tools = {}, config = {}, userGrants = {}, principalGrants = {}, contextProvider, beforeEvent, afterEvent,
+    validateProjectConfigPatch,
+  }: FixtureOptions,
 ): PluginContext {
   const proofs = new Map([[ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
   const check = ({ permission, delegation, userId, principal, caller }: PermissionCheckInput) => {
@@ -136,12 +142,59 @@ function context(
   };
 
   let currentConfig = structuredClone(config);
+  const persistentContexts = new Map<string, { revision: number; overrides: Record<string, ConfigRecord> }>();
+  const openConfigContext = (options: ConfigContextOptions, persisted: boolean): ConfigContext => {
+    const stored = persisted
+      ? persistentContexts.get(options.id) ?? { revision: 0, overrides: Object.create(null) as Record<string, ConfigRecord> }
+      : { revision: 0, overrides: Object.create(null) as Record<string, ConfigRecord> };
+    if (persisted) persistentContexts.set(options.id, stored);
+    let revision = stored.revision;
+    let overrides = structuredClone(stored.overrides);
+    return {
+      owner: pluginName,
+      id: options.id,
+      title: options.title ?? options.id,
+      persistent: persisted,
+      get revision() { return revision; },
+      get overrides() { return structuredClone(overrides); },
+      async patch(name, patch, expected = revision) {
+        if (expected !== revision || (persisted && stored.revision !== revision)) {
+          throw new Error("Config context revision is stale. Reopen it and retry.");
+        }
+        await validateProjectConfigPatch?.(name, structuredClone(patch));
+        if (expected !== revision || (persisted && stored.revision !== revision)) {
+          throw new Error("Config context revision is stale. Reopen it and retry.");
+        }
+        const next = Object.assign(Object.create(null), stored.overrides[name] ?? {});
+        for (const [key, value] of Object.entries(patch)) {
+          if (value === null) delete next[key];
+          else Object.defineProperty(next, key, { value: structuredClone(value), enumerable: true, configurable: true, writable: true });
+        }
+        const updated = Object.assign(Object.create(null), stored.overrides) as Record<string, ConfigRecord>;
+        if (Object.keys(next).length) updated[name] = next;
+        else delete updated[name];
+        stored.revision++;
+        stored.overrides = updated;
+        revision = stored.revision;
+        overrides = structuredClone(updated);
+      },
+      async delete() {
+        if (persisted && stored.revision !== revision) throw new Error("Config context revision is stale. Reopen it and retry.");
+        if (persisted) persistentContexts.delete(options.id);
+      },
+    };
+  };
   const configChangeListeners = new Set<Parameters<PluginContext["config"]["onChange"]>[0]>();
   const configInvalidateListeners = new Set<Parameters<PluginContext["config"]["onInvalidate"]>[0]>();
   const configHandle: PluginContext["config"] = {
-    createContext: unexpected,
-    getContext: async () => undefined,
-    listContexts: async () => [],
+    async createContext(options) { return openConfigContext(options, options.persistent ?? false); },
+    async getContext(id) {
+      const stored = persistentContexts.get(id);
+      return stored ? openConfigContext({ id, title: id, persistent: true }, true) : undefined;
+    },
+    async listContexts() {
+      return [...persistentContexts.keys()].map((id) => openConfigContext({ id, title: id, persistent: true }, true));
+    },
     capture: () => operation => operation(),
     run: unexpected,
     explain: unexpected,

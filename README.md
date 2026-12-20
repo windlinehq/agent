@@ -226,12 +226,18 @@ The interaction timeout defaults to five minutes. The compaction threshold is Ag
 
 ## Project config contexts
 
-With SDK 0.3.2, Agent opens a persistent config context for each project that
-has overrides. It applies that layer after the caller's layers when a queued
+SDK 0.3.3 adds optional `agent@1` methods to read and patch one plugin's
+project overrides. Agent stores them in a persistent config context for each
+project and applies that layer after the caller's layers when a queued
 turn or direct tool run starts, and for manual compaction. Explicit session
 and project model selections still take precedence over `defaultModel`.
 Changing a layer affects future executions. A queued request retains its
 caller's execution even when another request started the worker.
+
+The result includes the project-wide context revision, only that plugin's
+overrides, and whether the delegated caller can edit them. A `null` revision
+means no project layer has been saved. Pass the revision to a patch; stale
+revisions fail, including concurrent first edits.
 
 Read, set or remove an override using the project ID and full plugin name.
 
