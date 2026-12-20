@@ -81,9 +81,23 @@ const { runId } = await context.scope("agent@1").call("sendInterruption", {
 });
 ```
 
-Both strings must contain text. Supply a delegation with session write access or a provisioned `triggerContext`. Agent applies the same authorization as `sendMessage`, marks the input internal and untrusted, and passes the title and body to inference as one text part. The result and optional streaming callback match `sendMessage`.
+Both strings must contain text. Supply a delegation with session write access or a provisioned `backgroundContext`. Agent applies the same authorization as `sendMessage`, marks the input internal and untrusted, and passes the title and body to inference as one text part. The result and optional streaming callback match `sendMessage`.
 
 In `getSessionMessages`, display `message.interruption.title` as the collapsed label and `message.interruption.content` as the expanded plain text. Skip rendering the model-facing `parts` for that message. Registered jobs and subagents also provide a level and source IDs. Ordinary user messages with `delivery: "interrupt"` remain user prompts.
+
+## Background callers in SDK 0.4.0
+
+An authorized plugin can supply a `backgroundContext` with a job ID (`backgroundId`),
+`grantId`, `backgroundOwnerUserId`, `allowedPermissions` and optional `deniedPermissions`.
+The caller needs `agent.background.execute`. Agent checks the job and session owners
+for session write access and intersects their permissions with the job limits.
+Only grant this permission to plugins you trust to authenticate job owners and
+maintain their own grants. Jobs can queue or interrupt an active session. The
+creating plugin can read and cancel its own background runs by ID.
+
+Agent marks tool requests with `ownerInitiated: true` for trusted input from
+the session owner. A tool should also check that Core stamped the Agent provider
+as its caller before relying on this marker.
 
 ## Background tool completion
 
@@ -93,15 +107,15 @@ For shell jobs, the same provider emits `tools@1:ToolJobFinished` with `{jobId, 
 
 For a child session, the spawning provider returns the child's run ID as `backgroundJobId` for each prompt or follow-up. Agent checks the provider, parent session and sending parent run, then delivers the child's final text or failure details directly to the parent. Cancelled runs clear the registration silently. User messages sent directly in the child session stay separate.
 
-The spawning provider can also call `listSubagents`, `readSubagent` and `stopSubagent` on `agent@1` with the current `parentSessionId` and `parentRunId`. These Windline Agent extensions require `agent.subagents.spawn` and an active parent run. They expose only the provider's direct children with the same owner and project. Trigger grants must permit reading the child for inspection and writing it for cancellation. Transcript pages use the configured context transforms and exclude reverted messages, reasoning and image bytes.
+The spawning provider can also call `listSubagents`, `readSubagent` and `stopSubagent` on `agent@1` with the current `parentSessionId` and `parentRunId`. These Windline Agent extensions require `agent.subagents.spawn` and an active parent run. They expose only the provider's direct children with the same owner and project. Background grants must permit reading the child for inspection and writing it for cancellation. Transcript pages use the configured context transforms and exclude reverted messages, reasoning and image bytes.
 
-`stopSubagent` takes the child's `sessionId` alongside the parent IDs. It interrupts active work, clears the queue and detaches pending background notifications. Cancellation cascades to running or queued subagents within the same provider, owner, project and trigger permissions. The child session remains available for inspection and follow-ups. The result includes the session ID and the cancellation details from `interruptSession`.
+`stopSubagent` takes the child's `sessionId` alongside the parent IDs. It interrupts active work, clears the queue and detaches pending background notifications. Cancellation cascades to running or queued subagents within the same provider, owner, project and background permissions. The child session remains available for inspection and follow-ups. The result includes the session ID and the cancellation details from `interruptSession`.
 
 If a tool explicitly stops a job, the provider can return `stoppedBackgroundJobId` in the successful tool result and skip the completion event. Agent clears the matching registration for that provider and session without interrupting the turn.
 
 Agent consumes the registration once and sends an internal completion message to the original session with interrupt delivery. An idle session starts a turn. A busy one stops its current turn first. Agent ignores unmatched jobs and results that were reverted, archived or deleted.
 
-The completion message stays untrusted and retains any trigger restrictions. If a job interrupts the owner's active Bypass turn, its replacement run keeps Bypass. This also covers other jobs from the same turn that finish while a replacement is queued or running. A job that wakes an idle session, arrives after a restart or interrupts an unrelated turn uses Manual unless the session is Restricted.
+The completion message stays untrusted and retains any background restrictions. If a job interrupts the owner's active Bypass turn, its replacement run keeps Bypass. This also covers other jobs from the same turn that finish while a replacement is queued or running. A job that wakes an idle session, arrives after a restart or interrupts an unrelated turn uses Manual unless the session is Restricted.
 
 ## Tool approvals
 
@@ -122,7 +136,7 @@ Choose a mode in the composer, pass `--approval-mode` to `session create`, or su
 | `bypass` | Accept every permitted tool request, including requests for more sandbox permissions. Use only for trusted work. |
 | `restricted` | Deny every approval request without prompting. |
 
-Agent applies these decisions to exposed `tools@1` calls, including `runToolInSession`, and approval requests sent by inference harnesses. Questions still need a human answer. Auto and Bypass apply only to trusted runs initiated by the session owner. Other writers, triggers, untrusted inputs and undelegated child runs use Manual unless the session is Restricted. Agent checks required permissions before approval and again before dispatch. A `PreAgentInteraction` hook can veto an automatic approval.
+Agent applies these decisions to exposed `tools@1` calls, including `runToolInSession`, and approval requests sent by inference harnesses. Questions still need a human answer. Auto and Bypass apply only to trusted runs initiated by the session owner. Other writers, background jobs, untrusted inputs and undelegated child runs use Manual unless the session is Restricted. Agent checks required permissions before approval and again before dispatch. A `PreAgentInteraction` hook can veto an automatic approval.
 
 **A harness can perform some native actions without asking.** Restricted cannot block those actions. Bypass can approve a command that writes files even when the initial sandbox is read-only. To exclude supported built-ins, use each harness's `disabledTools`. Use Agent's `exposedTools` to select Windline tools.
 

@@ -753,7 +753,7 @@ export class AgentStore {
     untrusted?: boolean;
     caller: string;
     ownerUserId: string;
-    triggerOwnerUserId?: string;
+    backgroundOwnerUserId?: string;
     runId?: string;
     parts: MessagePart[];
     ftsContent?: string;
@@ -786,7 +786,7 @@ export class AgentStore {
         input.untrusted ? 1 : 0,
         input.caller,
         input.ownerUserId,
-        input.triggerOwnerUserId ?? null,
+        input.backgroundOwnerUserId ?? null,
         input.runId ?? null,
         JSON.stringify(input.parts),
         encodeJson(input.interruption),
@@ -804,7 +804,7 @@ export class AgentStore {
         ...(input.untrusted ? { untrusted: true } : {}),
         caller: input.caller,
         ownerUserId: input.ownerUserId,
-        ...(input.triggerOwnerUserId ? { triggerOwnerUserId: input.triggerOwnerUserId } : {}),
+        ...(input.backgroundOwnerUserId ? { backgroundOwnerUserId: input.backgroundOwnerUserId } : {}),
         ...(input.runId ? { runId: input.runId } : {}),
         parts: normalizeMessageParts(input.parts),
         ...(input.interruption ? { interruption: input.interruption } : {}),
@@ -989,7 +989,7 @@ export class AgentStore {
       ...(row.untrusted ? { untrusted: true } : {}),
       caller: row.caller,
       ownerUserId: row.owner_user_id,
-      ...(row.trigger_owner_user_id === null ? {} : { triggerOwnerUserId: row.trigger_owner_user_id }),
+      ...(row.trigger_owner_user_id === null ? {} : { backgroundOwnerUserId: row.trigger_owner_user_id }),
       ...(row.run_id === null ? {} : { runId: row.run_id }),
       parts,
       ...(row.interruption_json && { interruption: JSON.parse(row.interruption_json) }),
@@ -1009,8 +1009,8 @@ export function decodeRunRow(row: RunRow, options?: { includeToolResult?: boolea
     status: row.status,
     ...(row.outcome === null ? {} : { outcome: row.outcome }),
     ownerUserId: row.owner_user_id,
-    ...(row.trigger_owner_user_id === null ? {} : { triggerOwnerUserId: row.trigger_owner_user_id }),
-    ...(row.trigger_id === null ? {} : { triggerId: row.trigger_id }),
+    ...(row.trigger_owner_user_id === null ? {} : { backgroundOwnerUserId: row.trigger_owner_user_id }),
+    ...(row.trigger_id === null ? {} : { backgroundId: row.trigger_id }),
     ...(row.grant_id === null ? {} : { grantId: row.grant_id }),
     caller: row.caller,
     ...(row.untrusted ? { untrusted: true } : {}),

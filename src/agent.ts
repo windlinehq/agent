@@ -82,7 +82,7 @@ import type {
   ToolErrorCode,
   ToolInvocationRequest,
   ToolResult,
-  TriggerExecutionContext,
+  BackgroundExecutionContext,
   ToolSpec,
   TurnDeltaMeta,
   TurnStreamDelta,
@@ -111,27 +111,29 @@ type QueueRow = {
 };
 
 type TurnPayload = {
+  ownerInitiated?: boolean;
   approvalMode?: ApprovalMode;
   inputId: string;
   outputSchema?: JsonSchema;
-  triggerContext?: TriggerExecutionContext;
+  backgroundContext?: BackgroundExecutionContext;
   effectiveUserId?: string;
 };
 type ToolPayload = {
+  ownerInitiated?: boolean;
   approvalMode?: ApprovalMode;
   callId: string;
   toolName: string;
   input: Record<string, unknown>;
   timeoutMs?: number;
   untrusted?: boolean;
-  triggerContext?: TriggerExecutionContext;
+  backgroundContext?: BackgroundExecutionContext;
   effectiveUserId?: string;
 };
 type ToolAccess = {
   session: Session;
   caller: string;
   effectiveUserId: string;
-  triggerContext?: TriggerExecutionContext;
+  backgroundContext?: BackgroundExecutionContext;
 };
 type SubagentQuery = { parentSessionId: string; parentRunId: string; limit?: number };
 class ToolResolutionError extends Error {}
@@ -178,12 +180,13 @@ async function loadRE2(): Promise<typeof import("re2-wasm").RE2> {
   return re2Ctor;
 }
 type ActiveRun = {
+  ownerInitiated?: boolean;
   approvalMode: ApprovalMode;
   runId: string;
   controller: AbortController;
   runtimeConfig: AgentConfigValues;
   provider?: string;
-  triggerContext?: TriggerExecutionContext;
+  backgroundContext?: BackgroundExecutionContext;
   effectiveUserId?: string;
   providerError?: ToolErrorCode;
   lifecycleError?: { code: string; message: string };
@@ -497,7 +500,7 @@ export class WindlineAgent {
         return Promise.resolve(session);
       },
       getSessionOwner: (call, sessionId) => {
-        this.requirePrincipalPermission(call, "agent.triggers.execute");
+        this.requirePrincipalPermission(call, "agent.background.execute");
         return this.getSessionOwner(sessionId);
       },
       updateSession: (call, sessionId, patch, opts) => {
@@ -674,59 +677,62 @@ export class WindlineAgent {
     return pattern.endsWith(".*") && permission.startsWith(pattern.slice(0, -1));
   }
 
-  private authorizeTrigger(
+  private authorizeBackground(
     call: CallInfo,
     session: Session,
-    triggerContext: TriggerExecutionContext,
+    backgroundContext: BackgroundExecutionContext,
   ): string {
-    if (!triggerContext || typeof triggerContext !== "object") throw new PermissionDeniedError("Trigger context is required.");
-    validateString(triggerContext.triggerId, "Trigger id");
-    validateString(triggerContext.grantId, "Trigger grant id");
-    validateString(triggerContext.triggerOwnerUserId, "Trigger owner user id");
-    if (!Array.isArray(triggerContext.allowedPermissions) ||
-        triggerContext.allowedPermissions.some((item) => typeof item !== "string" || item.length === 0) ||
-        (triggerContext.deniedPermissions !== undefined &&
-          (!Array.isArray(triggerContext.deniedPermissions) || triggerContext.deniedPermissions.some((item) => typeof item !== "string" || item.length === 0)))) {
-      throw new PermissionDeniedError("Trigger permission limits are invalid.");
+    if (!backgroundContext || typeof backgroundContext !== "object") throw new PermissionDeniedError("Background context is required.");
+    validateString(backgroundContext.backgroundId, "Background job id");
+    validateString(backgroundContext.grantId, "Background grant id");
+    validateString(backgroundContext.backgroundOwnerUserId, "Background owner user id");
+    if (!Array.isArray(backgroundContext.allowedPermissions) ||
+        backgroundContext.allowedPermissions.some((item) => typeof item !== "string" || item.length === 0) ||
+        (backgroundContext.deniedPermissions !== undefined &&
+          (!Array.isArray(backgroundContext.deniedPermissions) || backgroundContext.deniedPermissions.some((item) => typeof item !== "string" || item.length === 0)))) {
+      throw new PermissionDeniedError("Background permission limits are invalid.");
     }
     try {
-      this.requirePrincipalPermission(call, "agent.triggers.execute");
+      this.requirePrincipalPermission(call, "agent.background.execute");
     } catch (error) {
-      throw new PermissionDeniedError(error instanceof Error ? error.message : "Trigger caller is not authorized.");
+      throw new PermissionDeniedError(error instanceof Error ? error.message : "Background caller is not authorized.");
     }
+    if (session.status !== "active") throw new PermissionDeniedError("Background runs require an active session.");
     const sessionWrite = `agent.sessions.${session.id}.write`;
     const result = this.context.permissions.checkBoth({
       permissions: [sessionWrite],
-      first: { userId: triggerContext.triggerOwnerUserId, caller: call.caller },
+      first: { userId: backgroundContext.backgroundOwnerUserId, caller: call.caller },
       second: { userId: session.ownerUserId, caller: call.caller },
     });
-    if (!result.allowed) throw new PermissionDeniedError(result.reason ?? "Both trigger and session owners must have session write access.");
-    return triggerContext.triggerOwnerUserId;
+    if (!result.allowed) throw new PermissionDeniedError(result.reason ?? "Both background job and session owners must have session write access.");
+    return backgroundContext.backgroundOwnerUserId;
   }
 
   private requireEffectivePermission(
     session: Session,
     effectiveUserId: string,
     caller: string,
-    triggerContext: TriggerExecutionContext | undefined,
+    backgroundContext: BackgroundExecutionContext | undefined,
     permission: string,
   ): void {
-    if (triggerContext) {
-      const allowed = triggerContext.allowedPermissions.some((pattern) => this.permissionPatternMatches(pattern, permission));
-      const denied = triggerContext.deniedPermissions?.some((pattern) => this.permissionPatternMatches(pattern, permission)) ?? false;
-      if (!allowed || denied) throw new PermissionDeniedError(`Trigger grant does not allow ${JSON.stringify(permission)}.`);
+    if (backgroundContext) {
+      if (!this.context.permissions.check({ principal: caller, permission: "agent.background.execute" }).allowed)
+        throw new PermissionDeniedError("Background caller is no longer authorized.");
+      const allowed = backgroundContext.allowedPermissions.some((pattern) => this.permissionPatternMatches(pattern, permission));
+      const denied = backgroundContext.deniedPermissions?.some((pattern) => this.permissionPatternMatches(pattern, permission)) ?? false;
+      if (!allowed || denied) throw new PermissionDeniedError(`Background grant does not allow ${JSON.stringify(permission)}.`);
     }
-    if (triggerContext && triggerContext.triggerOwnerUserId !== session.ownerUserId) {
+    if (backgroundContext && backgroundContext.backgroundOwnerUserId !== session.ownerUserId) {
       const result = this.context.permissions.checkBoth({
         permissions: [`agent.sessions.${session.id}.write`, permission],
-        first: { userId: triggerContext.triggerOwnerUserId, caller },
+        first: { userId: backgroundContext.backgroundOwnerUserId, caller },
         second: { userId: session.ownerUserId, caller },
       });
       if (!result.allowed) throw new PermissionDeniedError(result.reason ?? `Permission ${JSON.stringify(permission)} is required for both users.`);
       return;
     }
-    const userId = triggerContext?.triggerOwnerUserId ?? effectiveUserId;
-    if (triggerContext) {
+    const userId = backgroundContext?.backgroundOwnerUserId ?? effectiveUserId;
+    if (backgroundContext) {
       const write = this.context.permissions.check({
         permission: `agent.sessions.${session.id}.write`, userId, caller,
       });
@@ -1206,7 +1212,7 @@ export class WindlineAgent {
               ...(message.untrusted ? { untrusted: true } : {}),
               caller: message.caller,
               ownerUserId: message.owner_user_id,
-              ...(message.trigger_owner_user_id ? { triggerOwnerUserId: message.trigger_owner_user_id } : {}),
+              ...(message.trigger_owner_user_id ? { backgroundOwnerUserId: message.trigger_owner_user_id } : {}),
               ...(message.run_id ? { runId: message.run_id } : {}),
               parts,
               ...(ftsContent === undefined ? {} : { ftsContent }),
@@ -1380,9 +1386,9 @@ export class WindlineAgent {
       throw new RangeError("Limit must be between 1 and 100.");
     }
     const checkAccess = (child: Session) => {
-      if (active.triggerContext) {
-        this.requireEffectivePermission(parent, active.triggerContext.triggerOwnerUserId, run.caller,
-          active.triggerContext, `agent.sessions.${child.id}.${mode}`);
+      if (active.backgroundContext) {
+        this.requireEffectivePermission(parent, active.backgroundContext.backgroundOwnerUserId, run.caller,
+          active.backgroundContext, `agent.sessions.${child.id}.${mode}`);
       }
     };
     const getChild = (id: string) => {
@@ -1546,11 +1552,11 @@ export class WindlineAgent {
   }
 
   private async sendInterruption(call: CallInfo, input: SendInterruptionInput, opts?: SendMessageOptions) {
-    const { sessionId, delegation, triggerContext, title, content } = input;
+    const { sessionId, delegation, backgroundContext, title, content } = input;
     validateString(title, "Interruption title");
     validateString(content, "Interruption content");
     return this.sendMessage(call, {
-      sessionId, delegation, triggerContext, delivery: "interrupt", kind: "internal", untrusted: true,
+      sessionId, delegation, backgroundContext, delivery: "interrupt", kind: "internal", untrusted: true,
       parts: [{ type: "text", text: `${title}\n${content}` }],
     }, opts, { title, content });
   }
@@ -1563,10 +1569,10 @@ export class WindlineAgent {
     let effectiveUserId: string;
     let ownerInitiated = false;
     let parentRunId: string | undefined;
-    if (input.triggerContext) {
+    if (input.backgroundContext) {
       session = this.store.getSession(input.sessionId)!;
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
-      effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
+      effectiveUserId = this.authorizeBackground(call, session, input.backgroundContext);
     } else if (input.delegation) {
       const auth = this.requireExistingSession(call, input.sessionId, input.delegation, "write");
       session = auth.session;
@@ -1584,7 +1590,7 @@ export class WindlineAgent {
       parentRunId = parentRun.id;
       effectiveUserId = session.ownerUserId;
     } else {
-      throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
+      throw new PermissionDeniedError("A delegation proof or provisioned background context is required.");
     }
     if (!Array.isArray(input.parts) || input.parts.length === 0) throw new TypeError("Message parts must be a non-empty array.");
     const delivery = input.delivery ?? this.configuredQueueMode();
@@ -1625,7 +1631,7 @@ export class WindlineAgent {
       }
     }
     return this.enqueueTurn(call, session, effectiveUserId, runApprovalMode(session.approvalMode, ownerInitiated),
-      { ...input, parentRunId, delivery, kind }, parts, opts, interruption);
+      { ...input, parentRunId, delivery, kind }, parts, opts, interruption, ownerInitiated);
   }
 
   // A provider can finish only a job returned by its own successful tool call.
@@ -1700,13 +1706,21 @@ export class WindlineAgent {
           interruption = { title: "Subagent completed", content, level: "success", source };
         }
       }
-      const triggerContext = job.trigger_json ? JSON.parse(job.trigger_json) as TriggerExecutionContext : undefined;
+      // Keep the original permission limits on jobs persisted before SDK 0.4.
+      const saved = job.trigger_json ? JSON.parse(job.trigger_json) : undefined;
+      const backgroundContext: BackgroundExecutionContext | undefined = saved && {
+        backgroundId: saved.backgroundId ?? saved.triggerId,
+        grantId: saved.grantId,
+        backgroundOwnerUserId: saved.backgroundOwnerUserId ?? saved.triggerOwnerUserId,
+        allowedPermissions: saved.allowedPermissions,
+        deniedPermissions: saved.deniedPermissions,
+      };
       const parts = [{ type: "text" as const, text }];
-      const chain = !triggerContext && session.approvalMode === "bypass"
+      const chain = !backgroundContext && session.approvalMode === "bypass"
         ? this.liveBypassRuns(session.id, job.run_id) : undefined;
       const mode = chain ? "bypass" : runApprovalMode(session.approvalMode, false);
-      const next = this.enqueueTurn({ caller: job.caller }, session, triggerContext?.triggerOwnerUserId ?? session.ownerUserId, mode,
-        { sessionId: session.id, parts, triggerContext, untrusted: true, delivery: "interrupt", kind: "internal" }, parts, undefined, interruption);
+      const next = this.enqueueTurn({ caller: job.caller }, session, backgroundContext?.backgroundOwnerUserId ?? session.ownerUserId, mode,
+        { sessionId: session.id, parts, backgroundContext, untrusted: true, delivery: "interrupt", kind: "internal" }, parts, undefined, interruption);
       chain?.add(next.runId);
     })();
   }
@@ -1727,19 +1741,20 @@ export class WindlineAgent {
   private enqueueTurn(
     call: CallInfo, session: Session, effectiveUserId: string, approvalMode: ApprovalMode,
     input: SendMessageInput & { delivery: "queue" | "interrupt"; kind: "user" | "internal" },
-    parts: MessagePart[], opts?: SendMessageOptions, interruption?: AgentInterruption,
+    parts: MessagePart[], opts?: SendMessageOptions, interruption?: AgentInterruption, ownerInitiated = false,
   ): SendMessageResult {
     const { delivery, kind } = input;
     const runId = newId();
     const inputId = newId();
     const messageId = newId();
     const runCreatedAt = nowIso();
-    const triggerOwnerUserId = input.triggerContext?.triggerOwnerUserId;
+    const backgroundOwnerUserId = input.backgroundContext?.backgroundOwnerUserId;
     const payloadJson = JSON.stringify({
+      ownerInitiated,
       inputId,
       approvalMode,
       ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
-      ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
+      ...(input.backgroundContext ? { backgroundContext: input.backgroundContext } : {}),
       effectiveUserId,
     } satisfies TurnPayload);
     const { inputMessage, queued } = this.store.db.transaction(() => {
@@ -1753,7 +1768,7 @@ export class WindlineAgent {
         ...(input.untrusted ? { untrusted: true } : {}),
         caller: call.caller,
         ownerUserId: session.ownerUserId,
-        ...(triggerOwnerUserId ? { triggerOwnerUserId } : {}),
+        ...(backgroundOwnerUserId ? { backgroundOwnerUserId } : {}),
         runId,
         parts,
       });
@@ -1769,9 +1784,9 @@ export class WindlineAgent {
         input.sessionId,
         input.parentRunId ?? null,
         session.ownerUserId,
-        triggerOwnerUserId ?? null,
-        input.triggerContext?.triggerId ?? null,
-        input.triggerContext?.grantId ?? null,
+        backgroundOwnerUserId ?? null,
+        input.backgroundContext?.backgroundId ?? null,
+        input.backgroundContext?.grantId ?? null,
         call.caller,
         input.untrusted ? 1 : 0,
         messageId,
@@ -1814,17 +1829,17 @@ export class WindlineAgent {
     let session: Session;
     let effectiveUserId: string;
     let ownerInitiated = false;
-    if (input.triggerContext) {
+    if (input.backgroundContext) {
       session = this.store.getSession(input.sessionId)!;
       if (!session) throw new Error(`Session ${JSON.stringify(input.sessionId)} was not found.`);
-      effectiveUserId = this.authorizeTrigger(call, session, input.triggerContext);
+      effectiveUserId = this.authorizeBackground(call, session, input.backgroundContext);
     } else if (input.delegation) {
       const auth = this.requireExistingSession(call, input.sessionId, input.delegation, "write");
       session = auth.session;
       ownerInitiated = auth.userId === session.ownerUserId && !input.untrusted;
       effectiveUserId = session.ownerUserId;
     } else {
-      throw new PermissionDeniedError("A delegation proof or provisioned trigger context is required.");
+      throw new PermissionDeniedError("A delegation proof or provisioned background context is required.");
     }
     validateString(input.toolName, "Tool name");
     if (!isRecord(input.input)) throw new TypeError("Tool input must be an object.");
@@ -1836,13 +1851,14 @@ export class WindlineAgent {
     const callId = newId();
     const createdAt = nowIso();
     const payload: ToolPayload = {
+      ownerInitiated,
       approvalMode: runApprovalMode(session.approvalMode, ownerInitiated),
       callId,
       toolName: input.toolName.trim(),
       input: input.input,
       ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       ...(input.untrusted ? { untrusted: true } : {}),
-      ...(input.triggerContext ? { triggerContext: input.triggerContext } : {}),
+      ...(input.backgroundContext ? { backgroundContext: input.backgroundContext } : {}),
       effectiveUserId,
     };
     let payloadJson: string;
@@ -1863,9 +1879,9 @@ export class WindlineAgent {
         runId,
         input.sessionId,
         session.ownerUserId,
-        input.triggerContext?.triggerOwnerUserId ?? null,
-        input.triggerContext?.triggerId ?? null,
-        input.triggerContext?.grantId ?? null,
+        input.backgroundContext?.backgroundOwnerUserId ?? null,
+        input.backgroundContext?.backgroundId ?? null,
+        input.backgroundContext?.grantId ?? null,
         call.caller,
         input.untrusted ? 1 : 0,
         callId,
@@ -2198,7 +2214,7 @@ export class WindlineAgent {
   private getRunForCaller(call: CallInfo, runId: string, opts?: GetRunOptions): Promise<RunRecord | null> {
     let userId: string | undefined;
     if (opts?.delegation) userId = this.verify(opts.delegation);
-    else this.requirePrincipalPermission(call, "agent.triggers.execute");
+    else this.requirePrincipalPermission(call, "agent.background.execute");
     const row = getRunRow(this.store.db, runId);
     if (!row) return Promise.resolve(null);
     if (opts?.delegation) {
@@ -2258,7 +2274,7 @@ export class WindlineAgent {
     const row = getRunRow(this.store.db, runId);
     if (opts?.delegation) this.requireExistingSession(call, sessionId, opts.delegation, "write");
     else if (row && row.session_id === sessionId && row.caller === call.caller && row.trigger_id) {
-      this.requirePrincipalPermission(call, "agent.triggers.execute");
+      this.requirePrincipalPermission(call, "agent.background.execute");
     } else {
       throw new PermissionDeniedError("A delegation proof is required to cancel this run.");
     }
@@ -2602,7 +2618,7 @@ export class WindlineAgent {
           caller,
           runId: queue.run_id,
           effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
-          ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
+          ...(payload.backgroundContext ? { backgroundContext: payload.backgroundContext } : {}),
           triggerMessageId: queue.message_id ?? undefined,
           capabilities,
           capabilitiesProvider: model.provider,
@@ -2626,7 +2642,7 @@ export class WindlineAgent {
     trigger: "auto" | "overflow" | "manual";
     caller: string;
     effectiveUserId: string;
-    triggerContext?: TriggerExecutionContext;
+    backgroundContext?: BackgroundExecutionContext;
     runId?: string;
     instructions?: string;
     triggerMessageId?: string;
@@ -2641,7 +2657,7 @@ export class WindlineAgent {
       input.session,
       input.effectiveUserId,
       input.caller,
-      input.triggerContext,
+      input.backgroundContext,
       "inference.run",
     );
     const history = this.readCompactionHistory(input.session.id, "", input.triggerMessageId);
@@ -2785,7 +2801,7 @@ export class WindlineAgent {
         input.session,
         input.effectiveUserId,
         input.caller,
-        input.triggerContext,
+        input.backgroundContext,
         "inference.run",
       );
       const selectedModel = envelope.data.model ?? input.model;
@@ -3605,7 +3621,7 @@ export class WindlineAgent {
     snippet: string;
   }>> {
     let userId: string | undefined;
-    let triggerContext: TriggerExecutionContext | undefined;
+    let backgroundContext: BackgroundExecutionContext | undefined;
     let callerSession: Session | null = null;
     if (query.delegation) {
       userId = this.verify(query.delegation);
@@ -3617,7 +3633,7 @@ export class WindlineAgent {
       }
       callerSession = this.store.getSession(query.callerSessionId);
       if (!callerSession) throw new Error("The caller session no longer exists.");
-      triggerContext = this.activeRuns.get(query.callerSessionId)?.triggerContext;
+      backgroundContext = this.activeRuns.get(query.callerSessionId)?.backgroundContext;
     } else {
       throw new TypeError("A delegation proof or active parent run is required.");
     }
@@ -3634,23 +3650,23 @@ export class WindlineAgent {
       }
       if (!callerSession) return false;
       const permission = `agent.sessions.${sessionId}.read`;
-      const triggerOwner = triggerContext?.triggerOwnerUserId ?? callerSession.ownerUserId;
-      if (!triggerContext || triggerOwner === callerSession.ownerUserId) {
-        return ownerUserId === triggerOwner ||
-          this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller }).allowed;
+      const backgroundOwner = backgroundContext?.backgroundOwnerUserId ?? callerSession.ownerUserId;
+      if (!backgroundContext || backgroundOwner === callerSession.ownerUserId) {
+        return ownerUserId === backgroundOwner ||
+          this.context.permissions.check({ permission, userId: backgroundOwner, caller: call.caller }).allowed;
       }
-      const firstOwns = ownerUserId === triggerOwner;
+      const firstOwns = ownerUserId === backgroundOwner;
       const secondOwns = ownerUserId === callerSession.ownerUserId;
       if (firstOwns && secondOwns) return true;
       if (firstOwns) {
         return this.context.permissions.check({ permission, userId: callerSession.ownerUserId, caller: call.caller }).allowed;
       }
       if (secondOwns) {
-        return this.context.permissions.check({ permission, userId: triggerOwner, caller: call.caller }).allowed;
+        return this.context.permissions.check({ permission, userId: backgroundOwner, caller: call.caller }).allowed;
       }
       return this.context.permissions.checkBoth({
         permissions: [permission],
-        first: { userId: triggerOwner, caller: call.caller },
+        first: { userId: backgroundOwner, caller: call.caller },
         second: { userId: callerSession.ownerUserId, caller: call.caller },
       }).allowed;
     };
@@ -3786,10 +3802,11 @@ export class WindlineAgent {
 
     const controller = new AbortController();
     const active: ActiveRun = {
+      ownerInitiated: payload.ownerInitiated,
       runId: queue.run_id,
       controller,
       runtimeConfig: this.runtimeConfig.current(),
-      ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
+      ...(payload.backgroundContext ? { backgroundContext: payload.backgroundContext } : {}),
       ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
       approvalMode: queuedApprovalMode(session.approvalMode, payload.approvalMode),
     };
@@ -3908,7 +3925,7 @@ export class WindlineAgent {
       ...(payload.untrusted ? { untrusted: true } : {}),
       ...(defaultTimeout === undefined ? {} : { timeoutMs: defaultTimeout }),
       ownerUserId: session.ownerUserId,
-      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+      ...(runRow.trigger_owner_user_id ? { backgroundOwnerUserId: runRow.trigger_owner_user_id } : {}),
       caller: runRow.caller,
     };
     const checkPermission = () => {
@@ -3919,7 +3936,7 @@ export class WindlineAgent {
       const parent = this.activeRuns.get(session.id);
       this.requireEffectivePermission(
         session, parent?.effectiveUserId ?? session.ownerUserId, runRow.caller,
-        parent?.triggerContext, resolved.spec.permission,
+        parent?.backgroundContext, resolved.spec.permission,
       );
     };
     try {
@@ -4011,11 +4028,11 @@ export class WindlineAgent {
             `).run(`plugin:${resolved.provider}`, stoppedBackgroundJobId, session.id);
           }
           if (!abandoned && intentId && !toolResult.isError && typeof jobId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
-            const trigger = this.activeRuns.get(session.id)?.triggerContext;
+            const background = this.activeRuns.get(session.id)?.backgroundContext;
             this.store.db.query(`
               INSERT OR IGNORE INTO background_tools(intent_id, provider, job_id, tool_name, trigger_json)
               VALUES (?, ?, ?, ?, ?)
-            `).run(intentId, `plugin:${resolved.provider}`, jobId, resolved.spec.name, trigger ? JSON.stringify(trigger) : null);
+            `).run(intentId, `plugin:${resolved.provider}`, jobId, resolved.spec.name, background ? JSON.stringify(background) : null);
             // A child can fail or finish before the spawn tool returns its run ID.
             const run = getRunRow(this.store.db, jobId);
             if (run?.outcome && run.caller === `plugin:${resolved.provider}`) {
@@ -4079,6 +4096,7 @@ export class WindlineAgent {
     active: ActiveRun,
   ): Promise<ToolResult> {
     const request: ToolInvocationRequest = {
+      ...(active.ownerInitiated ? { ownerInitiated: true } : {}),
       callId: payload.callId,
       name: resolved.spec.name,
       input: payload.input,
@@ -4255,7 +4273,7 @@ export class WindlineAgent {
       ...(errorCode ? { errorCode } : {}),
       endedAt,
       ownerUserId: session.ownerUserId,
-      ...(currentRun.trigger_owner_user_id ? { triggerOwnerUserId: currentRun.trigger_owner_user_id } : {}),
+      ...(currentRun.trigger_owner_user_id ? { backgroundOwnerUserId: currentRun.trigger_owner_user_id } : {}),
       caller: currentRun.caller,
     };
     try {
@@ -4316,7 +4334,7 @@ export class WindlineAgent {
     const eligible = lists.flat().filter(spec => {
       if (!spec.permission) return true;
       try {
-        this.requireEffectivePermission(access.session, access.effectiveUserId, access.caller, access.triggerContext, spec.permission);
+        this.requireEffectivePermission(access.session, access.effectiveUserId, access.caller, access.backgroundContext, spec.permission);
         return true;
       } catch (error) {
         if (error instanceof PermissionDeniedError) return false;
@@ -4377,7 +4395,7 @@ export class WindlineAgent {
     const [toolCatalog, rawSnapshot, models] = await Promise.all([
       this.discoverTurnTools({
         session, caller: runRow.caller, effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
-        triggerContext: payload.triggerContext,
+        backgroundContext: payload.backgroundContext,
       }),
       contextProvider
         ? this.context.scopes.call("context@1", contextProvider, "listTransformRules") as Promise<TransformRulesSnapshot>
@@ -4794,6 +4812,7 @@ export class WindlineAgent {
       return failedToolResult("TOOL_INVALID_INPUT", "Tool input could not be copied for approval.");
     }
     const toolActive: ActiveRun = {
+      ownerInitiated: active.ownerInitiated,
       approvalMode: active.approvalMode,
       runId: queue.run_id,
       controller: new AbortController(),
@@ -4813,7 +4832,7 @@ export class WindlineAgent {
         const args = payload.input;
         const access = {
           session, caller: runRow.caller, effectiveUserId: active.effectiveUserId ?? session.ownerUserId,
-          triggerContext: active.triggerContext,
+          backgroundContext: active.backgroundContext,
         };
         if (search) {
           // Reserve the search's place before catalog refresh can race another call.
@@ -4861,7 +4880,7 @@ export class WindlineAgent {
         }
         if (matched.permission) {
           try {
-            this.requireEffectivePermission(access.session, access.effectiveUserId, access.caller, access.triggerContext, matched.permission);
+            this.requireEffectivePermission(access.session, access.effectiveUserId, access.caller, access.backgroundContext, matched.permission);
           } catch (error) {
             if (error instanceof PermissionDeniedError) {
               catalog.deferred.delete(args.name);
@@ -4922,7 +4941,7 @@ export class WindlineAgent {
         ...(runRow.untrusted ? { untrusted: true } : {}),
         caller: runRow.caller,
         ownerUserId: session.ownerUserId,
-        ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+        ...(runRow.trigger_owner_user_id ? { backgroundOwnerUserId: runRow.trigger_owner_user_id } : {}),
         runId: runRow.id,
         parts: [{
           type: "tool_call",
@@ -4942,7 +4961,7 @@ export class WindlineAgent {
       ...(runRow.untrusted ? { untrusted: true } : {}),
       caller: runRow.caller,
       ownerUserId: session.ownerUserId,
-      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+      ...(runRow.trigger_owner_user_id ? { backgroundOwnerUserId: runRow.trigger_owner_user_id } : {}),
       runId: runRow.id,
       parts: [{
         type: "tool_result",
@@ -5004,7 +5023,7 @@ export class WindlineAgent {
       model,
       ...(runRow.untrusted ? { untrusted: true } : {}),
       ownerUserId: session.ownerUserId,
-      ...(runRow.trigger_owner_user_id ? { triggerOwnerUserId: runRow.trigger_owner_user_id } : {}),
+      ...(runRow.trigger_owner_user_id ? { backgroundOwnerUserId: runRow.trigger_owner_user_id } : {}),
       caller: runRow.caller,
     };
     let admitted = false;
@@ -5064,12 +5083,13 @@ export class WindlineAgent {
     const controller = new AbortController();
     const approvalMode = queuedApprovalMode(session.approvalMode, payload.approvalMode);
     const active: ActiveRun = {
+      ownerInitiated: payload.ownerInitiated,
       runId: queue.run_id,
       controller,
       runtimeConfig,
       provider: model.provider,
       toolCalls: new Map(),
-      ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
+      ...(payload.backgroundContext ? { backgroundContext: payload.backgroundContext } : {}),
       ...(payload.effectiveUserId ? { effectiveUserId: payload.effectiveUserId } : {}),
       approvalMode,
     };
@@ -5118,7 +5138,7 @@ export class WindlineAgent {
         session,
         payload.effectiveUserId ?? session.ownerUserId,
         runRow.caller,
-        payload.triggerContext,
+        payload.backgroundContext,
         "inference.run",
       );
       const capabilities = await this.context.scopes.call(
@@ -5137,7 +5157,7 @@ export class WindlineAgent {
           session,
           payload.effectiveUserId ?? session.ownerUserId,
           runRow.caller,
-          payload.triggerContext,
+          payload.backgroundContext,
           "inference.native_tools.use",
         );
         allowNativeTools = true;
@@ -5154,7 +5174,7 @@ export class WindlineAgent {
           session,
           payload.effectiveUserId ?? session.ownerUserId,
           runRow.caller,
-          payload.triggerContext,
+          payload.backgroundContext,
           "inference.run",
         );
         if (allowNativeTools) {
@@ -5162,7 +5182,7 @@ export class WindlineAgent {
             session,
             payload.effectiveUserId ?? session.ownerUserId,
             runRow.caller,
-            payload.triggerContext,
+            payload.backgroundContext,
             "inference.native_tools.use",
           );
         }
@@ -5281,7 +5301,7 @@ export class WindlineAgent {
             trigger: "overflow",
             caller: runRow.caller,
             effectiveUserId: payload.effectiveUserId ?? session.ownerUserId,
-            ...(payload.triggerContext ? { triggerContext: payload.triggerContext } : {}),
+            ...(payload.backgroundContext ? { backgroundContext: payload.backgroundContext } : {}),
             runId: queue.run_id,
             triggerMessageId: message.id,
             capabilities,
@@ -5383,7 +5403,7 @@ export class WindlineAgent {
       try {
         this.requireEffectivePermission(
           session, active.effectiveUserId ?? session.ownerUserId, caller,
-          active.triggerContext, "inference.native_tools.use",
+          active.backgroundContext, "inference.native_tools.use",
         );
         const response = await this.requestInteraction(`plugin:${active.provider}`, {
           sessionId: session.id,
@@ -5403,7 +5423,7 @@ export class WindlineAgent {
         if (lifetime.aborted || signal?.aborted || response.status !== "responded" || response.approved === false) return;
         this.requireEffectivePermission(
           session, active.effectiveUserId ?? session.ownerUserId, caller,
-          active.triggerContext, "inference.native_tools.use",
+          active.backgroundContext, "inference.native_tools.use",
         );
         return response;
       } catch {

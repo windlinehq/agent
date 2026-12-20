@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as store from "../src/store";
 import { AgentStore } from "../src/store";
-import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, triggers, withAgent } from "./fixture";
+import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, background, withAgent } from "./fixture";
 
 test("migrates legacy compactions to owner/provider metadata and nullable summaries", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "windline-compaction-migration-"));
@@ -109,7 +109,7 @@ test("persists projects, owner-scoped sessions, messages, and content-addressed 
     expect(updatedProject.name).toBe("Renamed project");
     const updatedSession = await scope.updateSession(surface, session.id, { status: "archived" }, ownerProof);
     expect(updatedSession.status).toBe("archived");
-    expect((await scope.getSessionOwner(triggers, session.id)).ownerUserId).toBe("owner-user");
+    expect((await scope.getSessionOwner(background, session.id)).ownerUserId).toBe("owner-user");
   });
 });
 

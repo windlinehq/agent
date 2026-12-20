@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { EventEnd, ToolInvocationRequest, ToolResult } from "@windline/sdk";
-import { controlledInference, createSession, inference, model, ownerProof, send, surface, toolProvider, triggers, withAgent } from "./fixture";
+import { controlledInference, createSession, inference, model, ownerProof, send, surface, toolProvider, background, withAgent } from "./fixture";
 
 test("TurnStart cancellation skips inference and emits a single redacted RunEnded", async () => {
   const controlled = controlledInference();
@@ -86,7 +86,7 @@ test("records unknown outcome after an in-flight tool with default idempotency g
   });
 });
 
-test("ToolRun exposes both trigger and session owners without private tool input", async () => {
+test("ToolRun exposes both background job and session owners without private tool input", async () => {
   const events: EventEnd[] = [];
   const ended = Promise.withResolvers<EventEnd>();
   const ownerGrants = ["agent.projects.write", "agent.sessions.create"];
@@ -96,13 +96,13 @@ test("ToolRun exposes both trigger and session owners without private tool input
     const write = `agent.sessions.${session.id}.write`;
     ownerGrants.push(write);
     otherGrants.push(write);
-    const tool = await scope.runToolInSession(triggers, {
+    const tool = await scope.runToolInSession(background, {
       sessionId: session.id, toolName: "lookup", input: { text: "private tool input" }, untrusted: true,
-      triggerContext: { triggerId: "test-trigger", grantId: "test-grant", triggerOwnerUserId: "other-user", allowedPermissions: [] },
+      backgroundContext: { backgroundId: "test-job", grantId: "test-grant", backgroundOwnerUserId: "other-user", allowedPermissions: [] },
     });
     await ended.promise;
     expect(events.find(({ envelope }) => envelope.event === "ToolRun")?.envelope.data).toMatchObject({
-      runId: tool.runId, ownerUserId: session.ownerUserId, triggerOwnerUserId: "other-user", untrusted: true,
+      runId: tool.runId, ownerUserId: session.ownerUserId, backgroundOwnerUserId: "other-user", untrusted: true,
     });
     expect(JSON.stringify(events.filter(({ envelope }) => !envelope.event.endsWith("AgentInteraction")))).not.toContain("private tool input");
   }, {}, {

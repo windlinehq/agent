@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { AgentInteractionEvent, AgentScopeProvider, ApprovalMode } from "@windline/sdk";
 import { queuedApprovalMode } from "../src/approvals";
-import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, toolProvider, triggers, withAgent } from "./fixture";
+import { controlledInference, createSession, model, otherProof, ownerProof, send, surface, toolProvider, background, withAgent } from "./fixture";
 
 const nativeGrants = ["agent.projects.write", "agent.sessions.create", "inference.run", "inference.native_tools.use"];
 const input = [{ type: "text" as const, text: "try a tool" }];
@@ -177,9 +177,9 @@ test("direct tools only inherit Bypass on trusted owner runs, including when que
         sessionId: session.id, toolName: "lookup", input: { name }, untrusted: name === "untrusted", ...proof,
       });
     }
-    await scope.runToolInSession(triggers, {
-      sessionId: session.id, toolName: "lookup", input: { name: "trigger" },
-      triggerContext: { triggerId: "test-trigger", grantId: "grant", triggerOwnerUserId: session.ownerUserId, allowedPermissions: [] },
+    await scope.runToolInSession(background, {
+      sessionId: session.id, toolName: "lookup", input: { name: "background" },
+      backgroundContext: { backgroundId: "test-job", grantId: "grant", backgroundOwnerUserId: session.ownerUserId, allowedPermissions: [] },
     });
     await finished.promise;
     expect(calls).toEqual(["owner"]);
@@ -199,5 +199,30 @@ test("direct tools only inherit Bypass on trusted owner runs, including when que
         sessionId: event.sessionId, runId: event.runId, operationRef: event.operationRef, approved: false, ...ownerProof,
       });
     },
+  });
+});
+
+test("only trusted session-owner inputs carry the owner marker through tool approval", async () => {
+  const received: Array<boolean | undefined> = [];
+  const done = Promise.withResolvers<void>();
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    for (const options of [ownerProof, otherProof, { ...ownerProof, untrusted: true }, {
+      backgroundContext: { backgroundId: "job", grantId: "grant", backgroundOwnerUserId: session.ownerUserId, allowedPermissions: [] },
+    }]) {
+      await scope.runToolInSession("backgroundContext" in options ? background : surface, {
+        sessionId: session.id, toolName: "lookup", input: { name: "test" }, ...options,
+      });
+    }
+    await done.promise;
+    expect(received).toEqual([true, undefined, undefined, undefined]);
+  }, {}, {
+    approveTools: true,
+    userGrants: { "owner-user": [...nativeGrants, "agent.sessions.*"], "other-user": ["agent.sessions.*"] },
+    tools: { catalog: toolProvider("catalog", async (_call, req) => {
+      received.push(req.ownerInitiated);
+      if (received.length === 4) done.resolve();
+      return { content: [] };
+    }) },
   });
 });

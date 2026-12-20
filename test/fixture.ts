@@ -30,7 +30,7 @@ import { discardTemporaryDirectory } from "./cleanup";
 
 const pluginName = "windline-agent";
 export const surface: CallInfo = { caller: "plugin:test-surface" };
-export const triggers: CallInfo = { caller: "plugin:test-triggers" };
+export const background: CallInfo = { caller: "plugin:test-background" };
 export const ownerProof = { delegation: "owner-proof" };
 export const otherProof = { delegation: "other-proof" };
 export const model: ModelRef = { provider: "test-inference", model: "test-model" };
@@ -59,7 +59,7 @@ const configInvalidators = new WeakMap<PluginContext, (plugin: string) => void>(
 const defaultUserGrants = ["agent.projects.read", "agent.projects.write", "agent.sessions.create", "inference.run"];
 const defaultPrincipalGrants = {
   [surface.caller]: ["agent.sessions.*"],
-  [triggers.caller]: ["agent.triggers.execute"],
+  [background.caller]: ["agent.background.execute"],
 };
 
 function context(
