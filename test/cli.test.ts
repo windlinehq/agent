@@ -3,8 +3,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
-import { startCore } from "../../core/src/index";
-import type { Project, Session } from "@windline/sdk";
+import { createPluginCliHost, startCore } from "../../core/src/index";
+import type { CliPrompts, PluginContext, PluginRunInvocation, Project, Session } from "@windline/sdk";
+import { runAgentCli } from "../src/cli";
 
 const repoRoot = resolve(import.meta.dir, "../..");
 const agentRepo = resolve(repoRoot, "agent");
@@ -442,3 +443,79 @@ test("project config reaches downstream calls across restarts and null restores 
     await env.dispose();
   }
 }, 30_000);
+
+test("interactive menu, per-command help, and partial prompts dispatch the same argv commands", async () => {
+  const projects: Project[] = [{
+    id: "proj_1", name: "Demo", workspaceDir: "/tmp/demo",
+    createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", defaultModel: { provider: "p", model: "m" },
+  }];
+  const sessions: Session[] = [{
+    id: "sess_1", projectId: "proj_1", title: "Planning", ownerUserId: "root",
+    status: "active", approvalMode: "manual", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+  }];
+  const updated: Array<{ id: string; approvalMode: string }> = [];
+  const out: string[] = [];
+  const err: string[] = [];
+  const io = { out: (line: string) => out.push(line), err: (line: string) => err.push(line) };
+  const answers: (string | boolean)[] = [
+    "project", "list",
+    "sess_1", "bypass", false,
+    "sess_1", "auto",
+  ];
+  const prompts: CliPrompts = {
+    async select(_message, options) {
+      const next = String(answers.shift());
+      expect(options.map((o) => String(o.value))).toContain(next);
+      return next as never;
+    },
+    async multiselect() { return []; },
+    async text() { return String(answers.shift()); },
+    async password() { return ""; },
+    async confirm() { return answers.shift() === true; },
+  };
+  const cli = createPluginCliHost({ interactive: true, io, prompts });
+  const invocation: PluginRunInvocation = {
+    args: [],
+    userId: "root",
+    token: "tok",
+    cli,
+    context: {
+      name: "windline-agent",
+      tokens: {
+        signDelegation: () => ({ id: "d1", delegation: "del", userId: "root", plugin: "windline-agent", issuedAt: 1, expiresAt: 2 }),
+      },
+    } as unknown as PluginContext,
+  };
+  const dispatch = async <T>(method: string, ...values: unknown[]): Promise<T> => {
+    if (method === "listProjects") return projects as T;
+    if (method === "listSessions") return { sessions } as T;
+    if (method === "updateSession") {
+      const [id, patch] = values as [string, { approvalMode: string }];
+      updated.push({ id, approvalMode: patch.approvalMode });
+      return { ...sessions[0], approvalMode: patch.approvalMode } as T;
+    }
+    throw new Error(`Unexpected dispatch: ${method}`);
+  };
+
+  expect(await runAgentCli({ ...invocation, args: ["--help"] }, dispatch)).toBe(0);
+  expect(out[0]).toContain("Windline Agent  windline plugin agent <command> [options]");
+  expect(out[0]).toContain("Projects");
+  expect(out[0]).toContain("Sessions");
+
+  expect(await runAgentCli({ ...invocation, args: ["session", "send", "--help"] }, dispatch)).toBe(0);
+  expect(out.at(-1)).toContain("windline plugin agent session  Create, send to or resume sessions");
+  expect(out.at(-1)).toContain("windline plugin agent session send <session-id> <message> [--json]");
+
+  // Bare interactive run selects project -> list
+  expect(await runAgentCli({ ...invocation, args: [] }, dispatch)).toBe(0);
+  expect(out.at(-1)).toContain("proj_1");
+
+  // Partial session approvals with declined bypass confirmation makes no change
+  expect(await runAgentCli({ ...invocation, args: ["session", "approvals"] }, dispatch)).toBe(0);
+  expect(updated).toEqual([]);
+
+  // Partial session approvals with auto applies update
+  expect(await runAgentCli({ ...invocation, args: ["session", "approvals"] }, dispatch)).toBe(0);
+  expect(updated).toEqual([{ id: "sess_1", approvalMode: "auto" }]);
+  expect(answers).toHaveLength(0);
+});
