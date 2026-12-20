@@ -1602,6 +1602,8 @@ export class WindlineAgent {
     } else {
       throw new PermissionDeniedError("A delegation proof or provisioned background context is required.");
     }
+    const { idempotencyKey } = input;
+    if (idempotencyKey !== undefined) validateString(idempotencyKey, "Message idempotency key");
     if (!Array.isArray(input.parts) || input.parts.length === 0) throw new TypeError("Message parts must be a non-empty array.");
     const delivery = input.delivery ?? this.configuredQueueMode();
     if (delivery !== "queue" && delivery !== "interrupt") throw new TypeError("Delivery must be queue or interrupt.");
@@ -1631,6 +1633,11 @@ export class WindlineAgent {
         parts[i] = { type: "text", text: (input.parts[i] as { type: "text"; text: string }).text };
       }
     } else {
+      // Skip file writes for known retries. Enqueue checks again after asynchronous uploads.
+      if (idempotencyKey !== undefined) {
+        const receipt = this.store.getMessageReceipt(session.id, call.caller, idempotencyKey);
+        if (receipt) return { ...receipt, deduplicated: true };
+      }
       const savedFiles = await Promise.all(fileIndices.map((idx) =>
         saveAttachment(this.store.blobsDir, input.parts[idx] as Extract<SendMessageInput["parts"][number], { type: "file" }>)));
       let fileCursor = 0;
@@ -1641,7 +1648,7 @@ export class WindlineAgent {
       }
     }
     return this.enqueueTurn(call, session, effectiveUserId, runApprovalMode(session.approvalMode, ownerInitiated),
-      { ...input, parentRunId, delivery, kind }, parts, opts, interruption, ownerInitiated);
+      { ...input, sessionId: session.id, idempotencyKey, parentRunId, delivery, kind }, parts, opts, interruption, ownerInitiated);
   }
 
   // A provider can finish only a job returned by its own successful tool call.
@@ -1753,7 +1760,7 @@ export class WindlineAgent {
     input: SendMessageInput & { delivery: "queue" | "interrupt"; kind: "user" | "internal" },
     parts: MessagePart[], opts?: SendMessageOptions, interruption?: AgentInterruption, ownerInitiated = false,
   ): SendMessageResult {
-    const { delivery, kind } = input;
+    const { delivery, kind, idempotencyKey } = input;
     const runId = newId();
     const inputId = newId();
     const messageId = newId();
@@ -1767,7 +1774,12 @@ export class WindlineAgent {
       ...(input.backgroundContext ? { backgroundContext: input.backgroundContext } : {}),
       effectiveUserId,
     } satisfies TurnPayload);
-    const { inputMessage, queued } = this.store.db.transaction(() => {
+    // Lock before looking up the key so concurrent submissions cannot both enqueue a turn.
+    const { inputMessage, receipt } = this.store.db.transaction(() => {
+      if (idempotencyKey !== undefined) {
+        const previous = this.store.getMessageReceipt(session.id, call.caller, idempotencyKey);
+        if (previous) return { receipt: previous };
+      }
       const inserted = this.store.insertMessage({
         id: messageId,
         sessionId: input.sessionId,
@@ -1818,8 +1830,13 @@ export class WindlineAgent {
         call.caller,
         runCreatedAt,
       );
-      return { inputMessage: inserted, queued: isQueued };
-    })();
+      const receipt = { messageId, inputId, runId, queued: isQueued };
+      if (idempotencyKey !== undefined) {
+        this.store.insertMessageReceipt(session.id, call.caller, idempotencyKey, receipt);
+      }
+      return { inputMessage: inserted, receipt };
+    }).immediate();
+    if (!inputMessage) return { ...receipt, deduplicated: true };
     this.scheduleMessageReindex(inputMessage);
     if (opts?.onDelta) this.callbacks.set(runId, opts.onDelta);
     if (delivery === "interrupt") {
@@ -1831,7 +1848,7 @@ export class WindlineAgent {
       }
     }
     this.scheduleRun(input.sessionId, runId);
-    return { messageId, inputId, runId, queued };
+    return receipt;
   }
 
   private runToolInSession(call: CallInfo, input: RunToolInSessionInput): Promise<RunToolInSessionResult> {

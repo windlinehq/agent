@@ -68,6 +68,16 @@ Patterns match a bare name, an exact `provider/tool` pair or `provider/*`. `alwa
 
 Search accepts up to 512 characters. Agent estimates the result budget at four UTF-8 bytes per token and skips schemas that would exceed it. A result with `truncated: true` means the count or size limit omitted matches. Narrow the query or raise the budget if needed.
 
+## Forwarding messages from a chat
+
+When a plugin creates a session for a new conversation, pass the requesting user's delegation to `createSession`. That user owns the session. Binding an existing session keeps its owner. Agent checks the sender's write access and uses the session owner's permissions for delegated turns.
+
+Pass the channel name in `sendMessage.headers.channel` to select matching `context@1` decorators. Decorators receive the full headers in `meta`. Headers describe the message and grant no permissions.
+
+To retry delivery, supply the same nonblank `idempotencyKey` on every attempt. Choose a unique key per external message within the calling principal and session. The first accepted submission wins, even if a later attempt changes the content or delivery mode. Agent keeps the receipt until the session is deleted.
+
+Retries return the original IDs and original `queued` value with `deduplicated: true`. Only the original call receives `onDelta`. Use `agent@1:RunEnded` for completion notifications and `getRun` to check a run that may already have finished.
+
 ## Titled interruptions
 
 Use `agent@1.sendInterruption` to deliver an update that starts a new turn. A busy session stops its current turn first. An idle session wakes up. To stop work without sending an update, use `interruptSession`.

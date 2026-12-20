@@ -10,6 +10,7 @@ import type {
   ModelRef,
   Project,
   RunRecord,
+  SendMessageResult,
   Session,
   SessionStatus,
   TokenUsage,
@@ -165,6 +166,14 @@ const schema = `
     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     headers_json TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS message_receipts (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    caller TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, caller, idempotency_key)
+  ) WITHOUT ROWID;
 
   CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,
@@ -728,6 +737,19 @@ export class AgentStore {
     `).get(sessionId) as Omit<RunRow, "tool_result_json"> | null;
     if (!row) return null;
     return decodeRunRow({ ...row, tool_result_json: null }, { includeToolResult: false });
+  }
+
+  getMessageReceipt(sessionId: string, caller: string, key: string): SendMessageResult | undefined {
+    const row = this.db.query(`
+      SELECT receipt_json FROM message_receipts WHERE session_id = ? AND caller = ? AND idempotency_key = ?
+    `).get(sessionId, caller, key) as { receipt_json: string } | null;
+    return row ? JSON.parse(row.receipt_json) as SendMessageResult : undefined;
+  }
+
+  insertMessageReceipt(sessionId: string, caller: string, key: string, receipt: SendMessageResult): void {
+    this.db.query(`
+      INSERT INTO message_receipts (session_id, caller, idempotency_key, receipt_json) VALUES (?, ?, ?, ?)
+    `).run(sessionId, caller, key, JSON.stringify(receipt));
   }
 
   setMessageHeaders(messageId: string, headers: Record<string, string>): void {

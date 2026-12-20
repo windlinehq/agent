@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import * as store from "../src/store";
 import { AgentStore } from "../src/store";
@@ -279,6 +279,67 @@ test("runs one inference turn at a time and queues the next input", async () => 
     expect((await scope.getRun(surface, first.runId, ownerProof))?.status).toBe("completed");
     expect((await scope.getRun(surface, second.runId, ownerProof))?.status).toBe("completed");
   }, { [model.provider]: controlled.provider });
+});
+
+test("concurrent message retries share one queued turn and keep its receipt across restarts", async () => {
+  const controlled = controlledInference();
+  await withAgent(async ({ scope, reopen, dataDir }) => {
+    const { session } = await createSession(scope);
+    const active = await send(scope, session.id, [{ type: "text", text: "first" }]);
+    const first = await controlled.waitForCall(0);
+    const input = {
+      sessionId: session.id, ...ownerProof, idempotencyKey: "chat-123",
+      parts: [{ type: "file" as const, data: "YQ==", mimeType: "text/plain" }],
+    };
+    const finished = Promise.withResolvers<void>();
+    const callbacks: number[] = [];
+    const results = await Promise.all([0, 1].map(index => scope.sendMessage(surface, input, {
+      onDelta(delta) {
+        if (delta.type === "finish") {
+          callbacks.push(index);
+          finished.resolve();
+        }
+      },
+    })));
+    const [original, retry] = results[0].deduplicated ? [results[1], results[0]] : results;
+    expect(original.queued).toBe(true);
+    expect(retry).toEqual({ ...original, deduplicated: true });
+    expect((await scope.getSessionState(surface, session.id, ownerProof)).queuedInputs).toHaveLength(1);
+    expect(await scope.sendMessage(surface, {
+      ...input, delivery: "interrupt", parts: [{ ...input.parts[0], data: "Yg==" }],
+    })).toEqual(retry);
+    expect(await readdir(join(dataDir, "blobs"))).toHaveLength(1);
+    expect(first.options.signal?.aborted).toBe(false);
+    first.finish({ reason: "stop", text: "first answer" });
+    await active.done;
+    (await controlled.waitForCall(1)).finish({ reason: "stop", text: "second answer" });
+    await finished.promise;
+    expect(callbacks).toEqual([results.indexOf(original)]);
+
+    const restarted = await reopen();
+    expect(await restarted.sendMessage(surface, input)).toEqual(retry);
+    expect((await restarted.getSessionMessages(surface, session.id, ownerProof))
+      .filter(message => message.role === "user")).toHaveLength(2);
+    expect(controlled.calls).toHaveLength(2);
+  }, { [model.provider]: controlled.provider });
+});
+
+test("message keys are scoped to the caller and session and never bypass write access", async () => {
+  await withAgent(async ({ scope }) => {
+    const { session, project } = await createSession(scope);
+    const second = await scope.createSession(surface, { projectId: project.id, ...ownerProof });
+    const input = {
+      sessionId: session.id, ...ownerProof, idempotencyKey: "event-1",
+      parts: [{ type: "text" as const, text: "hello" }],
+    };
+    await expect(scope.sendMessage(surface, { ...input, idempotencyKey: " " })).rejects.toThrow("non-empty");
+    const original = await scope.sendMessage(surface, input);
+    await expect(scope.sendMessage(surface, { ...input, ...otherProof })).rejects.toThrow("agent.sessions");
+    expect(await scope.sendMessage(surface, input)).toEqual({ ...original, deduplicated: true });
+    expect((await scope.sendMessage({ caller: "plugin:other" }, input)).runId).not.toBe(original.runId);
+    expect((await scope.sendMessage(surface, { ...input, sessionId: second.id })).runId).not.toBe(original.runId);
+    expect((await scope.sendMessage(surface, { ...input, idempotencyKey: "event-2" })).runId).not.toBe(original.runId);
+  });
 });
 
 test("cancels queued runs without disturbing the active run and preserves partial output on interrupt", async () => {
