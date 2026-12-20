@@ -89,8 +89,12 @@ In `getSessionMessages`, display `message.interruption.title` as the collapsed l
 
 An authorized plugin can supply a `backgroundContext` with a job ID (`backgroundId`),
 `grantId`, `backgroundOwnerUserId`, `allowedPermissions` and optional `deniedPermissions`.
-The caller needs `agent.background.execute`. Agent checks the job and session owners
-for session write access and intersects their permissions with the job limits.
+The caller needs `agent.background.execute` and write access to the target session.
+Grant `agent.background.own` to a user to allow jobs in sessions they own without
+granting access to anyone else's sessions. This applies to every session they own.
+For finer control, grant individual session write nodes instead. If the job and
+session owners differ, both need explicit write access. Agent intersects their
+permissions with the job limits.
 Only grant this permission to plugins you trust to authenticate job owners and
 maintain their own grants. Jobs can queue or interrupt an active session. The
 creating plugin can read and cancel its own background runs by ID.

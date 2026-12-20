@@ -677,6 +677,17 @@ export class WindlineAgent {
     return pattern.endsWith(".*") && permission.startsWith(pattern.slice(0, -1));
   }
 
+  private requireOwnedBackgroundWrite(session: Session, caller: string): void {
+    const permission = `agent.sessions.${session.id}.write`;
+    const userId = session.ownerUserId;
+    const { permissions } = this.context;
+    if (permissions.check({ userId, caller, permission }).allowed) return;
+    // A personal grant never authorizes the plugin itself or a job for another owner.
+    if (permissions.check({ userId, permission: "agent.background.own" }).allowed &&
+        permissions.check({ principal: caller, permission }).allowed) return;
+    throw new PermissionDeniedError("Background access to this session is required.");
+  }
+
   private authorizeBackground(
     call: CallInfo,
     session: Session,
@@ -698,6 +709,10 @@ export class WindlineAgent {
       throw new PermissionDeniedError(error instanceof Error ? error.message : "Background caller is not authorized.");
     }
     if (session.status !== "active") throw new PermissionDeniedError("Background runs require an active session.");
+    if (backgroundContext.backgroundOwnerUserId === session.ownerUserId) {
+      this.requireOwnedBackgroundWrite(session, call.caller);
+      return session.ownerUserId;
+    }
     const sessionWrite = `agent.sessions.${session.id}.write`;
     const result = this.context.permissions.checkBoth({
       permissions: [sessionWrite],
@@ -732,12 +747,7 @@ export class WindlineAgent {
       return;
     }
     const userId = backgroundContext?.backgroundOwnerUserId ?? effectiveUserId;
-    if (backgroundContext) {
-      const write = this.context.permissions.check({
-        permission: `agent.sessions.${session.id}.write`, userId, caller,
-      });
-      if (!write.allowed) throw new PermissionDeniedError(write.reason ?? "Session write permission is required.");
-    }
+    if (backgroundContext) this.requireOwnedBackgroundWrite(session, caller);
     const result = this.context.permissions.check({ permission, userId, caller });
     if (!result.allowed) throw new PermissionDeniedError(result.reason ?? `Permission ${JSON.stringify(permission)} is required.`);
   }

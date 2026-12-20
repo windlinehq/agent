@@ -200,23 +200,39 @@ test("a delegated reader can list and search a shared session through a separate
   });
 });
 
-test.each(["inference.run", "agent.background.execute"])("revoking %s during background handoff prevents dispatch", async node => {
-  const serviceGrants = ["agent.background.execute"];
-  const grants = [...projectAndSessionGrants, "inference.run"];
+test("personal background access cannot authorize a different owner or replace plugin write access", async () => {
+  const grants = [...projectAndSessionGrants, "agent.background.own", "inference.run"];
+  const service = ["agent.background.execute"];
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const sendJob = async (backgroundOwnerUserId: string) => scope.sendMessage(background, {
+      sessionId: session.id, parts: [{ type: "text", text: "job" }],
+      backgroundContext: { backgroundId: "job", grantId: "grant", backgroundOwnerUserId, allowedPermissions: ["inference.run"] },
+    });
+    await expect(sendJob(session.ownerUserId)).rejects.toThrow();
+    service.push(`agent.sessions.${session.id}.write`);
+    await expect(sendJob("other-user")).rejects.toThrow();
+  }, {}, {
+    userGrants: { "owner-user": grants, "other-user": grants }, principalGrants: { [background.caller]: service },
+  });
+});
+
+test.each(["inference.run", "agent.background.execute", "agent.background.own", "agent.sessions.*"])("revoking %s during background handoff prevents dispatch", async node => {
+  const serviceGrants = ["agent.background.execute", "agent.sessions.*"];
+  const grants = [...projectAndSessionGrants, "inference.run", "agent.background.own"];
   let calls = 0;
   const provider = inference(async () => {
     calls++;
     return { reason: "stop", text: "answer" };
   });
   provider.listModels = async () => {
-    const target = node === "inference.run" ? grants : serviceGrants;
+    const target = grants.includes(node) ? grants : serviceGrants;
     const index = target.indexOf(node);
     if (index >= 0) target.splice(index, 1);
     return [];
   };
   await withAgent(async ({ scope }) => {
     const { session } = await createSession(scope);
-    grants.push(`agent.sessions.${session.id}.write`);
     const done = Promise.withResolvers<unknown>();
     await scope.sendMessage(background, {
       sessionId: session.id, parts: [{ type: "text", text: "background input" }],
