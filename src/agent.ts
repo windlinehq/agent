@@ -3093,13 +3093,38 @@ export class WindlineAgent {
     LEFT JOIN runs AS r ON r.id = m.run_id
   `;
 
+  // Orders seq-sorted transcript rows deterministically by (effectiveRunOrder, seq):
+  // run rows use their run_order; null run_order rows anchor to the greatest preceding
+  // non-null run_order (leading nulls stay first), keeping manual summaries after earlier rows.
   private orderTranscriptRows<T extends { seq: number; run_order: number | null }>(rows: T[]): T[] {
-    return rows.slice().sort((left, right) => {
-      if (left.run_order !== null && right.run_order !== null && left.run_order !== right.run_order) {
-        return left.run_order - right.run_order;
+    let seqOrdered = true;
+    for (let i = 1; i < rows.length; i++) {
+      if (rows[i]!.seq < rows[i - 1]!.seq) {
+        seqOrdered = false;
+        break;
       }
-      return left.seq - right.seq;
-    });
+    }
+    const bySeq = seqOrdered ? rows : rows.slice().sort((left, right) => left.seq - right.seq);
+    let maxRunOrder: number | null = null;
+    return bySeq
+      .map((row) => {
+        if (row.run_order !== null) {
+          if (maxRunOrder === null || row.run_order > maxRunOrder) {
+            maxRunOrder = row.run_order;
+          }
+          return { row, key: row.run_order };
+        }
+        return { row, key: maxRunOrder };
+      })
+      .sort((left, right) => {
+        if (left.key !== right.key) {
+          if (left.key === null) return -1;
+          if (right.key === null) return 1;
+          return left.key - right.key;
+        }
+        return left.row.seq - right.row.seq;
+      })
+      .map((entry) => entry.row);
   }
 
   private resolveCompactionBoundary(sessionId: string, messageId: string): { id: string; seq: number } | undefined {
@@ -3214,14 +3239,10 @@ export class WindlineAgent {
     const visibleTail = tailRows.filter(isVisible);
     if (!visibleTail.some((row) => row.id === boundary.id)) return null;
 
-    // Require non-decreasing non-null run_order across all visible tail rows
-    // and same-session origin for every non-null run_order. Because seq is
-    // strictly increasing (UNIQUE(session_id, seq)), every pair (a, b) with
-    // a.seq < b.seq in visibleTail satisfies orderTranscriptRows's comparator
-    // cmp(a, b) < 0 regardless of null run_order rows (e.g. manual
-    // compactions), so visibleTail is already in final transcript order without
-    // re-sorting and cannot flip marker selection or diverge under
-    // non-transitive sorting.
+    // Require non-decreasing same-session non-null run_order across visibleTail.
+    // Together with the prefix check below, every prefix row's effective sort key
+    // is <= every tail row's key and tail keys are non-decreasing in seq order,
+    // so visibleTail is already in final orderTranscriptRows order.
     let minTailRunOrder: number | null = null;
     let maxTailRunOrder: number | null = null;
     for (const row of visibleTail) {
@@ -3261,7 +3282,6 @@ export class WindlineAgent {
       if (hasInterleavedPrefix) return null;
     }
 
-    // visibleTail is already strictly ordered under orderTranscriptRows's comparator.
     let orderedTail = visibleTail;
     if (stopBeforeMessageId !== undefined) {
       const stopIndex = orderedTail.findIndex((row) => row.id === stopBeforeMessageId);

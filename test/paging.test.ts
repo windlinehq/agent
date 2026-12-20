@@ -330,11 +330,8 @@ test("compacted tail loading falls back on non-monotonic tail run_order instead 
     const isVisible = (row: { run_id: string | null; run_status: string | null }) =>
       !row.run_id || row.run_status !== "queued";
 
-    // Full load uses orderTranscriptRows's non-transitive comparator, which can vary across
-    // JSC Array.prototype.sort JIT tiers (["c1", "m2", "m3", "m4"] cold vs ["c2", "m4"] warm),
-    // whereas the pre-fix fast path silently dropped the compaction summary (["m3", "m4"]).
-    const expected = referenceFullLoadIds(agent, internals, session.id, model.provider);
-    expect(expected[0]).toMatch(/^c[12]$/);
+    const expected = ["c1", "m2", "m3", "m4"];
+    expect(referenceFullLoadIds(agent, internals, session.id, model.provider)).toEqual(expected);
     expect(internals.loadAssembledTranscriptRows(session.id, model.provider).map((row) => row.id)).toEqual(expected);
     expect(internals.tryLoadCompactedTailRows(session.id, model.provider, isVisible, undefined, undefined)).toBeNull();
 
@@ -344,7 +341,7 @@ test("compacted tail loading falls back on non-monotonic tail run_order instead 
   }, { [model.provider]: provider });
 });
 
-test("compacted tail loading falls back on non-transitive manual compaction tail instead of reordering responses (repro 2)", async () => {
+test("compacted tail loading falls back on inverted manual compaction tail and pairs queued runs in run order (repro 2)", async () => {
   const seen: Array<{ entries: Array<{ id: string }> }> = [];
   const provider = inference(async (_call, request) => {
     seen.push(request.handoff as { entries: Array<{ id: string }> });
@@ -401,15 +398,32 @@ test("compacted tail loading falls back on non-transitive manual compaction tail
     const isVisible = (row: { run_id: string | null; run_status: string | null }) =>
       !row.run_id || row.run_status !== "queued";
 
-    const expected = referenceFullLoadIds(agent, internals, session.id, model.provider);
-    expect(expected).toEqual(["c1", "u3", "u4", "a4", "a3", "u5"]);
+    const expected = ["c1", "u3", "a3", "u4", "a4", "u5"];
+    expect(referenceFullLoadIds(agent, internals, session.id, model.provider)).toEqual(expected);
     expect(internals.loadAssembledTranscriptRows(session.id, model.provider).map((row) => row.id)).toEqual(expected);
     expect(internals.tryLoadCompactedTailRows(session.id, model.provider, isVisible, undefined, undefined)).toBeNull();
 
     const turn = await send(scope, session.id, [{ type: "text", text: "follow-up" }]);
     expect((await turn.done).outcome).toBe("completed");
-    expect(seen.at(-1)!.entries.map((entry) => entry.id)).toEqual(["c1", "u3", "u4", "a4", "a3", "u5", turn.messageId]);
+    expect(seen.at(-1)!.entries.map((entry) => entry.id)).toEqual([...expected, turn.messageId]);
   }, { [model.provider]: provider });
+});
+
+test("orderTranscriptRows keeps leading nulls first and anchors later nulls after preceding runs", async () => {
+  await withAgent(async ({ agent }) => {
+    const internals = agent as unknown as AgentTranscriptInternals;
+    const ordered = internals.orderTranscriptRows([
+      { id: "n0", seq: 1, run_order: null },
+      { id: "n1", seq: 2, run_order: null },
+      { id: "r2-a", seq: 3, run_order: 2 },
+      { id: "r1-a", seq: 4, run_order: 1 },
+      { id: "n2", seq: 5, run_order: null },
+      { id: "r1-b", seq: 6, run_order: 1 },
+      { id: "r2-b", seq: 7, run_order: 2 },
+      { id: "r3-a", seq: 8, run_order: 3 },
+    ]);
+    expect(ordered.map((row) => row.id)).toEqual(["n0", "n1", "r1-a", "r1-b", "r2-a", "n2", "r2-b", "r3-a"]);
+  });
 });
 
 test("compacted tail loading takes fast path on normal ordered histories and matches full load across forks, protected inputs, and queued runs", async () => {
