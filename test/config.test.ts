@@ -81,6 +81,25 @@ test("hides configured models in pickers while retaining their model information
   }, { [model.provider]: provider }, { config: { hiddenModels: [`${model.provider}/${model.model}`] } });
 });
 
+test("model discovery drops removed providers and includes providers added after startup", async () => {
+  const firstModel = { provider: "first-provider", id: "first-model", label: "First", supportsTools: true } satisfies ModelInfo;
+  const secondModel = { provider: "second-provider", id: "second-model", label: "Second", supportsTools: true } satisfies ModelInfo;
+  const first = inference(async () => ({ reason: "stop", text: "unused" }));
+  first.listModels = async () => [firstModel];
+  const second = inference(async () => ({ reason: "stop", text: "unused" }));
+  second.listModels = async () => [secondModel];
+  const providers: Record<string, InferenceScopeProvider> = { "first-provider": first };
+
+  await withAgent(async ({ scope }) => {
+    expect(await scope.listModels(surface, { provider: "first-provider", ...ownerProof })).toEqual([firstModel]);
+    delete providers["first-provider"];
+    expect(await scope.listModels(surface, { provider: "first-provider", ...ownerProof })).toEqual([]);
+
+    providers["second-provider"] = second;
+    expect(await scope.listModels(surface, ownerProof)).toEqual([secondModel]);
+  }, providers);
+});
+
 test("uses configured interrupt delivery and the default interaction deadline", async () => {
   const controlled = controlledInference();
   await withAgent(async ({ scope }) => {

@@ -144,6 +144,39 @@ test("a cancelled search keeps its start position ahead of an overlapping tool",
   });
 });
 
+test("the next turn rebuilds the deferred tool catalog after a provider is added", async () => {
+  const controlled = controlledInference();
+  const tools: Record<string, ToolsScopeProvider> = {
+    calendar: providerWithTools("calendar", [spec("calendar", "old_lookup", {
+      deferred: true, description: "Find an old calendar entry",
+    })], async () => output),
+  };
+
+  await withAgent(async ({ scope }) => {
+    const { session } = await createSession(scope);
+    const first = await send(scope, session.id, [{ type: "text", text: "Search the old catalog." }]);
+    const firstCall = await controlled.waitForCall(0);
+    const firstSearch = parseSearchResult(await firstCall.options.tools!.call(
+      "first-search", "tool_search", { query: "old_lookup" }, firstCall.options.signal!,
+    ));
+    expect(firstSearch.tools.map(({ name }) => name)).toEqual(["calendar/old_lookup"]);
+    firstCall.finish({ reason: "stop", text: "Done." });
+    await first.done;
+
+    tools.late = providerWithTools("late", [spec("late", "fresh_lookup", {
+      deferred: true, description: "Find a fresh calendar entry",
+    })], async () => output);
+    const second = await send(scope, session.id, [{ type: "text", text: "Search the updated catalog." }]);
+    const secondCall = await controlled.waitForCall(1);
+    const secondSearch = parseSearchResult(await secondCall.options.tools!.call(
+      "second-search", "tool_search", { query: "fresh_lookup" }, secondCall.options.signal!,
+    ));
+    expect(secondSearch.tools.map(({ name }) => name)).toContain("late/fresh_lookup");
+    secondCall.finish({ reason: "stop", text: "Done." });
+    await second.done;
+  }, { [model.provider]: controlled.provider }, { tools });
+});
+
 test("filters deferred discovery by exposure and permission, and exact calls do not need a prior search", async () => {
   const controlled = controlledInference();
   let invoked = 0;

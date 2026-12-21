@@ -408,6 +408,40 @@ test("stopping the plugin cancels queued runs before closing its database", asyn
   }, { [model.provider]: controlled.provider });
 });
 
+test("reloading Agent cancels and waits for a background sendMessage run", async () => {
+  const controlled = controlledInference();
+  const finished = Promise.withResolvers<{ outcome: string }>();
+  await withAgent(async ({ agent, scope, reopen }) => {
+    const { session } = await createSession(scope);
+    const receipt = await scope.sendMessage(background, {
+      sessionId: session.id,
+      parts: [{ type: "text", text: "background work" }],
+      backgroundContext: {
+        backgroundId: "reload-test", grantId: "reload-test-grant", backgroundOwnerUserId: session.ownerUserId,
+        allowedPermissions: ["inference.run"],
+      },
+    }, {
+      onDelta(delta) {
+        if (delta.type === "finish") finished.resolve(delta);
+      },
+    });
+
+    const invocation = await controlled.waitForCall(0);
+    const closing = agent.close();
+    expect(invocation.options.signal?.aborted).toBe(true);
+    await closing;
+    expect(await finished.promise).toMatchObject({ outcome: "cancelled" });
+
+    const restarted = await reopen();
+    expect(await restarted.getRun(background, receipt.runId)).toMatchObject({ outcome: "cancelled" });
+  }, { [model.provider]: controlled.provider }, {
+    userGrants: {
+      "owner-user": ["agent.projects.read", "agent.projects.write", "agent.sessions.create", "agent.sessions.*", "inference.run"],
+    },
+    principalGrants: { [background.caller]: ["agent.background.execute"] },
+  });
+});
+
 test("interrupt delivery runs before earlier queued inputs and startup cancels stale queue rows", async () => {
   const controlled = controlledInference();
   await withAgent(async ({ agent, scope, reopen }) => {

@@ -2503,6 +2503,12 @@ export class WindlineAgent {
   }
 
   private listModelsForProvider(provider: string): Promise<ModelInfo[]> {
+    // A provider can disappear before its unload hook reaches Agent. Do not
+    // return a cached catalog for a provider that is no longer registered.
+    if (!this.context.scopes.providers("inference@1").includes(provider)) {
+      this.invalidateProviderModels(provider);
+      return Promise.resolve([]);
+    }
     const now = Date.now();
     const cached = this.providerModelsCache.get(provider);
     if (cached && cached.expiresAt > now) {
@@ -2515,6 +2521,7 @@ export class WindlineAgent {
       if (!await this.providerAvailable("inference@1", provider)) return [];
       try {
         const models = await this.context.scopes.call("inference@1", provider, "listModels") as ModelInfo[];
+        if (!this.context.scopes.providers("inference@1").includes(provider)) return [];
         const tagged = models.map((model) => ({ ...model, provider }));
         // A config invalidation may have retired this request while discovery was running.
         if (this.providerModelsInFlight.get(provider) === job) {
