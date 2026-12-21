@@ -502,7 +502,8 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
         const tail = args.slice(2);
         if (!tail.some((item) => item.startsWith("--")) && tail.length < 2) {
           const sessionId = tail[0] ?? await chooseSession(cli, proof);
-          const userId = tail[1] ?? await cli.prompts.text("New owner user ID", { placeholder: "user-id" });
+          const userId = await cli.prompts.text("New owner user ID", { placeholder: "user-id" });
+          if (!await cli.prompts.confirm(`Give "${userId}" ownership of session "${sessionId}" and its full history?`, false)) return 0;
           args = ["session", "transfer", sessionId, userId];
         }
       }
@@ -654,7 +655,8 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
       if (jsonMode(parsed)) io.out(JSON.stringify(session));
       else {
         const line = `Transferred session ${session.id} to ${session.ownerUserId}.`;
-        io.out(cli?.ui.color ? cli.ui.pc.green(cli.terminalLine(line)) : line);
+        const safeLine = cli?.terminalLine(line) ?? line;
+        io.out(cli?.ui.color ? cli.ui.pc.green(safeLine) : safeLine);
       }
       return 0;
     }

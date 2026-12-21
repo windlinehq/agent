@@ -283,6 +283,22 @@ test("Core CLI dispatches durable Agent commands across isolated processes", asy
     expect(parallel.code).toBe(0);
     expect(parallel.stderr).toMatch(/Approve first\?[\s\S]+Approve second\?/);
     expect(JSON.parse(parallel.stdout).text).toEqual("[true,false]");
+
+    const admin = await startCore({ home: env.home });
+    try {
+      admin.permissions.createUser("cli-transfer-target");
+    } finally {
+      await admin.stop();
+    }
+    const transferred = await runCli(env.home, [
+      "plugin", "agent", "session", "transfer", session.id, "cli-transfer-target", "--json",
+    ], cli);
+    expect(transferred).toMatchObject({ code: 0, signal: null, stderr: "" });
+    expect(JSON.parse(transferred.stdout)).toMatchObject({
+      id: session.id,
+      ownerUserId: "cli-transfer-target",
+      approvalMode: "manual",
+    });
   } finally {
     await env.dispose();
   }
@@ -462,7 +478,8 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
     "project", "list",
     "sess_1", "bypass", false,
     "sess_1", "auto",
-    "sess_1", "alice",
+    "sess_1", "alice", false,
+    "sess_1", "alice", true,
   ];
   const prompts: CliPrompts = {
     async select(_message, options) {
@@ -528,7 +545,9 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
   expect(await runAgentCli({ ...invocation, args: ["session", "approvals"] }, dispatch)).toBe(0);
   expect(updated).toEqual([{ id: "sess_1", approvalMode: "auto" }]);
 
-  // Partial interactive transfer uses the same transferSession dispatch as argv.
+  // Only confirmed interactive transfers reach the same dispatch as argv.
+  expect(await runAgentCli({ ...invocation, args: ["session", "transfer"] }, dispatch)).toBe(0);
+  expect(transferred).toEqual([]);
   expect(await runAgentCli({ ...invocation, args: ["session", "transfer"] }, dispatch)).toBe(0);
   expect(transferred).toEqual([{ id: "sess_1", newOwnerUserId: "alice", delegation: "del" }]);
   expect(out.at(-1)).toBe("Transferred session sess_1 to alice.");

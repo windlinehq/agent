@@ -43,17 +43,19 @@ export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" 
 
 For native tools, review the provider settings and grant `inference.native_tools.use` separately with `bun ../core/bin/windline.ts permission grant "$service" inference.native_tools.use`.
 
-Agent sessions created from this CLI belong to `root`. The Agent CLI does not accept a user ID or token from arguments or environment variables.
+Agent sessions created from this CLI belong to `root`. The Agent CLI always acts as root. Arguments and environment variables cannot override the caller.
 
 ## Transfer session ownership
 
-Root can transfer an idle standalone session to an existing non-root user:
+Use an existing non-root user ID to transfer an idle session.
 
 ```sh
 windline plugin agent session transfer SESSION_ID USER_ID [--json]
 ```
 
-Transfer keeps the session and message IDs and authorship, preserves explicit permission grants, and sets approval mode to manual unless the session is restricted. It requires `agent.sessions.SESSION_ID.transfer`; the `agent.sessions.*` grant above includes it. Active and child sessions cannot be transferred.
+The Agent service needs `agent.sessions.SESSION_ID.transfer`, included in the `agent.sessions.*` grant above. Wait for pending work to finish and detach any parent or child sessions first.
+
+The new owner gets the full history and attachments. Session and message IDs, historical authorship and explicit permission grants stay the same. Transfer resets automatic approvals to manual, keeps restricted sessions restricted and detaches pending background tool notifications. For a channel, also link the sender principal to the new owner.
 
 ## Tool discovery
 
