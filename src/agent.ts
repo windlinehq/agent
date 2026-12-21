@@ -430,7 +430,8 @@ export class WindlineAgent {
     const store = await AgentStore.open(context.dataDir);
     const runtimeConfig = new AgentRuntimeConfig(context);
     const agent = new WindlineAgent(context, store, runtimeConfig);
-    agent.clearStaleQueue();
+    // The runtime may be working through this same database during a CLI command.
+    if (!context.cliInvocation) agent.clearStaleQueue();
     await agent.handleTransformRulesChanged().catch(() => {});
     return agent;
   }
@@ -445,8 +446,9 @@ export class WindlineAgent {
       kind: "turn" | "tool";
       payload_json: string;
     }>;
-    this.store.db.query("DELETE FROM queue").run();
     for (const row of queued) {
+      if (this.context.cliInvocation && !this.queuedConfig.has(row.run_id)) continue;
+      if (!this.store.db.query("DELETE FROM queue WHERE run_id = ?").run(row.run_id).changes) continue;
       if (row.kind === "tool") this.finishQueuedToolRun(row.run_id, JSON.parse(row.payload_json) as ToolPayload, "Plugin stopped before the run started.");
       else this.finishQueuedRun(row.run_id, "cancelled", "Plugin stopped before the run started.");
     }
