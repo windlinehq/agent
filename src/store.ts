@@ -16,7 +16,7 @@ import type {
   TokenUsage,
   ToolResult,
   UpdateProjectPatch,
-} from "@windline/sdk-dev";
+} from "@windline/sdk";
 
 type ProjectRow = {
   id: string;

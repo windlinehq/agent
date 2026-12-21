@@ -4,7 +4,7 @@
 
 ## Setup
 
-The Agent CLI is dispatched through Core's plugin command. From this checkout, build the SDK, install Agent dependencies, and copy the plugin into a Windline home:
+The Agent CLI is dispatched through Core's plugin command. For local development with a sibling Core checkout, build Core's SDK, install Agent dependencies and copy the plugin into a Windline home:
 
 ```sh
 (cd ../core && bun install && bun run build:sdk)
@@ -16,7 +16,9 @@ cp -R windline.json src "$WINDLINE_HOME/plugins/windline-agent/"
 ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agent/node_modules"
 ```
 
-Development type checks use the sibling Core checkout for the new `agent@1` types through the type-only `@windline/sdk-dev` alias. Runtime imports still use the installed `@windline/sdk` package.
+Agent uses the published `@windline/sdk` package for both runtime values and types. The SDK build above is for the sibling Core checkout, which the local CLI integration tests use.
+
+For a local production install, run `windline plugin install --local . --copy` from this checkout. To install dependencies directly without running lifecycle scripts, use `bun install --production --ignore-scripts`.
 
 Install at least one `inference@1` provider in the same home. Replace `YOUR_PROVIDER` below with its plugin name. The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.
 

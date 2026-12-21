@@ -24,7 +24,7 @@ import type {
   ToolsScopeProvider,
   ToolInvocationRequest,
   TurnStreamDelta,
-} from "@windline/sdk-dev";
+} from "@windline/sdk";
 import { WindlineAgent } from "../src/agent.js";
 import { discardTemporaryDirectory } from "./cleanup";
 

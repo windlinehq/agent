@@ -89,7 +89,7 @@ import type {
   TurnStreamDelta,
   UpdateProjectPatch,
   UpdateSessionPatch,
-} from "@windline/sdk-dev";
+} from "@windline/sdk";
 import { INFERENCE_ERROR_CODES, TOOL_ERROR_CODES, configPermissions, inferencePermissions, type PluginContext } from "@windline/sdk";
 import { AgentStore, decodeRunRow, extractSearchText, getRunRow, newId, nowIso, readAttachment, validateAttachment, writeAttachment as saveAttachment, writeToolAttachments } from "./store.js";
 import { approvalDecision, isApprovalMode, queuedApprovalMode, runApprovalMode, type ApprovalTarget } from "./approvals.js";

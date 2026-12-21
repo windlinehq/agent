@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { ConfigValidationError, configPermissions, isConfigValidationError } from "@windline/sdk";
-import type { AgentScopeProvider, ConfigPatch } from "@windline/sdk-dev";
+import type { AgentScopeProvider, ConfigPatch } from "@windline/sdk";
 import { model, ownerProof, surface, withAgent } from "./fixture";
 
 const target = "project-config-target";

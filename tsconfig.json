@@ -1,6 +1,5 @@
 {
   "compilerOptions": {
-    "paths": { "@windline/sdk-dev": ["./node_modules/@windline/core/packages/sdk/src/index.ts"] },
     "target": "ESNext",
     "module": "ESNext",
     "moduleResolution": "Bundler",
