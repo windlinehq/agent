@@ -369,6 +369,11 @@ function failureCode(code?: string): string {
   return code && failureCodes.has(code) ? code : "unknown";
 }
 
+// Include newer methods when building against the published 0.6 SDK.
+type AgentProvider = AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent" | "stopSubagent"> & {
+  transferSession(call: CallInfo, sessionId: string, newOwnerUserId: string, opts: AgentAuthOptions): Promise<Session>;
+};
+
 export class WindlineAgent {
   readonly store: AgentStore;
   private readonly runtimeConfig: AgentRuntimeConfig;
@@ -400,7 +405,7 @@ export class WindlineAgent {
   private transformSnapshot: TransformRulesSnapshot | undefined;
   private readonly compiledTransforms = new Map<string, import("re2-wasm").RE2>();
   private compiledTransformSet: CompiledTransformSet | undefined;
-  private cachedScope: (AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent" | "stopSubagent">) | undefined;
+  private cachedScope: AgentProvider | undefined;
   private transformReindex: Promise<void> = Promise.resolve();
   private closing = false;
   private closePromise: Promise<void> | undefined;
@@ -469,7 +474,7 @@ export class WindlineAgent {
     return this.closePromise;
   }
 
-  scope(): AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent" | "stopSubagent"> {
+  scope(): AgentProvider {
     return this.cachedScope ??= {
       createProject: (call, input) => {
         this.requireDelegatedPermission(call, input.delegation, "agent.projects.write");
@@ -511,6 +516,8 @@ export class WindlineAgent {
         const { userId, session } = this.requireExistingSession(call, sessionId, opts?.delegation, "write");
         return this.updateSession(call, session, userId, patch, opts);
       },
+      transferSession: (call, sessionId, newOwnerUserId, opts) =>
+        this.transferSession(call, sessionId, newOwnerUserId, opts),
       deleteSession: (call, sessionId, opts) => {
         const { session } = this.requireExistingSession(call, sessionId, opts?.delegation, "write");
         return this.deleteSession(call, session);
@@ -1137,10 +1144,40 @@ export class WindlineAgent {
         throw new Error("A busy session cannot be moved to another project.");
       }
     }
-    return Promise.resolve(this.store.db.transaction(() => {
+    return Promise.resolve(this.withCurrentOwner(session, () => {
       if (patch.projectId !== undefined && patch.projectId !== session.projectId) this.detachJobNotifications(sessionId);
       return this.store.updateSession(sessionId, patch);
-    })());
+    }));
+  }
+
+  private async transferSession(call: CallInfo, sessionId: string, newOwnerUserId: string, opts: AgentAuthOptions): Promise<Session> {
+    validateString(sessionId, "Session id");
+    const actor = this.requireDelegatedPermission(call, opts?.delegation, `agent.sessions.${sessionId}.transfer`);
+    if (actor !== "root") throw new PermissionDeniedError("Only root can transfer session ownership.");
+    validateString(newOwnerUserId, "New owner");
+    if (newOwnerUserId === "root" || !this.context.permissions.getUser(newOwnerUserId)) {
+      throw new Error("Choose an existing non-root user as the new owner.");
+    }
+    return this.store.db.transaction(() => {
+      const session = this.store.getSession(sessionId);
+      if (!session) throw new Error(`Session ${JSON.stringify(sessionId)} was not found.`);
+      if (session.ownerUserId === newOwnerUserId) return session;
+      if (this.sessionBusy(sessionId) || this.hasQueuedRuns(sessionId) ||
+          [...this.pendingInteractions.values(), ...this.interactionGates.values()].some(item => item.sessionId === sessionId)) {
+        throw new Error("Wait for the session to finish before transferring ownership.");
+      }
+      if (session.parentSessionId || this.store.db.query("SELECT 1 FROM sessions WHERE parent_session_id = ? LIMIT 1").get(sessionId)) {
+        throw new Error("Detach the session from its parent and children before transferring ownership.");
+      }
+      // A previous owner's jobs and automatic approvals cannot authorize the new owner's work.
+      this.detachJobNotifications(sessionId);
+      this.store.db.query(`
+        UPDATE sessions SET owner_user_id = ?, updated_at = ?,
+          approval_mode = CASE WHEN approval_mode = 'restricted' THEN 'restricted' ELSE 'manual' END
+        WHERE id = ?
+      `).run(newOwnerUserId, nowIso(), sessionId);
+      return this.store.getSession(sessionId)!;
+    }).immediate();
   }
 
   private async deleteSession(call: CallInfo, session: Session): Promise<void> {
@@ -1155,8 +1192,9 @@ export class WindlineAgent {
       "SessionDelete",
       event,
       async () => {
+        this.checkCurrentOwner(session);
         await this.interruptSessionInternal(sessionId);
-        this.store.deleteSession(sessionId);
+        this.withCurrentOwner(session, () => this.store.deleteSession(sessionId));
         return { sessionId, deleted: true };
       },
       { editableFields: eventEditableFields["agent@1:SessionDelete"] },
@@ -1208,6 +1246,7 @@ export class WindlineAgent {
       const forkId = newId();
       const targetProject = envelope.data.targetProjectId;
       this.store.db.transaction(() => {
+        this.checkCurrentOwner(source);
         fork = this.store.createSession({
           id: forkId,
           projectId: targetProject,
@@ -1323,7 +1362,7 @@ export class WindlineAgent {
       targetMessageId: string;
       revertedCount: number;
     }>("agent@1", "SessionRewind", event, () => {
-      const reverted = this.store.setReverted(sessionId, target.seq);
+      const reverted = this.withCurrentOwner(session, () => this.store.setReverted(sessionId, target.seq));
       directResult = { sessionId, revertedMessageIds: reverted };
       return { sessionId, targetMessageId, revertedCount: reverted.length };
     }, { editableFields: eventEditableFields["agent@1:SessionRewind"] });
@@ -1814,6 +1853,20 @@ export class WindlineAgent {
       (run.status === "queued" || (active?.runId === run.id && !active.controller.signal.aborted))) ? chain : undefined;
   }
 
+  private checkCurrentOwner(session: Session): void {
+    // Hooks and file uploads can yield while another caller transfers the session.
+    if (!this.store.db.query("SELECT 1 FROM sessions WHERE id = ? AND owner_user_id = ?").get(session.id, session.ownerUserId)) {
+      throw new PermissionDeniedError("Session ownership changed. Open the session again.");
+    }
+  }
+
+  private withCurrentOwner<T>(session: Session, operation: () => T): T {
+    return this.store.db.transaction(() => {
+      this.checkCurrentOwner(session);
+      return operation();
+    }).immediate();
+  }
+
   private enqueueTurn(
     call: CallInfo, session: Session, effectiveUserId: string, approvalMode: ApprovalMode,
     input: SendMessageInput & { delivery: "queue" | "interrupt"; kind: "user" | "internal" },
@@ -1835,7 +1888,7 @@ export class WindlineAgent {
       effectiveUserId,
     } satisfies TurnPayload);
     // Lock before looking up the key so concurrent submissions cannot both enqueue a turn.
-    const { inputMessage, receipt } = this.store.db.transaction(() => {
+    const { inputMessage, receipt } = this.withCurrentOwner(session, () => {
       if (idempotencyKey !== undefined) {
         const previous = this.store.getMessageReceipt(session.id, call.caller, idempotencyKey);
         if (previous) return { receipt: previous };
@@ -1895,7 +1948,7 @@ export class WindlineAgent {
         this.store.insertMessageReceipt(session.id, call.caller, idempotencyKey, receipt);
       }
       return { inputMessage: inserted, receipt };
-    }).immediate();
+    });
     if (!inputMessage) return { ...receipt, deduplicated: true };
     this.scheduleMessageReindex(inputMessage);
     if (opts?.onDelta) this.callbacks.set(runId, opts.onDelta);
@@ -1955,7 +2008,7 @@ export class WindlineAgent {
       throw new TypeError("Tool input must be JSON serializable.");
     }
 
-    const queued = this.store.db.transaction(() => {
+    const queued = this.withCurrentOwner(session, () => {
       this.store.db.query(`
         INSERT INTO runs (
           id, session_id, kind, inference_provider, model_json, owner_user_id,
@@ -1983,7 +2036,7 @@ export class WindlineAgent {
         VALUES (?, ?, ?, 'tool', NULL, ?, ?, ?, ?)
       `).run(runId, runId, input.sessionId, payloadJson, delivery, call.caller, createdAt);
       return isQueued;
-    })();
+    });
     if (delivery === "interrupt") {
       const current = this.activeRuns.get(input.sessionId);
       current?.controller.abort();
@@ -2607,7 +2660,7 @@ export class WindlineAgent {
       event,
       (envelope) => {
         validateModel(envelope.data.toModel ?? undefined);
-        updated = this.store.updateSession(sessionId, { model: envelope.data.toModel });
+        updated = this.withCurrentOwner(session, () => this.store.updateSession(sessionId, { model: envelope.data.toModel }));
         return { sessionId, model: envelope.data.toModel };
       },
       { editableFields: eventEditableFields["agent@1:ModelSwitch"] },
@@ -3538,6 +3591,7 @@ export class WindlineAgent {
   }): { id: string; summary: string | null | undefined; inserted: boolean } {
     const dedupeRunId = input.runId ?? input.id;
     const transaction = this.store.db.transaction(() => {
+      this.checkCurrentOwner(input.session);
       const boundary = this.store.db.query(`
         SELECT reverted FROM messages WHERE id = ? AND session_id = ?
       `).get(input.coversThroughMessageId, input.session.id) as { reverted: number } | null;

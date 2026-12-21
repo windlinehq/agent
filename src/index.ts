@@ -1,6 +1,5 @@
 import type {
   AgentInteractionEvent,
-  AgentScope,
   ContextTransformRulesChangedEvent,
   CallInfo,
   EventEnd,
@@ -209,6 +208,7 @@ const methodNames = [
   "getSession",
   "getSessionOwner",
   "updateSession",
+  "transferSession",
   "deleteSession",
   "forkSession",
   "rewindSession",
@@ -282,7 +282,7 @@ export default {
     // Core does not expose a self-scope handle. This plugin entry point calls its own guarded scope implementation under the principal bound to its Core context.
     const callInfo: CallInfo = { caller: `plugin:${invocation.context.name}` };
     const scope = agentScopeImpl ?? agent.scope();
-    return runAgentCli(invocation, async <T>(method: keyof AgentScope, ...args: unknown[]): Promise<T> => {
+    return runAgentCli(invocation, async <T>(method: keyof AgentScopeProvider, ...args: unknown[]): Promise<T> => {
       const implementation = scope[method] as (...values: unknown[]) => unknown;
       return await implementation(callInfo, ...args) as T;
     });

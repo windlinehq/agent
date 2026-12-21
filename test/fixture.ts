@@ -31,6 +31,7 @@ import { discardTemporaryDirectory } from "./cleanup";
 const pluginName = "windline-agent";
 export const surface: CallInfo = { caller: "plugin:test-surface" };
 export const background: CallInfo = { caller: "plugin:test-background" };
+export const rootProof = { delegation: "root-proof" };
 export const ownerProof = { delegation: "owner-proof" };
 export const otherProof = { delegation: "other-proof" };
 export const model: ModelRef = { provider: "test-inference", model: "test-model" };
@@ -71,7 +72,7 @@ function context(
     validateProjectConfigPatch,
   }: FixtureOptions,
 ): PluginContext {
-  const proofs = new Map([[ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
+  const proofs = new Map([[rootProof.delegation, "root"], [ownerProof.delegation, "owner-user"], [otherProof.delegation, "other-user"]]);
   const check = ({ permission, delegation, userId, principal, caller }: PermissionCheckInput) => {
     if (delegation !== undefined && caller !== undefined && caller.split(":", 2).join(":") !== `plugin:${pluginName}`) {
       return { allowed: false, reason: "Delegation caller mismatch." };
@@ -250,7 +251,7 @@ function context(
         allowed: permissions.every((permission) => check({ ...first, permission }).allowed && check({ ...second, permission }).allowed),
       }),
       mintTokenNode: unexpected,
-      getUser: unexpected,
+      getUser: id => [...proofs.values()].includes(id) ? { id, displayName: null, createdAt: 0 } : null,
       listUsers: unexpected,
       createUser: unexpected,
       deleteUser: unexpected,
@@ -402,7 +403,7 @@ export async function send(
 export async function withAgent(
   exercise: (fixture: {
     agent: WindlineAgent;
-    scope: AgentScopeProvider;
+    scope: ReturnType<WindlineAgent["scope"]>;
     context: PluginContext;
     updateConfig: (next: ConfigRecord) => Promise<void>;
     notifyConfigInvalidated: (plugin: string) => void;
