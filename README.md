@@ -45,6 +45,16 @@ For native tools, review the provider settings and grant `inference.native_tools
 
 Agent sessions created from this CLI belong to `root`. The Agent CLI does not accept a user ID or token from arguments or environment variables.
 
+## Transfer session ownership
+
+Root can transfer an idle standalone session to an existing non-root user:
+
+```sh
+windline plugin agent session transfer SESSION_ID USER_ID [--json]
+```
+
+Transfer keeps the session and message IDs and authorship, preserves explicit permission grants, and sets approval mode to manual unless the session is restricted. It requires `agent.sessions.SESSION_ID.transfer`; the `agent.sessions.*` grant above includes it. Active and child sessions cannot be transferred.
+
 ## Tool discovery
 
 A `tools@1` provider can set `deferred: true` on a tool to keep its schema out of the initial model request. Other tools stay available as usual. When at least one deferred tool is visible, Agent adds two tools to the inference bridge for the turn.

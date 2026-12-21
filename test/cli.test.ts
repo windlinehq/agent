@@ -454,6 +454,7 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
     status: "active", approvalMode: "manual", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
   }];
   const updated: Array<{ id: string; approvalMode: string }> = [];
+  const transferred: Array<{ id: string; newOwnerUserId: string; delegation: string }> = [];
   const out: string[] = [];
   const err: string[] = [];
   const io = { out: (line: string) => out.push(line), err: (line: string) => err.push(line) };
@@ -461,6 +462,7 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
     "project", "list",
     "sess_1", "bypass", false,
     "sess_1", "auto",
+    "sess_1", "alice",
   ];
   const prompts: CliPrompts = {
     async select(_message, options) {
@@ -474,6 +476,7 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
     async confirm() { return answers.shift() === true; },
   };
   const cli = createPluginCliHost({ interactive: true, io, prompts });
+  let signedUserId = "root";
   const invocation: PluginRunInvocation = {
     args: [],
     userId: "root",
@@ -482,7 +485,7 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
     context: {
       name: "windline-agent",
       tokens: {
-        signDelegation: () => ({ id: "d1", delegation: "del", userId: "root", plugin: "windline-agent", issuedAt: 1, expiresAt: 2 }),
+        signDelegation: () => ({ id: "d1", delegation: "del", userId: signedUserId, plugin: "windline-agent", issuedAt: 1, expiresAt: 2 }),
       },
     } as unknown as PluginContext,
   };
@@ -493,6 +496,11 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
       const [id, patch] = values as [string, { approvalMode: string }];
       updated.push({ id, approvalMode: patch.approvalMode });
       return { ...sessions[0], approvalMode: patch.approvalMode } as T;
+    }
+    if (method === "transferSession") {
+      const [id, newOwnerUserId, auth] = values as [string, string, { delegation: string }];
+      transferred.push({ id, newOwnerUserId, delegation: auth.delegation });
+      return { ...sessions[0], ownerUserId: newOwnerUserId } as T;
     }
     throw new Error(`Unexpected dispatch: ${method}`);
   };
@@ -505,6 +513,8 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
   expect(await runAgentCli({ ...invocation, args: ["session", "send", "--help"] }, dispatch)).toBe(0);
   expect(out.at(-1)).toContain("windline plugin agent session  Create, send to or resume sessions");
   expect(out.at(-1)).toContain("windline plugin agent session send <session-id> <message> [--json]");
+  expect(await runAgentCli({ ...invocation, args: ["session", "transfer", "--help"] }, dispatch)).toBe(0);
+  expect(out.at(-1)).toContain("windline plugin agent session transfer <session-id> <user-id> [--json]");
 
   // Bare interactive run selects project -> list
   expect(await runAgentCli({ ...invocation, args: [] }, dispatch)).toBe(0);
@@ -517,5 +527,24 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
   // Partial session approvals with auto applies update
   expect(await runAgentCli({ ...invocation, args: ["session", "approvals"] }, dispatch)).toBe(0);
   expect(updated).toEqual([{ id: "sess_1", approvalMode: "auto" }]);
+
+  // Partial interactive transfer uses the same transferSession dispatch as argv.
+  expect(await runAgentCli({ ...invocation, args: ["session", "transfer"] }, dispatch)).toBe(0);
+  expect(transferred).toEqual([{ id: "sess_1", newOwnerUserId: "alice", delegation: "del" }]);
+  expect(out.at(-1)).toBe("Transferred session sess_1 to alice.");
+
+  // JSON output is the updated Session returned by transferSession.
+  expect(await runAgentCli({ ...invocation, args: ["session", "transfer", "sess_1", "bob", "--json"] }, dispatch)).toBe(0);
+  expect(JSON.parse(out.at(-1)!)).toMatchObject({ id: "sess_1", ownerUserId: "bob" });
+  expect(transferred.at(-1)).toEqual({ id: "sess_1", newOwnerUserId: "bob", delegation: "del" });
+
+  // Root cannot be a destination, and a non-root invocation cannot transfer.
+  const callsBeforeRejectedTransfers = transferred.length;
+  expect(await runAgentCli({ ...invocation, args: ["session", "transfer", "sess_1", "root"] }, dispatch)).toBe(1);
+  expect(err.at(-1)).toContain("destination user must not be root");
+  signedUserId = "alice";
+  expect(await runAgentCli({ ...invocation, userId: "alice", args: ["session", "transfer", "sess_1", "bob"] }, dispatch)).toBe(1);
+  expect(err.at(-1)).toContain("Only root can transfer session ownership");
+  expect(transferred).toHaveLength(callsBeforeRejectedTransfers);
   expect(answers).toHaveLength(0);
 });

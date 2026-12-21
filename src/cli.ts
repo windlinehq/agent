@@ -23,7 +23,8 @@ import { isApprovalMode } from "./approvals.js";
 type Io = { out(line: string): void; err(line: string): void };
 type Parsed = { flags: Map<string, string | true>; positional: string[] };
 type RunFinish = Extract<TurnStreamDelta, { type: "finish" }>;
-type AgentCliDispatch = <T>(method: keyof AgentScope, ...values: unknown[]) => Promise<T>;
+type AgentCliMethod = keyof AgentScope | "transferSession";
+type AgentCliDispatch = <T>(method: AgentCliMethod, ...values: unknown[]) => Promise<T>;
 
 export const agentCliDoc: CliDocSpec = {
   title: "Windline Agent",
@@ -67,6 +68,7 @@ export const agentCliDoc: CliDocSpec = {
             },
             { name: "send", hint: "Send one message and print the reply", args: "<session-id> <message> [--json]" },
             { name: "resume", hint: "Continue a session line by line", args: "<session-id> [--json]" },
+            { name: "transfer", hint: "Transfer ownership of an idle session", args: "<session-id> <user-id> [--json]" },
             {
               name: "approvals",
               hint: "Change tool approval mode for a session",
@@ -91,6 +93,7 @@ Usage
   windline plugin agent session approvals SESSION_ID MODE [--json]
     MODE is manual, auto, bypass or restricted. Bypass accepts all permitted tool prompts.
     New sessions use windline-agent.defaultApprovalMode (manual if unset) unless --approval-mode is given.
+  windline plugin agent session transfer <SESSION_ID> <USER_ID> [--json]
   windline plugin agent session list [--project ID] [--json]
   windline plugin agent session send <SESSION_ID> <MESSAGE> [--json]
   windline plugin agent session resume <SESSION_ID> [--json]
@@ -98,6 +101,7 @@ Usage
 Examples
   windline plugin agent project create --name demo --workspace . --provider my-inference --model my-model
   windline plugin agent session create --project PROJECT_ID --title "Planning"
+  windline plugin agent session transfer SESSION_ID USER_ID
   windline plugin agent session send SESSION_ID "Summarize this workspace"
   windline plugin agent session resume SESSION_ID
 
@@ -339,7 +343,7 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
   const reader = new InputLines();
   let proof: string | undefined;
   let commandJson = false;
-  const call = async <T>(method: keyof AgentScope, ...values: unknown[]): Promise<T> => {
+  const call = async <T>(method: AgentCliMethod, ...values: unknown[]): Promise<T> => {
     return await dispatch<T>(method, ...values);
   };
 
@@ -494,6 +498,13 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
           }
           args = ["session", "approvals", sessionId, mode];
         }
+      } else if (group === "session" && subcommand === "transfer") {
+        const tail = args.slice(2);
+        if (!tail.some((item) => item.startsWith("--")) && tail.length < 2) {
+          const sessionId = tail[0] ?? await chooseSession(cli, proof);
+          const userId = tail[1] ?? await cli.prompts.text("New owner user ID", { placeholder: "user-id" });
+          args = ["session", "transfer", sessionId, userId];
+        }
       }
     }
 
@@ -624,6 +635,25 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
       if (jsonMode(parsed)) io.out(JSON.stringify(session));
       else {
         const line = `Session ${session.id} approvals set to ${session.approvalMode}.`;
+        io.out(cli?.ui.color ? cli.ui.pc.green(cli.terminalLine(line)) : line);
+      }
+      return 0;
+    }
+
+    if (group === "session" && subcommand === "transfer") {
+      const parsed = parseOptions(args.slice(2), new Set(["--json"]));
+      expectPositionals(parsed, 2, "session transfer SESSION_ID USER_ID [--json]", ["session", "transfer"]);
+      const [sessionId, newOwnerUserId] = parsed.positional as [string, string];
+      if (invocation.userId !== "root") {
+        throw new CliOperationError("Only root can transfer session ownership.");
+      }
+      if (newOwnerUserId === "root") {
+        throw new CliOperationError("The destination user must not be root.");
+      }
+      const session = await call<Session>("transferSession", sessionId, newOwnerUserId, auth);
+      if (jsonMode(parsed)) io.out(JSON.stringify(session));
+      else {
+        const line = `Transferred session ${session.id} to ${session.ownerUserId}.`;
         io.out(cli?.ui.color ? cli.ui.pc.green(cli.terminalLine(line)) : line);
       }
       return 0;
