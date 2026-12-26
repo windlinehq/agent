@@ -406,6 +406,7 @@ export class WindlineAgent {
   private readonly compiledTransforms = new Map<string, import("re2-wasm").RE2>();
   private compiledTransformSet: CompiledTransformSet | undefined;
   private cachedScope: AgentProvider | undefined;
+  private searchTransformsStarted = false;
   private transformReindex: Promise<void> = Promise.resolve();
   private closing = false;
   private closePromise: Promise<void> | undefined;
@@ -435,9 +436,12 @@ export class WindlineAgent {
     const store = await AgentStore.open(context.dataDir);
     const runtimeConfig = new AgentRuntimeConfig(context);
     const agent = new WindlineAgent(context, store, runtimeConfig);
-    // The runtime may be working through this same database during a CLI command.
-    if (!context.cliInvocation) agent.clearStaleQueue();
-    await agent.handleTransformRulesChanged().catch(() => {});
+    // Core opens Agent even for other plugins' CLI commands. Leave the shared queue
+    // and search index alone until a CLI operation actually needs them.
+    if (!context.cliInvocation) {
+      agent.clearStaleQueue();
+      await agent.ensureSearchTransforms();
+    }
     return agent;
   }
 
@@ -464,6 +468,7 @@ export class WindlineAgent {
     for (const controller of this.compactionControllers.values()) controller.abort();
     this.closePromise = (async () => {
       await Promise.allSettled([...this.workers.values(), ...this.manualCompactions.values()]);
+      if (this.context.cliInvocation) await this.transformReindex;
       this.callbacks.clear();
       this.queuedConfig.clear();
       this.invalidateToolIndex();
@@ -1220,6 +1225,7 @@ export class WindlineAgent {
       ? sourceRows.at(-1)
       : sourceRows.find((message) => message.id === opts.upToMessageId);
     if (opts.upToMessageId !== undefined && !selected) throw new Error("upToMessageId was not found in the source transcript.");
+    if (this.context.cliInvocation) await this.ensureSearchTransforms();
     const preEmitSnapshot = this.transformSnapshot;
     const compiledTransforms = await this.ensureCompiledTransforms(preEmitSnapshot);
     const event: AgentSessionForkEvent = {
@@ -1610,6 +1616,7 @@ export class WindlineAgent {
       }
     }
     const status = this.subagentStatus(child);
+    if (this.context.cliInvocation) await this.ensureSearchTransforms();
     const compiled = await this.ensureCompiledTransforms(this.transformSnapshot);
     const messages = rows.map(row => {
       const parts = this.transformHandoffPartsSync(row.role, row.parts, compiled);
@@ -2824,6 +2831,7 @@ export class WindlineAgent {
       input.backgroundContext,
       "inference.run",
     );
+    if (this.context.cliInvocation) await this.ensureSearchTransforms();
     const history = this.readCompactionHistory(input.session.id, "", input.triggerMessageId);
     let prompt = "Summarize the earlier conversation so a new model can continue it. Preserve decisions, constraints, unresolved questions, important facts, and tool outcomes. Do not invent details.";
     let preserveRecentTokens = 1_000;
@@ -3860,7 +3868,16 @@ export class WindlineAgent {
     }
   }
 
+  private ensureSearchTransforms(): Promise<void> {
+    if (!this.searchTransformsStarted) {
+      this.searchTransformsStarted = true;
+      return this.handleTransformRulesChanged();
+    }
+    return this.transformReindex;
+  }
+
   handleTransformRulesChanged(): Promise<void> {
+    if (!this.searchTransformsStarted || this.closing) return this.transformReindex;
     this.transformSnapshot = undefined;
     this.compiledTransforms.clear();
     this.compiledTransformSet = undefined;
@@ -3868,7 +3885,7 @@ export class WindlineAgent {
     this.transformReindex = task.catch(() => {
       this.warn("Message search reindex failed.");
     });
-    return task;
+    return this.transformReindex;
   }
 
   private scheduleMessageReindex(message: Message): void {
@@ -4026,7 +4043,7 @@ export class WindlineAgent {
           .get(query.sessionId) as { owner_user_id: string } | null;
         if (!targetSession || !canReadSession(query.sessionId, targetSession.owner_user_id)) return [];
       }
-      await this.transformReindex;
+      await this.ensureSearchTransforms();
       const rows = this.store.findMessagesChunk(match, {
         sessionId: query.sessionId,
         ...(query.projectId ? { projectId: query.projectId } : {}),
@@ -4036,7 +4053,7 @@ export class WindlineAgent {
       return rows.map(({ sessionId, messageId, seq, snippet }) => ({ sessionId, messageId, seq, snippet }));
     }
 
-    await this.transformReindex;
+    await this.ensureSearchTransforms();
 
     if (userId === "root") {
       const rows = this.store.findMessagesChunk(match, {
@@ -4105,6 +4122,11 @@ export class WindlineAgent {
   }
 
   private async drainSession(sessionId: string): Promise<void> {
+    if (this.context.cliInvocation) {
+      if (this.closing) return;
+      await this.ensureSearchTransforms();
+      if (this.closing) return;
+    }
     while (true) {
       if (this.compactingSessions.has(sessionId)) return;
       const row = this.store.db.query(`

@@ -264,7 +264,7 @@ export default {
       async end(end: EventEnd) {
         const event = end.envelope.data as ContextTransformRulesChangedEvent;
         if (!Number.isInteger(event.version)) return;
-        await agent?.handleTransformRulesChanged().catch(() => {});
+        await agent?.handleTransformRulesChanged();
       },
     },
     "agent@1:AgentInteraction": {
