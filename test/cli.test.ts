@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "bun:test";
 import { createPluginCliHost, startCore } from "../../core/src/index";
+import { PromptCancelled } from "../../core/src/cli-prompts";
 import type { CliPrompts, PluginContext, PluginRunInvocation, Project, Session } from "@windline/sdk";
 import { runAgentCli } from "../src/cli";
 
@@ -566,4 +567,111 @@ test("interactive menu, per-command help, and partial prompts dispatch the same 
   expect(err.at(-1)).toContain("Only root can transfer session ownership");
   expect(transferred).toHaveLength(callsBeforeRejectedTransfers);
   expect(answers).toHaveLength(0);
+});
+
+test("Agent setup uses the catalog and saves safe defaults only after confirmation", async () => {
+  const fixture = await createCliHome();
+  try {
+    const path = join(fixture.home, "config.toml");
+    const original = '[windline-agent]\nhiddenTools = ["fixture/tool"]\n';
+    await writeFile(path, original);
+    const core = await startCore({ home: fixture.home, cliInvocation: true });
+    try {
+      const output: string[] = [];
+      const io = { out: (line: string) => output.push(line), err: (line: string) => output.push(line) };
+      const unexpected = async () => { throw new Error("Unexpected prompt"); };
+      const answers: (string | boolean)[] = [];
+      const prompts: CliPrompts = {
+        async select(_, choices) {
+          const answer = answers.shift();
+          const choice = choices.find(item => item.value === answer || item.hint === answer);
+          if (!choice) throw new Error(`Missing catalog choice ${answer}`);
+          return choice.value;
+        },
+        async text() { throw new PromptCancelled("Cancelled."); },
+        multiselect: unexpected, password: unexpected,
+        async confirm(_, initial) {
+          expect(initial).toBe(false);
+          expect(output.at(-1)).toContain(`${providerName}/${modelName}`);
+          expect(output.at(-1)).toContain("manual");
+          return answers.shift() === true;
+        },
+      };
+      const terminal = createPluginCliHost({ interactive: true, io, prompts });
+      const pipe = createPluginCliHost({ interactive: false, io, prompts });
+      const run = (args: string[], host = terminal) => core.runPlugin("windline-agent", args, host);
+      expect(await run(["setup", "--help"], pipe)).toBe(0);
+      expect(output.at(-1)).toContain("windline plugin agent setup");
+      expect(await run(["setup"], pipe)).toBe(2);
+      expect(await run(["setup", "--json"])).toBe(2);
+      const account = "agent-cli-service";
+      const read = "config.plugins.windline-agent.read";
+      const write = "config.plugins.windline-agent.write";
+      expect(await run(["setup"])).toBe(1);
+      expect(output.at(-1)).toContain(`windline permission grant "${account}" ${read} ${write}`);
+      expect(core.permissions.getUserPermissions(account).allow).not.toContain(read);
+      expect(core.permissions.getUserPermissions(account).allow).not.toContain(write);
+      core.permissions.grantUserPermission(account, read);
+      core.permissions.denyUserPermission(account, write);
+      expect(await run(["setup"])).toBe(1);
+      expect(output.at(-1)).toContain(`windline permission grant "${account}" ${write}`);
+      expect(output.at(-1)).not.toContain(read);
+      expect(output.at(-1)).toContain("Existing denies still take precedence");
+      expect(core.permissions.getUserPermissions(account).deny).toContain(write);
+      expect(await readFile(path, "utf8")).toBe(original);
+      core.permissions.removeUserDeny(account, write);
+      core.permissions.grantUserPermission(account, write);
+
+      answers.push("manual");
+      expect(await run(["setup"])).toBe(130);
+      answers.push(`${providerName}/${modelName}`, false);
+      expect(await run(["setup"])).toBe(0);
+      expect(await readFile(path, "utf8")).toBe(original);
+
+      answers.push("setup", `${providerName}/${modelName}`, true);
+      expect(await run([])).toBe(0);
+      expect(Bun.TOML.parse(await readFile(path, "utf8"))).toEqual({
+        "windline-agent": {
+          defaultModel: { provider: providerName, model: modelName },
+          defaultApprovalMode: "manual", queueMode: "queue", hiddenTools: ["fixture/tool"],
+        },
+      });
+      expect(output.at(-1)).toContain("windline plugin reload agent");
+      expect(answers).toEqual([]);
+      expect(await readFile(fixture.fakeLog, "utf8")).toBe("");
+    } finally { await core.stop(); }
+  } finally { await fixture.dispose(); }
+});
+
+test("Agent setup supports manual model IDs and preserves explicit policies when the catalog is unavailable", async () => {
+  const fixture = await createCliHome();
+  try {
+    for (const operation of ["read", "write"]) await fixture.grant(`config.plugins.windline-agent.${operation}`);
+    const path = join(fixture.home, "config.toml");
+    const original = '[windline-agent]\nqueueMode = "interrupt"\ndefaultApprovalMode = "restricted"\n';
+    await writeFile(path, original);
+    const core = await startCore({ home: fixture.home, cliInvocation: true });
+    try {
+      core.permissions.revokeUserPermission("agent-cli-service", `inference.providers.${providerName}.run`);
+      const output: string[] = [];
+      const unexpected = async () => { throw new Error("Unexpected prompt"); };
+      const answers = ["manual-provider", "namespace/manual-model"];
+      const cli = createPluginCliHost({ interactive: true, io: {
+        out: line => output.push(line), err: line => output.push(line),
+      }, prompts: {
+        select: unexpected, multiselect: unexpected, password: unexpected,
+        async text() { return answers.shift()!; },
+        async confirm(_, initial) { expect(initial).toBe(false); return true; },
+      } });
+      expect(await core.runPlugin("windline-agent", ["setup"], cli)).toBe(0);
+      expect(output.join("\n")).toContain("The model catalog has no available choices");
+      expect(Bun.TOML.parse(await readFile(path, "utf8"))).toEqual({
+        "windline-agent": {
+          defaultModel: { provider: "manual-provider", model: "namespace/manual-model" },
+          defaultApprovalMode: "restricted", queueMode: "interrupt",
+        },
+      });
+      expect(answers).toEqual([]);
+    } finally { await core.stop(); }
+  } finally { await fixture.dispose(); }
 });

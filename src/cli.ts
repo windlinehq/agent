@@ -19,6 +19,7 @@ import type {
 } from "@windline/sdk";
 import { configPermissions } from "@windline/sdk";
 import { isApprovalMode } from "./approvals.js";
+import { setupAgent } from "./setup.js";
 
 type Io = { out(line: string): void; err(line: string): void };
 type Parsed = { flags: Map<string, string | true>; positional: string[] };
@@ -30,6 +31,13 @@ export const agentCliDoc: CliDocSpec = {
   title: "Windline Agent",
   command: "windline plugin agent",
   sections: [
+    {
+      title: "Configuration",
+      commands: [{
+        name: "setup", hint: "Choose a default model and review Agent defaults",
+        tip: "Requires an interactive terminal. Review the settings before saving.",
+      }],
+    },
     {
       title: "Projects",
       commands: [
@@ -85,6 +93,7 @@ export const agentCliDoc: CliDocSpec = {
 const help = `Windline Agent
 
 Usage
+  windline plugin agent setup
   windline plugin agent project create [--name NAME] [--workspace DIR] [--provider ID --model ID] [--json]
   windline plugin agent project list [--json]
   windline plugin agent project config PROJECT_ID PLUGIN [JSON_PATCH] [--json]
@@ -408,6 +417,12 @@ export async function runAgentCli(invocation: PluginRunInvocation, dispatch: Age
 
     const group = args[0];
     const subcommand = args[1];
+    if (group === "setup") {
+      if (!cli?.interactive || args.length !== 1) {
+        throw new UsageError("Run windline plugin agent setup without options in an interactive terminal.", ["setup"]);
+      }
+      return await setupAgent(invocation, cli);
+    }
     if (group !== "project" && group !== "session") {
       throw new UsageError(
         cli?.interactive ? `Unknown Agent command "${group}".` : `Unknown Agent command ${JSON.stringify(group)}.\n\n${help}`,

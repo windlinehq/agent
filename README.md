@@ -45,6 +45,21 @@ For native tools, review the provider settings and grant `inference.native_tools
 
 Agent sessions created from this CLI belong to `root`. The Agent CLI always acts as root. Arguments and environment variables cannot override the caller.
 
+### Configure Agent defaults
+
+Run `windline plugin agent setup` in a terminal, or choose `setup` from the
+Agent menu. Pick a default model from the installed catalog, enter an inference
+provider's plugin name and model ID manually, or keep the saved model. The default
+model applies when a session or project has no model override. Setup fills in
+queued messages and manual tool approvals when those defaults are unset.
+
+If Agent has an attached service account, it needs
+`config.plugins.windline-agent.read` and `config.plugins.windline-agent.write`
+to save. Catalog choices also depend on that account's existing model access.
+Review the summary and explicitly confirm to save. Press Ctrl-C to cancel.
+The wizard requires a terminal and takes no options. Run
+`windline plugin reload agent` after saving, or start the runtime if it is stopped.
+
 ## Transfer session ownership
 
 Use an existing non-root user ID to transfer an idle session.
@@ -328,6 +343,7 @@ clear all of its project overrides in one patch using null values.
 
 ```text
 windline plugin agent
+windline plugin agent setup
 windline plugin agent project create [--name NAME] [--workspace DIR] [--provider ID --model ID] [--json]
 windline plugin agent project list [--json]
 windline plugin agent project config PROJECT_ID PLUGIN [JSON_PATCH] [--json]
