@@ -216,6 +216,7 @@ const methodNames = [
   "getMessageFile",
   "getSessionState",
   "sendMessage",
+  "steerRun",
   "sendInterruption",
   "runToolInSession",
   "getRun",

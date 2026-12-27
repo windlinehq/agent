@@ -107,6 +107,20 @@ To retry delivery, supply the same nonblank `idempotencyKey` on every attempt. C
 
 Retries return the original IDs and original `queued` value with `deduplicated: true`. Only the original call receives `onDelta`. Use `agent@1:RunEnded` for completion notifications and `getRun` to check a run that may already have finished.
 
+## Steering a running turn
+
+The session owner can add text to a running turn when its provider supports steering. Use the run ID shown to the user when they chose to steer.
+
+```ts
+const agent = context.scope("agent@1");
+const state = await agent.call("getSessionState", sessionId, { delegation });
+if (state.canSteer && state.activeRunId) {
+  await agent.call("steerRun", sessionId, state.activeRunId, { delegation, text });
+}
+```
+
+Agent records the user message with `steer: true` on the same run once the provider accepts it. Only one steer can be pending at a time. Queued messages keep their place. If the turn ends or delivery cannot be confirmed, keep the draft and check the conversation before retrying. Agent never automatically queues a failed steer.
+
 ## Titled interruptions
 
 Use `agent@1.sendInterruption` to deliver an update that starts a new turn. A busy session stops its current turn first. An idle session wakes up. To stop work without sending an update, use `interruptSession`.

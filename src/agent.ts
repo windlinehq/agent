@@ -181,7 +181,20 @@ async function loadRE2(): Promise<typeof import("re2-wasm").RE2> {
   if (!re2Ctor) re2Ctor = (await import("re2-wasm")).RE2;
   return re2Ctor;
 }
+type SteerHandler = (text: string) => Promise<void>;
+type SteerOptions = AgentAuthOptions & { text: string };
+type SteerResult = { runId: string; messageId: string };
+type LiveSteer = {
+  send: SteerHandler;
+  markOutput: () => () => void;
+  execute: ConfigExecution;
+  signal: AbortSignal;
+  contextProvider?: string;
+};
 type ActiveRun = {
+  steer?: LiveSteer;
+  steering?: Promise<SteerResult>;
+  steered?: boolean;
   ownerInitiated?: boolean;
   approvalMode: ApprovalMode;
   runId: string;
@@ -372,6 +385,7 @@ function failureCode(code?: string): string {
 // Include newer methods when building against the published 0.6 SDK.
 type AgentProvider = AgentScopeProvider & Pick<WindlineAgent, "listSubagents" | "readSubagent" | "stopSubagent"> & {
   transferSession(call: CallInfo, sessionId: string, newOwnerUserId: string, opts: AgentAuthOptions): Promise<Session>;
+  steerRun(call: CallInfo, sessionId: string, runId: string, opts: SteerOptions): Promise<SteerResult>;
 };
 
 export class WindlineAgent {
@@ -546,9 +560,16 @@ export class WindlineAgent {
         return this.getMessageFile(sessionId, messageId, blobId);
       },
       getSessionState: (call, sessionId, opts) => {
-        const { session } = this.existingChannelSession(call, sessionId, opts, "read");
+        const { session, userId } = this.existingChannelSession(call, sessionId, opts, "read");
+        const active = this.activeRuns.get(sessionId);
+        if (active?.steer && !active.steering && !active.controller.signal.aborted &&
+            opts.delegation && userId === session.ownerUserId && session.status === "active") {
+          const state = this.sessionState(session);
+          if (state.activeRunId === active.runId) return Promise.resolve({ ...state, canSteer: true });
+        }
         return this.getSessionState(session);
       },
+      steerRun: (call, sessionId, runId, opts) => this.steerRun(call, sessionId, runId, opts),
       sendMessage: (call, input, opts) => this.sendMessage(call, input, opts),
       sendInterruption: (call, input, opts) => this.sendInterruption(call, input, opts),
       runToolInSession: (call, input) => this.runToolInSession(call, input),
@@ -1219,7 +1240,7 @@ export class WindlineAgent {
       ORDER BY m.seq
     `).all(sessionId) as Array<{ id: string; seq: number; role: Message["role"]; kind: Message["kind"];
       untrusted: number; caller: string; owner_user_id: string; trigger_owner_user_id: string | null;
-      run_id: string | null; parts_json: string; interruption_json: string | null; aborted: number;
+      run_id: string | null; parts_json: string; interruption_json: string | null; steer: number; aborted: number;
       created_at: string; headers_json: string | null }>;
     const selected = opts.upToMessageId === undefined
       ? sourceRows.at(-1)
@@ -1319,6 +1340,7 @@ export class WindlineAgent {
               ownerUserId: message.owner_user_id,
               ...(message.trigger_owner_user_id ? { backgroundOwnerUserId: message.trigger_owner_user_id } : {}),
               ...(message.run_id ? { runId: message.run_id } : {}),
+              ...(message.steer ? { steer: true } : {}),
               parts,
               ...(ftsContent === undefined ? {} : { ftsContent }),
               ...(message.interruption_json && { interruption: JSON.parse(message.interruption_json) }),
@@ -1665,6 +1687,74 @@ export class WindlineAgent {
       sessionId, delegation, backgroundContext, delivery: "interrupt", kind: "internal", untrusted: true,
       parts: [{ type: "text", text: `${title}\n${content}` }],
     }, opts, { title, content });
+  }
+
+  private async steerRun(call: CallInfo, sessionId: string, runId: string, opts: SteerOptions): Promise<SteerResult> {
+    const { text, delegation } = opts ?? {};
+    const authorize = () => {
+      const { session, userId } = this.requireExistingSession(call, sessionId, delegation, "write");
+      if (session.ownerUserId !== userId) throw new PermissionDeniedError("Only the session owner can steer a turn.");
+      this.requireEffectivePermission(session, userId, call.caller, undefined, "inference.run");
+      const active = this.activeRuns.get(sessionId);
+      if (this.closing || session.status !== "active" || active?.runId !== runId ||
+          !active?.steer || active.controller.signal.aborted) {
+        throw new Error("This turn is not accepting steering. Refresh the session and try again.");
+      }
+      return { session, active, steer: active.steer };
+    };
+    const { session, active, steer } = authorize();
+    validateString(text, "Steering text");
+    if (text.length > 2_000_000) throw new RangeError("Steering text is too long.");
+    if (active.steering) throw new Error("Another steer is being delivered. Wait for it to finish.");
+
+    // Run under the original turn's project overrides, even when another client steers it.
+    const deliver = async () => {
+      steer.signal.throwIfAborted();
+      const createdAt = nowIso();
+      const parts: MessagePart[] = [{ type: "text", text }];
+      let snapshot = this.transformSnapshot;
+      if (steer.contextProvider) {
+        snapshot = await this.awaitAbortable(this.context.scopes.call(
+          "context@1", steer.contextProvider, "listTransformRules",
+        ) as Promise<TransformRulesSnapshot>, steer.signal);
+        if (!snapshot || !Number.isInteger(snapshot.version) || !Array.isArray(snapshot.rules)) {
+          throw new TypeError("context@1 returned an invalid transform rule snapshot.");
+        }
+      }
+      const transformed = await this.transformHandoffParts("user", parts, snapshot);
+      const content = messageText(transformed);
+      validateString(content, "Transformed steering text");
+      steer.signal.throwIfAborted();
+      const decorations = steer.contextProvider ? await this.awaitAbortable(this.context.scopes.call(
+        "context@1", steer.contextProvider, "decorateMessage",
+        { caller: call.caller, ownerUserId: session.ownerUserId, timestamp: createdAt, role: "user" },
+      ), steer.signal) : [];
+      if (!Array.isArray(decorations) || decorations.some(value => typeof value !== "string")) {
+        throw new TypeError("context@1 returned invalid message decorations.");
+      }
+      if (authorize().steer !== steer) throw new Error("The turn changed before the steer could be delivered.");
+      const savePrefix = steer.markOutput();
+      try {
+        const send = steer.send;
+        await this.awaitAbortable(send([...decorations, content].join("\n")), steer.signal);
+      } catch {
+        throw new Error("The provider could not confirm delivery of this steer. Check the turn before retrying.");
+      }
+      active.steered = true;
+      savePrefix();
+      const message = this.withCurrentOwner(session, () => this.store.insertMessage({
+        sessionId, runId, role: "user", kind: "user", steer: true, caller: call.caller,
+        ownerUserId: session.ownerUserId, parts, createdAt, ftsContent: extractSearchText(transformed),
+      }));
+      if (snapshot?.version !== this.transformSnapshot?.version) this.scheduleMessageReindex(message);
+      return { runId, messageId: message.id };
+    };
+    try {
+      active.steering = Promise.resolve().then(() => steer.execute(deliver));
+      return await active.steering;
+    } finally {
+      active.steering = undefined;
+    }
   }
 
   private async sendMessage(
@@ -5452,7 +5542,7 @@ export class WindlineAgent {
       UPDATE runs SET status = 'running', started_at = ?, inference_provider = ?, model_json = ? WHERE id = ?
     `).run(startedAt, model.provider, JSON.stringify(model), queue.run_id);
     // Keep dialogue on the correct side of each tool call in the saved transcript.
-    let outputParts: MessagePart[] = [];
+    let outputParts: { type: "text" | "reasoning"; text: string }[] = [];
     let streamedText = false;
     let streamedReasoning = false;
     const appendOutput = (type: "text" | "reasoning", text: string) => {
@@ -5476,6 +5566,24 @@ export class WindlineAgent {
         aborted,
       });
       outputParts = [];
+    };
+    // A provider can stream its answer before acknowledging a steer. Commit
+    // only the prefix present at dispatch, and leave failed sends unsplit.
+    const markOutput = () => {
+      const buffer = outputParts;
+      const count = buffer.length;
+      const last = buffer.at(-1);
+      const length = last?.text.length ?? 0;
+      return () => {
+        if (!last || buffer !== outputParts) return; // Already flushed by a tool boundary.
+        const rest = buffer.splice(count);
+        if (last.text.length > length) {
+          rest.unshift({ type: last.type, text: last.text.slice(length) });
+          last.text = last.text.slice(0, length);
+        }
+        saveOutput();
+        outputParts = rest;
+      };
     };
     let streamedUsage = false;
     let result: InferenceRunResult | undefined;
@@ -5579,11 +5687,22 @@ export class WindlineAgent {
         };
         let inferenceResult: InferenceRunResult | undefined;
         const attempt = new AbortController();
+        const steering = new AbortController();
+        const execute: ConfigExecution = this.context.config.capture?.() ?? (operation => operation());
         const bridge = built.toolBridge;
         const wrappedCalls = new Map<string, ResolvedTool>();
         try {
           inferenceResult = await this.callInference(model.provider, request, {
             signal: controller.signal,
+            ...(payload.ownerInitiated && message.kind === "user" && !payload.backgroundContext ? {
+              registerSteer: (send: SteerHandler | undefined) => {
+                if (attempt.signal.aborted || controller.signal.aborted) return;
+                active.steer = typeof send === "function" ? {
+                  send, markOutput, contextProvider: built.contextProvider, execute,
+                  signal: AbortSignal.any([controller.signal, steering.signal]),
+                } : undefined;
+              },
+            } : {}),
             ...(allowNativeTools ? this.nativeInteractionHandlers(session, active, runRow.caller, attempt.signal) : {}),
             attachments: { read: built.readAttachment },
             ...(bridge ? {
@@ -5627,6 +5746,13 @@ export class WindlineAgent {
           result = inferenceResult;
         } finally {
           attempt.abort();
+          active.steer = undefined;
+          // An acknowledgement can race the final provider event. Finish the
+          // transcript before advancing the queue or releasing the run.
+          if (active.steering) {
+            const timeout = setTimeout(() => steering.abort(), 2_000);
+            try { await active.steering.catch(() => {}); } finally { clearTimeout(timeout); }
+          }
           await this.persistProviderCompactions(session, queue.run_id, model, [
             ...reports,
             ...(inferenceResult?.compactions ?? []),
@@ -5642,7 +5768,8 @@ export class WindlineAgent {
           errorCode = undefined;
           errorMessage = undefined;
         }
-        if (errorCode !== "context_overflow" || retriedOverflow || controller.signal.aborted) break;
+        // An overflow retry rebuilds only up to the original input, excluding live steers.
+        if (errorCode !== "context_overflow" || retriedOverflow || active.steered || controller.signal.aborted) break;
         this.compactingSessions.add(session.id);
         try {
           await this.withSessionOperationLock(session.id, () => this.performCompaction({
@@ -5827,7 +5954,7 @@ export class WindlineAgent {
   private async callInference(
     provider: string,
     request: InferenceRunRequest,
-    options: InferenceRunOptions & { signal: AbortSignal },
+    options: InferenceRunOptions & { signal: AbortSignal; registerSteer?: (handler: SteerHandler | undefined) => void },
   ): Promise<InferenceRunResult> {
     return this.awaitAbortable(
       this.context.scopes.call("inference@1", provider, "run", request, options) as Promise<InferenceRunResult>,

@@ -59,6 +59,7 @@ type MessageRow = {
   run_id: string | null;
   parts_json: string;
   interruption_json: string | null;
+  steer: number;
   aborted: number;
   reverted: number;
   created_at: string;
@@ -146,6 +147,7 @@ const schema = `
     run_id TEXT,
     parts_json TEXT NOT NULL,
     interruption_json TEXT,
+    steer INTEGER NOT NULL DEFAULT 0,
     aborted INTEGER NOT NULL DEFAULT 0 CHECK (aborted IN (0, 1)),
     reverted INTEGER NOT NULL DEFAULT 0 CHECK (reverted IN (0, 1)),
     created_at TEXT NOT NULL,
@@ -322,6 +324,9 @@ export class AgentStore {
       AgentStore.migrateSessions(db);
       if (!db.query("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'interruption_json'").get()) {
         db.exec("ALTER TABLE messages ADD COLUMN interruption_json TEXT");
+      }
+      if (!db.query("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'steer'").get()) {
+        db.exec("ALTER TABLE messages ADD COLUMN steer INTEGER NOT NULL DEFAULT 0");
       }
       if (!db.query("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'parent_run_id'").get()) {
         db.exec("ALTER TABLE runs ADD COLUMN parent_run_id TEXT");
@@ -783,6 +788,7 @@ export class AgentStore {
     parts: MessagePart[];
     ftsContent?: string;
     interruption?: Message["interruption"];
+    steer?: boolean;
     aborted?: boolean;
     createdAt?: string;
   }): Message {
@@ -800,8 +806,8 @@ export class AgentStore {
       const result = this.db.query(`
         INSERT INTO messages (
           id, session_id, seq, role, kind, untrusted, caller, owner_user_id,
-          trigger_owner_user_id, run_id, parts_json, interruption_json, aborted, reverted, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+          trigger_owner_user_id, run_id, parts_json, interruption_json, steer, aborted, reverted, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
       `).run(
         id,
         input.sessionId,
@@ -815,6 +821,7 @@ export class AgentStore {
         input.runId ?? null,
         JSON.stringify(input.parts),
         encodeJson(input.interruption),
+        input.steer ? 1 : 0,
         input.aborted ? 1 : 0,
         createdAt,
       );
@@ -833,6 +840,7 @@ export class AgentStore {
         ...(input.runId ? { runId: input.runId } : {}),
         parts: normalizeMessageParts(input.parts),
         ...(input.interruption ? { interruption: input.interruption } : {}),
+        ...(input.steer ? { steer: true } : {}),
         ...(input.aborted ? { aborted: true } : {}),
         createdAt,
       };
@@ -1016,6 +1024,7 @@ export class AgentStore {
       ...(row.run_id === null ? {} : { runId: row.run_id }),
       parts,
       ...(row.interruption_json && { interruption: JSON.parse(row.interruption_json) }),
+      ...(row.steer ? { steer: true } : {}),
       ...(row.aborted ? { aborted: true } : {}),
       createdAt: row.created_at,
     };
