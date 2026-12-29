@@ -847,14 +847,18 @@ export class AgentStore {
     })();
   }
 
+  private getMessageIndexRow(id: string, sessionId: string): { rowid: number; reverted: number; project_id: string } | null {
+    return this.db.query(`
+      SELECT m.rowid AS rowid, m.reverted AS reverted, s.project_id AS project_id
+      FROM messages AS m
+      JOIN sessions AS s ON s.id = m.session_id
+      WHERE m.id = ? AND m.session_id = ?
+    `).get(id, sessionId) as { rowid: number; reverted: number; project_id: string } | null;
+  }
+
   updateMessageParts(id: string, sessionId: string, parts: MessagePart[], aborted: boolean): void {
     this.db.transaction(() => {
-      const row = this.db.query(`
-        SELECT m.rowid AS rowid, m.reverted AS reverted, s.project_id AS project_id
-        FROM messages AS m
-        JOIN sessions AS s ON s.id = m.session_id
-        WHERE m.id = ? AND m.session_id = ?
-      `).get(id, sessionId) as { rowid: number; reverted: number; project_id: string } | null;
+      const row = this.getMessageIndexRow(id, sessionId);
       if (!row) return;
       this.db.query("UPDATE messages SET parts_json = ?, aborted = ? WHERE rowid = ?")
         .run(JSON.stringify(parts), aborted ? 1 : 0, row.rowid);
@@ -865,12 +869,7 @@ export class AgentStore {
 
   reindexMessage(id: string, sessionId: string, parts: MessagePart[]): void {
     this.db.transaction(() => {
-      const row = this.db.query(`
-        SELECT m.rowid AS rowid, m.reverted AS reverted, s.project_id AS project_id
-        FROM messages AS m
-        JOIN sessions AS s ON s.id = m.session_id
-        WHERE m.id = ? AND m.session_id = ?
-      `).get(id, sessionId) as { rowid: number; reverted: number; project_id: string } | null;
+      const row = this.getMessageIndexRow(id, sessionId);
       if (!row) return;
       this.db.query("DELETE FROM messages_fts WHERE rowid = ?").run(row.rowid);
       if (!row.reverted) this.indexMessageRow(row.rowid, id, sessionId, row.project_id, extractSearchText(parts));
