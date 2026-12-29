@@ -320,7 +320,7 @@ export class AgentRuntimeConfig {
   }
 
   autoApproveTools(values = this.current()): ApprovalTarget[] {
-    return values.autoApproveTools.filter((rule) => typeof rule.tool === "string");
+    return [...values.autoApproveTools];
   }
 }
 
