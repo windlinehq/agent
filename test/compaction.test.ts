@@ -561,7 +561,6 @@ test("queued turn auto-compaction excludes an interrupt that overtook it", async
     expect(nativeHandoffs).toHaveLength(1);
     expect(nativeHandoffs[0]!.entries.map(({ id }) => id)).not.toContain(queued.messageId);
     expect(nativeHandoffs[0]!.entries.map(({ id }) => id)).not.toContain(interrupt.messageId);
-    expect(nativeHandoffs[0]!.entries.some(({ id }) => id === queued.messageId)).toBe(false);
     queuedRun.finish({ reason: "stop", text: "queued answer" });
     await queued.done;
   }, { [model.provider]: withCapabilities(provider, { native: true }) }, {
@@ -920,11 +919,7 @@ test("compacting the summary alone cannot discard the preserved conversation tai
     const compact = await scope.compactSession(surface, session.id, ownerProof);
     expect(compact.coversThroughMessageId).toBe(first.messageId);
     // With no new history, declining another compaction also preserves the tail.
-    try {
-      await scope.compactSession(surface, session.id, ownerProof);
-    } catch {
-      // The next handoff must retain the answer in either case.
-    }
+    await scope.compactSession(surface, session.id, ownerProof);
     const next = await send(scope, session.id, [{ type: "text", text: "new input" }]);
     expect(await next.done).toMatchObject({ outcome: "completed" });
     expect(ids.slice(1)).toEqual([answer.id, next.messageId]);
