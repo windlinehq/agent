@@ -611,10 +611,6 @@ export class WindlineAgent {
     };
   }
 
-  private notAvailable(method: string): never {
-    throw new Error(`${method} is not available in this version.`);
-  }
-
   private verify(delegation: string | undefined): string {
     validateString(delegation, "Delegation proof");
     return this.context.tokens.verifyDelegation(delegation, { expectedPlugin: this.context.name }).userId;
@@ -2992,7 +2988,7 @@ export class WindlineAgent {
       }
     }
 
-    const selected = await this.selectCompactionPrefix(history.rows, undefined, preserveRecentTokens, targetHistoryTokens, protectedTailTokens, contextProvider ?? null);
+    const selected = await this.selectCompactionPrefix(history.rows, preserveRecentTokens, targetHistoryTokens, protectedTailTokens, contextProvider ?? null);
     const selectedRows = selected.rows;
     if (input.signal.aborted) throw new Error("Compaction was cancelled.");
     const lastSelected = selectedRows.at(-1);
@@ -3523,6 +3519,20 @@ export class WindlineAgent {
     };
   }
 
+  private async decorateMessages(
+    contextProvider: string | undefined,
+    metadatas: MessageDecoratorMetadata[] | undefined,
+  ): Promise<string[][]> {
+    if (!contextProvider || !metadatas) return [];
+    return Promise.all(metadatas.map(async (metadata) => {
+      const decorations = await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[];
+      if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
+        throw new TypeError("context@1 returned invalid message decorations.");
+      }
+      return decorations;
+    }));
+  }
+
   private async buildCompactionHandoff(
     access: ToolAccess,
     model: ModelRef,
@@ -3557,15 +3567,7 @@ export class WindlineAgent {
       transformedPerRow[i] = this.transformHandoffPartsSync(row.role, stored, compiled);
       if (metadatas) metadatas[i] = this.decoratorMetadata(row);
     }
-    const decorationsPerRow: string[][] = contextProvider && metadatas
-      ? await Promise.all(metadatas.map(async (metadata) => {
-        const decorations = await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[];
-        if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
-          throw new TypeError("context@1 returned invalid message decorations.");
-        }
-        return decorations;
-      }))
-      : [];
+    const decorationsPerRow = await this.decorateMessages(contextProvider, metadatas);
     const entries: HandoffEntry[] = new Array(rows.length);
     for (let i = 0; i < rows.length; i++) {
       entries[i] = this.serializeHandoffEntry(rows[i]!, i + 1, decorationsPerRow[i] ?? [], transformedPerRow[i]!);
@@ -3621,7 +3623,6 @@ export class WindlineAgent {
 
   private async selectCompactionPrefix(
     rows: HandoffMessageRow[],
-    protectedMessageId: string | undefined,
     preserveRecentTokens: number,
     targetHistoryTokens: number | undefined,
     protectedTailTokens = 0,
@@ -3636,7 +3637,7 @@ export class WindlineAgent {
     let remainingTokens = totalTokens;
     for (let index = 0; index < rows.length; index += 1) {
       const row = rows[index]!;
-      if (row.id === protectedMessageId || remainingTokens <= keepAtLeast) break;
+      if (remainingTokens <= keepAtLeast) break;
       selected.push(row);
       remainingTokens -= tokenCounts[index]!;
     }
@@ -4898,15 +4899,7 @@ export class WindlineAgent {
       }
     }
 
-    const decorationsPerRow: string[][] = contextProvider && metadatas
-      ? await Promise.all(metadatas.map(async (metadata) => {
-        const decorations = await this.context.scopes.call("context@1", contextProvider, "decorateMessage", metadata) as string[];
-        if (!Array.isArray(decorations) || decorations.some((value) => typeof value !== "string")) {
-          throw new TypeError("context@1 returned invalid message decorations.");
-        }
-        return decorations;
-      }))
-      : [];
+    const decorationsPerRow = await this.decorateMessages(contextProvider, metadatas);
 
     const entries: HandoffEntry[] = new Array(rows.length);
     for (let i = 0; i < rows.length; i++) {
@@ -5467,7 +5460,6 @@ export class WindlineAgent {
     };
     let admitted = false;
     let finalResult: AgentTurnStartEndResult | undefined;
-    this.pendingTurnStarts.add(queue.run_id);
     let emitted: Awaited<ReturnType<PluginContext["emit"]>>;
     try {
       emitted = await this.context.emit<AgentTurnStartEvent, AgentTurnStartEndResult>(
